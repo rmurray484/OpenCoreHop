@@ -54,7 +54,7 @@ rrd = [
 # Flashing a KISS modem from the console (KISS Modem page). Optional: without it the
 # page still shows the modem and says how to add the tool.
 flash = [
-    "esptool>=4.7",
+    "esptool>=4.8,<5",
 ]
 dev = [
     "pytest>=7.4.0",

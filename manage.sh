@@ -418,7 +418,8 @@ install_os_update_helper() {
 
 # OpenCoreHop: the tool the KISS Modem page uses to flash a modem (esptool).
 # Best effort: a platform where it cannot be built still gets a working repeater,
-# and the page then says the tool is missing. OPENCOREHOP_FLASH_TOOL=0 leaves it out,
+# and the page then says the tool is missing. Kept on the 4.x series, the one the flash
+# was proven with on real boards. OPENCOREHOP_FLASH_TOOL=0 leaves it out,
 # now and on later upgrades from the web console (marker file below).
 FLASH_TOOL_OPT_OUT="/etc/openhop_repeater/no-flash-tool"
 install_flash_tool() {
@@ -428,7 +429,7 @@ install_flash_tool() {
         return 0
     fi
     rm -f "$FLASH_TOOL_OPT_OUT"
-    if "$VENV_PYTHON" -m pip install --quiet --no-cache-dir "esptool>=4.7"; then
+    if "$VENV_PYTHON" -m pip install --quiet --no-cache-dir "esptool>=4.8,<5"; then
         echo "    KISS modem flashing tool installed"
     else
         echo "    Warning: the KISS modem flashing tool (esptool) could not be installed; the repeater works without it"
@@ -989,7 +990,7 @@ if "$VENV_PYTHON" -I -m pip install \
     fi
     # The KISS Modem page flashes with esptool. Best effort: never fail an upgrade for it.
     if [[ ! -e /etc/openhop_repeater/no-flash-tool ]]; then
-        "$VENV_PYTHON" -I -m pip install --quiet --no-cache-dir "esptool>=4.7" \
+        "$VENV_PYTHON" -I -m pip install --quiet --no-cache-dir "esptool>=4.8,<5" \
             || echo "[pymc-do-upgrade] WARNING: esptool could not be installed; modem flashing from the console is unavailable" >&2
     fi
     # Keep web/OTA updates aligned with manage.sh install/upgrade defaults.
@@ -1554,7 +1555,7 @@ if "$VENV_PYTHON" -I -m pip install \
     fi
     # The KISS Modem page flashes with esptool. Best effort: never fail an upgrade for it.
     if [[ ! -e /etc/openhop_repeater/no-flash-tool ]]; then
-        "$VENV_PYTHON" -I -m pip install --quiet --no-cache-dir "esptool>=4.7" \
+        "$VENV_PYTHON" -I -m pip install --quiet --no-cache-dir "esptool>=4.8,<5" \
             || echo "[pymc-do-upgrade] WARNING: esptool could not be installed; modem flashing from the console is unavailable" >&2
     fi
     # Keep web/OTA updates aligned with manage.sh install/upgrade defaults.
