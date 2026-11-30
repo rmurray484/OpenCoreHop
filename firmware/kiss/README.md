@@ -1,0 +1,60 @@
+# OpenCoreHop KISS modem firmware
+
+OpenCoreHop drives a LoRa board flashed as a MeshCore **KISS modem**. MeshCore does not
+publish KISS modem binaries, so this folder holds what is needed to build the firmware
+OpenCoreHop is tested with, and the builds we have run on real hardware.
+
+It is MeshCore's own `examples/kiss_modem` with a small patch. MeshCore is MIT licensed
+(see `MESHCORE-LICENSE.txt`); the patch is offered under the same terms.
+
+## What the patch changes
+
+Base: MeshCore `dev`, commit `ae283810` (KISS firmware version 2: adjustable AGC reset
+interval, external front-end controls, boosted RX gain).
+
+1. **The noise floor is never reported as 0.** The firmware resets the receiver's AGC
+   every 30 s and cleared the noise floor while it gathered 64 new samples. After a few
+   hours on our board the 0 stayed for good. The modem now always answers with the last
+   complete average.
+2. **Noise floor diagnostics.** 20 bytes follow the 12 standard bytes of the GetStats
+   reply (hosts that do not know them ignore them): AGC resets, completed averages,
+   milliseconds since the last one, sample count, radio state, receiving flag, value
+   being sampled, value reported.
+3. **Ready in 0.8 s instead of 5.9 s.** Recent MeshCore looks for a GPS for 5 s at boot
+   when none is attached, and the host gave up before the modem answered. Sensors now
+   start on the first GetSensors request.
+4. **A build number.** The second byte of the GetVersion reply, always 0 in stock
+   MeshCore, carries the OpenCoreHop build number. The console uses it to tell which
+   build a modem runs.
+
+## Build
+
+```bash
+git clone https://github.com/meshcore-dev/MeshCore.git
+cd MeshCore
+git checkout ae283810
+git apply /path/to/OpenCoreHop/firmware/kiss/opencorehop-kiss.patch
+pio run -e Heltec_v3_kiss_modem      # Heltec V3
+pio run -e heltec_v4_kiss_modem      # Heltec V4
+```
+
+The application image is `.pio/build/<environment>/firmware.bin`.
+
+## Flash
+
+The application image goes to offset `0x10000`. The partition table is the same as the
+other MeshCore firmwares for the board, so a board that already runs MeshCore keeps its
+identity key and settings.
+
+```bash
+esptool.py --chip esp32s3 --port /dev/ttyUSB0 --baud 921600 write_flash 0x10000 firmware.bin
+```
+
+Stop the repeater service first, and keep a full backup of the board
+(`esptool.py read_flash 0 ALL backup.bin`) before the first flash. That backup holds the
+modem's private key: keep it to yourself.
+
+## Builds
+
+`builds.json` lists the builds published here, each with its board, build number,
+MeshCore base commit and SHA-256. A build is listed only after it has run on that board.

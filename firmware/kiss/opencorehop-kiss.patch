@@ -1,0 +1,220 @@
+diff --git a/examples/kiss_modem/KissModem.cpp b/examples/kiss_modem/KissModem.cpp
+index 4d9cdbdb..d5cd813f 100644
+--- a/examples/kiss_modem/KissModem.cpp
++++ b/examples/kiss_modem/KissModem.cpp
+@@ -667,7 +667,7 @@ void KissModem::handleGetTxPower() {
+ void KissModem::handleGetVersion() {
+   uint8_t buf[2];
+   buf[0] = KISS_FIRMWARE_VERSION;
+-  buf[1] = 0;
++  buf[1] = KISS_VENDOR_BUILD;
+   writeHardwareFrame(HW_RESP(HW_CMD_GET_VERSION), buf, 2);
+ }
+ 
+@@ -711,11 +711,15 @@ void KissModem::handleGetStats() {
+ 
+   uint32_t rx, tx, errors;
+   _getStatsCallback(&rx, &tx, &errors);
+-  uint8_t buf[12];
++  uint8_t buf[12 + 32];
+   memcpy(buf, &rx, 4);
+   memcpy(buf + 4, &tx, 4);
+   memcpy(buf + 8, &errors, 4);
+-  writeHardwareFrame(HW_RESP(HW_CMD_GET_STATS), buf, 12);
++  uint8_t len = 12;
++  if (_getStatsExtraCallback) {
++    len += _getStatsExtraCallback(buf + 12, sizeof(buf) - 12);
++  }
++  writeHardwareFrame(HW_RESP(HW_CMD_GET_STATS), buf, len);
+ }
+ 
+ void KissModem::handleGetBattery() {
+@@ -733,6 +737,13 @@ void KissModem::handleGetSensors(const uint8_t* data, uint16_t len) {
+     return;
+   }
+ 
++  // Sensor (and GPS) detection can block for several seconds when nothing is attached.
++  // Doing it at boot made the modem miss the host's first pings; do it on first use instead.
++  if (!_sensors_started) {
++    _sensors.begin();
++    _sensors_started = true;
++  }
++
+   uint8_t permissions = data[0];
+   CayenneLPP telemetry(255);
+   if (_sensors.querySensors(permissions, telemetry)) {
+diff --git a/examples/kiss_modem/KissModem.h b/examples/kiss_modem/KissModem.h
+index bee41634..677df170 100644
+--- a/examples/kiss_modem/KissModem.h
++++ b/examples/kiss_modem/KissModem.h
+@@ -111,6 +111,11 @@
+ #define KISS_AGC_RESET_STEP_SEC    4
+ 
+ #define KISS_FIRMWARE_VERSION 2
++// Second byte of the GetVersion reply. Stock MeshCore always sends 0 there; a
++// vendor build numbers its releases so a host can tell which build is running.
++#ifndef KISS_VENDOR_BUILD
++#define KISS_VENDOR_BUILD 1
++#endif
+ 
+ typedef void (*SetRadioCallback)(float freq, float bw, uint8_t sf, uint8_t cr);
+ typedef void (*SetTxPowerCallback)(uint8_t power);
+@@ -119,6 +124,8 @@ typedef void (*GetStatsCallback)(uint32_t* rx, uint32_t* tx, uint32_t* errors);
+ typedef bool (*SetRxBoostedGainCallback)(bool enable);
+ typedef bool (*GetRxBoostedGainCallback)();
+ typedef void (*PollRxCallback)();
++// Optional extra bytes appended after the 12 standard GET_STATS bytes (older hosts ignore them).
++typedef uint8_t (*GetStatsExtraCallback)(uint8_t* buf, uint8_t max_len);
+ 
+ struct RadioConfig {
+   uint32_t freq_hz;
+@@ -157,6 +164,7 @@ class KissModem {
+   mesh::Radio& _radio;
+   mesh::MainBoard& _board;
+   SensorManager& _sensors;
++  bool _sensors_started = false;   // sensors start on the first GET_SENSORS, not at boot
+ 
+   uint8_t _rx_buf[KISS_MAX_FRAME_SIZE];
+   uint16_t _rx_len;
+@@ -183,6 +191,7 @@ class KissModem {
+   SetRxBoostedGainCallback _setRxBoostedGainCallback;
+   GetRxBoostedGainCallback _getRxBoostedGainCallback;
+   PollRxCallback _pollRxCallback;
++  GetStatsExtraCallback _getStatsExtraCallback = nullptr;
+ 
+   RadioConfig _config;
+   bool _signal_report_enabled;
+@@ -278,6 +287,7 @@ public:
+     _setRxBoostedGainCallback = set_cb;
+     _getRxBoostedGainCallback = get_cb;
+   }
++  void setGetStatsExtraCallback(GetStatsExtraCallback cb) { _getStatsExtraCallback = cb; }
+ 
+   void onPacketReceived(int8_t snr, int8_t rssi, const uint8_t* packet, uint16_t len);
+   bool isTxBusy() const { return _tx_state != TX_IDLE; }
+diff --git a/examples/kiss_modem/main.cpp b/examples/kiss_modem/main.cpp
+index dd1ee14f..f76073f6 100644
+--- a/examples/kiss_modem/main.cpp
++++ b/examples/kiss_modem/main.cpp
+@@ -91,6 +91,22 @@ bool onGetRxBoostedGain() {
+   return radio_driver.getRxBoostedGainMode();
+ }
+ 
++// Noise floor diagnostics appended to GET_STATS (20 bytes, little-endian):
++// agc_resets u32, floor_done u32, ms_since_floor_done u32, samples u16, radio_state u8,
++// receiving u8, sampling_floor i16, reported_floor i16
++uint8_t onGetStatsExtra(uint8_t* buf, uint8_t max_len) {
++  if (max_len < 20) return 0;
++  uint32_t a = radio_driver.getAgcResets(), d = radio_driver.getNoiseFloorDone(),
++           ms = radio_driver.getMsSinceNoiseFloorDone();
++  uint16_t n = radio_driver.getNoiseFloorSamples();
++  int16_t f = radio_driver.getSamplingNoiseFloor(), r = (int16_t)radio_driver.getNoiseFloor();
++  memcpy(buf, &a, 4); memcpy(buf + 4, &d, 4); memcpy(buf + 8, &ms, 4); memcpy(buf + 12, &n, 2);
++  buf[14] = radio_driver.getRadioState();
++  buf[15] = radio_driver.isReceivingNow() ? 1 : 0;
++  memcpy(buf + 16, &f, 2); memcpy(buf + 18, &r, 2);
++  return 20;
++}
++
+ void setup() {
+   board.begin();
+ 
+@@ -103,7 +119,7 @@ void setup() {
+   rng.begin(radio_driver.getRngSeed());
+   loadOrCreateIdentity();
+ 
+-  sensors.begin();
++  // sensors.begin() is deferred to the first GET_SENSORS request (see KissModem::handleGetSensors)
+ 
+ #if defined(KISS_UART_RX) && defined(KISS_UART_TX)
+ #if defined(ESP32)
+@@ -147,6 +163,7 @@ void setup() {
+   if (radio_driver.supportsRxBoostedGain()) {
+     modem->setRxBoostedGainCallbacks(onSetRxBoostedGain, onGetRxBoostedGain);
+   }
++  modem->setGetStatsExtraCallback(onGetStatsExtra);
+   modem->begin();
+ 
+   board.onBootComplete();
+diff --git a/src/helpers/radiolib/RadioLibWrappers.cpp b/src/helpers/radiolib/RadioLibWrappers.cpp
+index 0faeebac..8226a2a1 100644
+--- a/src/helpers/radiolib/RadioLibWrappers.cpp
++++ b/src/helpers/radiolib/RadioLibWrappers.cpp
+@@ -35,6 +35,7 @@ void RadioLibWrapper::begin() {
+   }
+ 
+   _noise_floor = 0;
++  _reported_noise_floor = 0;
+   _threshold = 0;
+   _cad_enabled = false;
+ 
+@@ -82,9 +83,20 @@ void RadioLibWrapper::resetAGC() {
+   // Without this, a stuck _noise_floor of -120 makes the sampling threshold
+   // too low (-106) to accept normal samples (~-105), self-reinforcing the
+   // stuck value even after the receiver has recovered.
++  // Only the sampling threshold restarts from 0: getNoiseFloor() keeps reporting the last
++  // completed average, so a host polling during re-sampling never sees a 0 dBm floor.
+   _noise_floor = 0;
+   _num_floor_samples = 0;
+   _floor_sample_sum = 0;
++  n_agc_resets++;
++}
++
++uint32_t RadioLibWrapper::getMsSinceNoiseFloorDone() const {
++  return n_floor_done ? (uint32_t)(millis() - _floor_done_at) : 0xFFFFFFFF;
++}
++
++uint8_t RadioLibWrapper::getRadioState() const {
++  return state;
+ }
+ 
+ void RadioLibWrapper::loop() {
+@@ -101,6 +113,9 @@ void RadioLibWrapper::loop() {
+     if (_noise_floor < -120) {
+       _noise_floor = -120;    // clamp to lower bound of -120dBi
+     }
++    _reported_noise_floor = _noise_floor;
++    n_floor_done++;
++    _floor_done_at = millis();
+     _floor_sample_sum = 0;
+ 
+     #ifdef MESH_DEBUG_NOISE_FLOOR
+diff --git a/src/helpers/radiolib/RadioLibWrappers.h b/src/helpers/radiolib/RadioLibWrappers.h
+index 02ce8343..83611952 100644
+--- a/src/helpers/radiolib/RadioLibWrappers.h
++++ b/src/helpers/radiolib/RadioLibWrappers.h
+@@ -17,6 +17,8 @@ protected:
+   mesh::MainBoard* _board;
+   uint32_t n_recv, n_sent, n_recv_errors;
+   int16_t _noise_floor, _threshold;
++  int16_t _reported_noise_floor;   // last completed average; never the 0 used while re-sampling
++  uint32_t n_agc_resets, n_floor_done, _floor_done_at;
+   bool _cad_enabled;
+   uint16_t _num_floor_samples;
+   int32_t _floor_sample_sum;
+@@ -33,6 +35,8 @@ public:
+   RadioLibWrapper(PhysicalLayer& radio, mesh::MainBoard& board)
+     : _radio(&radio), _board(&board), _preamble_sf(0) {
+     n_recv = n_sent = n_recv_errors = 0;
++    _reported_noise_floor = 0;
++    n_agc_resets = n_floor_done = _floor_done_at = 0;
+   }
+ 
+   void begin() override;
+@@ -62,7 +66,15 @@ public:
+   PacketMillis calcMaxPacketMillis(uint8_t sf, float bw, uint8_t cr, uint8_t preambleSymbols);
+   virtual int16_t performChannelScan();
+ 
+-  int getNoiseFloor() const override { return _noise_floor; }
++  int getNoiseFloor() const override { return _reported_noise_floor; }
++  // Noise floor diagnostics (AGC resets, completed averages, ms since the last one, sampling state)
++  uint32_t getAgcResets() const { return n_agc_resets; }
++  uint32_t getNoiseFloorDone() const { return n_floor_done; }
++  uint32_t getMsSinceNoiseFloorDone() const;
++  uint16_t getNoiseFloorSamples() const { return _num_floor_samples; }
++  int16_t getSamplingNoiseFloor() const { return _noise_floor; }
++  uint8_t getRadioState() const;
++  bool isReceivingNow() { return isReceivingPacket(); }
+   void triggerNoiseFloorCalibrate(int threshold) override;
+   void setCADEnabled(bool enable) override { _cad_enabled = enable; }
+   void resetAGC() override;

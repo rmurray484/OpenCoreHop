@@ -41,6 +41,7 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - The default MQTT region is `XXX` (not set) instead of the special `Test` region.
 - A companion is handed each message once (a read during the database write could deliver it twice), and stored messages are read before newer ones.
 - Packets that originate on the node (a companion's message, a room post, its own advert) wait a short fixed delay instead of the relay's random delay.
+- The KISS modem firmware OpenCoreHop is tested with is in [`firmware/kiss`](firmware/kiss): MeshCore's KISS modem with a small patch, and how to build and flash it.
 - Periodic statistics (network usage, noise floor) are written to the database in batches instead of every few seconds, to spare SD cards; `storage.write_batch_seconds` sets the pace, 0 restores a write per sample.
 - Upgrades build on disk, not in `/tmp` (a RAM disk on a small Pi).
 - No donation links. We do not ask for coffee.
