@@ -221,6 +221,7 @@ class KissModemAPIEndpoints:
     def __init__(self, config_manager=None, config: Optional[dict] = None) -> None:
         self.config_manager = config_manager
         self.config = config if isinstance(config, dict) else {}
+        self._flashing_modem: Optional[dict] = None
 
     def _radio(self):
         reader = getattr(self.config_manager, "default_physical_radio", None)
@@ -232,18 +233,25 @@ class KissModemAPIEndpoints:
 
     def build_status(self) -> dict:
         busy = _flash_state.snapshot()["state"] != "idle"
-        # While a flash runs the port belongs to esptool: do not talk to the modem.
-        modem = None if busy else modem_summary(self._radio())
+        if busy:
+            # The port belongs to esptool: do not talk to the modem. Report the board
+            # as it was when the flash started, so a page opened meanwhile still
+            # knows which board is being flashed.
+            modem = dict(self._flashing_modem, connected=False) if self._flashing_modem else None
+        else:
+            modem = modem_summary(self._radio())
         ports = list_serial_ports()
         in_service = modem.get("port") if modem else None
         for port in ports:
             port["in_service"] = same_port(port["device"], in_service)
+        firmware = firmware_summary(modem)
+        firmware["flashing"] = busy
         radio_type = self.config.get("radio_type")
         return {
             "radio_type": str(radio_type).lower().strip() if radio_type is not None else None,
             "modem": modem,
             "ports": ports,
-            "firmware": firmware_summary(modem),
+            "firmware": firmware,
         }
 
     def start_flash(self, body: dict) -> Optional[str]:
@@ -272,6 +280,7 @@ class KissModemAPIEndpoints:
             backup_dir = resolve_storage_dir(self.config) / "kiss-backups"
         if not _flash_state.begin():
             return "A flash is already running."
+        self._flashing_modem = modem
         logger.warning(
             "[KissFlash] Flashing build %s on %s (%s) from the web console",
             build["build"],

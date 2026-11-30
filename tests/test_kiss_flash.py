@@ -310,7 +310,15 @@ def test_status_offers_the_update_and_goes_quiet_while_flashing(api, monkeypatch
     assert status["firmware"]["update_available"] is True  # stock firmware answers build 0
     assert status["firmware"]["tool_available"] is True
     assert "path" not in status["firmware"]["builds"][0]
-    km._flash_state.begin()
+    assert status["firmware"]["flashing"] is False
+    assert endpoint.start_flash({"confirm": True, "build": 1}) is None
+    radio_calls = []
+    endpoint._radio = lambda: radio_calls.append(1)  # the port belongs to esptool
     busy = endpoint.build_status()
-    assert busy["modem"] is None  # the port belongs to esptool
+    assert radio_calls == []
+    # A page opened during the flash still knows which board is being flashed.
+    assert busy["modem"]["board"] == "Heltec V3"
+    assert busy["modem"]["connected"] is False
+    assert busy["firmware"]["flashing"] is True
     assert busy["firmware"]["job"]["state"] == "preparing"
+    assert busy["firmware"]["builds"][0]["build"] == 1
