@@ -732,6 +732,13 @@ class SQLiteHandler:
         # executor and one for the event-loop / HTTP threads), eliminating
         # repeated setup overhead while maintaining correct isolation.
         self._local = threading.local()
+        # Noise floor samples waiting to be written. With noise_batch_seconds at 0
+        # every sample is its own commit; above 0 they are written together, at most
+        # that many seconds late, and always before anything reads the table.
+        self.noise_batch_seconds = 0.0
+        self._noise_pending: list = []
+        self._noise_pending_since = 0.0
+        self._noise_lock = threading.Lock()
         self._init_database()
         self._run_migrations()
 
@@ -2297,20 +2304,42 @@ class SQLiteHandler:
         except Exception as e:
             logger.error(f"Failed to store advert in SQLite: {e}")
 
+    NOISE_BATCH_MAX_ROWS = 256
+
     def store_noise_floor(self, record: dict):
         """Store one noise floor sample. ``radio_id`` is NULL on a single-radio node."""
+        row = (
+            record.get("timestamp", time.time()),
+            record.get("noise_floor_dbm"),
+            record.get("radio_id"),
+        )
+        now = time.monotonic()
+        with self._noise_lock:
+            if not self._noise_pending:
+                self._noise_pending_since = now
+            self._noise_pending.append(row)
+            due = (
+                self.noise_batch_seconds <= 0
+                or now - self._noise_pending_since >= self.noise_batch_seconds
+                or len(self._noise_pending) >= self.NOISE_BATCH_MAX_ROWS
+            )
+        if due:
+            self.flush_noise_floor()
+
+    def flush_noise_floor(self) -> None:
+        """Write the pending noise floor samples in one transaction."""
+        with self._noise_lock:
+            rows, self._noise_pending = self._noise_pending, []
+        if not rows:
+            return
         try:
             with self._connect() as conn:
-                conn.execute(
+                conn.executemany(
                     """
                     INSERT INTO noise_floor (timestamp, noise_floor_dbm, radio_id)
                     VALUES (?, ?, ?)
                 """,
-                    (
-                        record.get("timestamp", time.time()),
-                        record.get("noise_floor_dbm"),
-                        record.get("radio_id"),
-                    ),
+                    rows,
                 )
         except Exception as e:
             logger.error(f"Failed to store noise floor in SQLite: {e}")
@@ -3912,6 +3941,7 @@ class SQLiteHandler:
                 limit = max(1, min(1_000_000, int(limit)))
             offset = max(0, int(offset))
             resolver = RadioResolver(radio_profiles)
+            self.flush_noise_floor()
 
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
@@ -3952,6 +3982,7 @@ class SQLiteHandler:
         """
         try:
             cutoff = time.time() - (hours * 3600)
+            self.flush_noise_floor()
 
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row

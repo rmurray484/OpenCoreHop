@@ -40,8 +40,21 @@ class NetworkUsageCollector:
     INTERVAL = 10
 
     def __init__(
-        self, database, *, clock=time.time, counters=None, route_reader=None, interface_stats=None
+        self,
+        database,
+        *,
+        clock=time.time,
+        counters=None,
+        route_reader=None,
+        interface_stats=None,
+        flush_interval=0,
     ):
+        # Seconds between writes to the database. Interfaces are still sampled every
+        # INTERVAL seconds, in memory; 0 writes after every sample. Readers flush
+        # first (see snapshot), so batching never shows stale numbers: it only
+        # spares the storage medium (an SD card) one commit every INTERVAL seconds.
+        self.flush_interval = max(0.0, float(flush_interval or 0))
+        self._last_flush = None
         self.route_reader = route_reader
         self.interface_stats = interface_stats
         self.database = database
@@ -169,13 +182,26 @@ class NetworkUsageCollector:
                 return False
             self._retry = None
             self.error = None
+            self._last_flush = self.clock()
             return True
+
+    def flush_if_due(self):
+        # A pending retry, a first pass and a clock that stepped backwards all write
+        # now; otherwise wait until flush_interval seconds have gone by.
+        now = self.clock()
+        if (
+            self._retry is not None
+            or self._last_flush is None
+            or not 0 <= now - self._last_flush < self.flush_interval
+        ):
+            return self.flush()
+        return False
 
     def _run(self):
         try:
             while not self._stop.is_set():
                 self.sample()
-                self.flush()
+                self.flush_if_due()
                 now = self.clock()
                 if self._last_prune is None or now - self._last_prune >= 3600:
                     try:
@@ -208,6 +234,9 @@ class NetworkUsageCollector:
     def snapshot(self, days=1, *, hours=None) -> dict:
         if hours is None:
             hours = days * 24
+        if self.flush_interval:
+            # Bring what is still in memory into the snapshot being read.
+            self.flush()
         end = int(self.clock() // 60) * 60
         start = end - hours * 3600
         rows, first, covered, names = self.database.get_usage_snapshot(start, end)

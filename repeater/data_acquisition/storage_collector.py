@@ -41,6 +41,31 @@ def _node_airtime_stats(repeater_handler) -> Optional[dict]:
         return None
 
 
+DEFAULT_WRITE_BATCH_SECONDS = 300
+MAX_WRITE_BATCH_SECONDS = 3600
+
+
+def read_write_batch_seconds(config: dict) -> float:
+    """storage.write_batch_seconds: how long periodic statistics wait in memory.
+
+    Network usage counters and noise floor samples are measured every few seconds
+    but are only statistics; committing each one wears flash storage for nothing.
+    They are written together every this many seconds, on shutdown, and whenever
+    something reads them. 0 commits every sample, as upstream does.
+    """
+    storage = config.get("storage")
+    raw = storage.get("write_batch_seconds") if isinstance(storage, dict) else None
+    if raw is None or isinstance(raw, bool):
+        return float(DEFAULT_WRITE_BATCH_SECONDS)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(DEFAULT_WRITE_BATCH_SECONDS)
+    if value != value:  # NaN
+        return float(DEFAULT_WRITE_BATCH_SECONDS)
+    return min(max(value, 0.0), float(MAX_WRITE_BATCH_SECONDS))
+
+
 class StorageCollector:
     def __init__(self, config: dict, local_identity=None, repeater_handler=None):
         self.config = config
@@ -72,8 +97,12 @@ class StorageCollector:
         self.storage_dir = resolve_storage_dir(config)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
 
+        self.write_batch_seconds = read_write_batch_seconds(config)
         self.sqlite_handler = SQLiteHandler(self.storage_dir)
-        self.network_usage = NetworkUsageCollector(self.sqlite_handler)
+        self.sqlite_handler.noise_batch_seconds = self.write_batch_seconds
+        self.network_usage = NetworkUsageCollector(
+            self.sqlite_handler, flush_interval=self.write_batch_seconds
+        )
         self.network_usage.start()
         self.rrd_handler = None
         if self.rrd_enabled:
@@ -892,6 +921,9 @@ class StorageCollector:
         usage = getattr(self, "network_usage", None)
         if usage is not None:
             usage.stop()
+
+        # Samples still batched in memory go to disk before the process ends.
+        self.sqlite_handler.flush_noise_floor()
 
     def set_glass_publisher(self, publish_callback):
         self.glass_publish_callback = publish_callback

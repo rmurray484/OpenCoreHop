@@ -773,6 +773,14 @@ storage:
   # Use a writable path for local/dev (e.g. "./var/openhop_repeater" or "~/var/openhop_repeater").
   storage_dir: "/var/lib/openhop_repeater"
 
+  # Seconds that periodic statistics (network usage counters, noise floor
+  # samples) wait in memory before being written together. They are still
+  # measured as often as before and are written first whenever a page reads
+  # them, so nothing looks different; a power cut loses at most this many
+  # seconds of those statistics. Higher values spare flash storage (SD card).
+  # 0 writes every sample as it is taken. Maximum 3600.
+  write_batch_seconds: 300
+
   # Data retention settings
   retention:
     # Clean up SQLite records older than this many days
