@@ -323,8 +323,17 @@ is_interactive_flag() {
     esac
 }
 
+# OpenCoreHop: unattended mode. "--yes" (or OPENCOREHOP_ASSUME_YES=1) answers yes to every
+# question and prints the messages instead of opening dialogs, so an installation can run
+# from a script, over a plain SSH command or in a test container.
+ASSUME_YES=0
+for _arg in "$@"; do
+    case "$_arg" in --yes|-y) ASSUME_YES=1 ;; esac
+done
+[ "${OPENCOREHOP_ASSUME_YES:-0}" = "1" ] && ASSUME_YES=1
+
 # Check if we're running in an interactive terminal
-if [ ! -t 0 ] || [ -z "$TERM" ]; then
+if [ "$ASSUME_YES" -ne 1 ] && { [ ! -t 0 ] || [ -z "$TERM" ]; }; then
     if [[ "${1:-}" =~ ^(upgrade|start|stop|restart)$ ]] && ! is_interactive_flag "${2:-}"; then
         :
     else
@@ -355,21 +364,37 @@ fi
 
 # Function to show info box
 show_info() {
+    if [ "$ASSUME_YES" -eq 1 ]; then printf '[info] %s: %b\n' "$1" "$2"; return 0; fi
     $DIALOG --backtitle "OpenCoreHop Management" --title "$1" --msgbox "$2" 12 70
 }
 
 # Function to show error box
 show_error() {
+    if [ "$ASSUME_YES" -eq 1 ]; then printf '[error] %b\n' "$1" >&2; return 0; fi
     $DIALOG --backtitle "OpenCoreHop Management" --title "Error" --msgbox "$1" 8 60
 }
 
 # Function to ask yes/no question
 ask_yes_no() {
+    if [ "$ASSUME_YES" -eq 1 ]; then printf '[yes] %s: %b\n' "$1" "$2"; return 0; fi
     $DIALOG --backtitle "OpenCoreHop Management" --title "$1" --yesno "$2" 10 70
+}
+
+# Gauge fed by a pipeline ("NN" and "# message" lines). In unattended mode the messages are
+# printed instead: there is no terminal to draw a gauge on, and a closed gauge breaks the pipe.
+progress_gauge() {
+    if [ "$ASSUME_YES" -eq 1 ]; then
+        while IFS= read -r _line; do
+            case "$_line" in "# "*) printf '  %s\n' "${_line#\# }" ;; esac
+        done
+        return 0
+    fi
+    "$DIALOG" "$@"
 }
 
 # Function to show progress
 show_progress() {
+    if [ "$ASSUME_YES" -eq 1 ]; then printf '[progress] %s: %s\n' "$1" "$3"; return 0; fi
     echo "$2" | $DIALOG --backtitle "OpenCoreHop Management" --title "$1" --gauge "$3" 8 70 0
 }
 
@@ -900,7 +925,7 @@ UPGRADEEOF
     fi
 
     echo "90"; echo "# Installation files complete..."
-    ) | "$DIALOG" --backtitle "OpenCoreHop Management" --title "Installing" --gauge "Setting up openHop Repeater..." 8 70 0
+    ) | progress_gauge --backtitle "OpenCoreHop Management" --title "Installing" --gauge "Setting up openHop Repeater..." 8 70 0
     local pipeline_status=("${PIPESTATUS[@]}")
     set -e
 
@@ -1654,7 +1679,7 @@ uninstall_repeater() {
         fi
 
         echo "100"; echo "# Uninstall complete!"
-        ) | "$DIALOG" --backtitle "OpenCoreHop Management" --title "Uninstalling" --gauge "Removing openHop Repeater..." 8 70 0
+        ) | progress_gauge --backtitle "OpenCoreHop Management" --title "Uninstalling" --gauge "Removing openHop Repeater..." 8 70 0
         local pipeline_status=("${PIPESTATUS[@]}")
         set -e
 
@@ -1668,7 +1693,7 @@ uninstall_repeater() {
             return "${pipeline_status[1]}"
         fi
 
-        show_info "Uninstall Complete" "\nopenHop Repeater has been completely removed.\n\nConfiguration backup saved to /tmp/\n\nThank you for using openHop Repeater!"
+        show_info "Uninstall Complete" "\nopenHop Repeater has been completely removed.\n\nConfiguration backup saved to /tmp/\n\nThank you for using OpenCoreHop!"
         return 0
     fi
 
@@ -1908,7 +1933,7 @@ usage() {
     echo "Usage: $SCRIPT_PATH [action]"
     echo ""
     echo "Actions:"
-    echo "  install   - Install OpenCoreHop"
+    echo "  install   - Install OpenCoreHop (add --yes for an unattended installation)"
     echo "  upgrade   - Upgrade existing installation (CLI is silent by default; use --interactive to show dialogs)"
     echo "  reset     - Reset existing installation to defaults"
     echo "  uninstall - Remove OpenCoreHop"

@@ -8,6 +8,12 @@ and, step by step, our own tools.
 Repeater. Elle est née dans la région YYY (Bas-Saint-Laurent et Gaspésie, Québec) pour un répéteur de terrain alimenté par
 batterie. Les signalements de bogues sont bienvenus, en français ou en anglais.*
 
+## Why this tool
+
+MeshCore now has a **KISS modem** firmware: a small LoRa board on USB becomes the radio of a Linux machine. openHop is the
+one real tool we found that can drive it, with a repeater, companions, rooms and an MQTT observer on a single radio. That is
+the first reason we chose it, and the setup OpenCoreHop is tested on every day.
+
 ## Where this is going
 
 One tool that does three things, each of which can be turned on or off:
@@ -44,6 +50,9 @@ git clone https://github.com/rmurray484/OpenCoreHop.git
 cd OpenCoreHop
 sudo ./manage.sh install
 ```
+
+For an unattended installation (from a script or a plain SSH command), add `--yes`: every question is answered yes and the
+messages are printed instead of shown in dialogs.
 
 `manage.sh` installs and upgrades from this repository. The service, the folders and the Python package keep their openHop
 names (`openhop-repeater`, `/etc/openhop_repeater`, `openhop_repeater`), so an existing openHop installation can be upgraded
