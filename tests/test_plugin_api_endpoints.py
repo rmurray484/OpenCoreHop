@@ -177,3 +177,22 @@ def test_ui_serving_index_assets_spa_and_disabled(tmp_path):
     # Path traversal rejected
     with pytest.raises(cherrypy.HTTPError):
         app._serve_plugin_ui(plugin_id, ("..", "..", "etc", "passwd"))
+
+
+# GoKit: plugins turned off on purpose are not reported as a broken manager.
+def test_list_is_empty_and_calm_when_plugins_are_turned_off(tmp_path, cherrypy_request):
+    cfg = {"storage": {"storage_dir": str(tmp_path)}, "plugins": {"enabled": False}}
+    api = PluginAPIEndpoints(cfg)
+    result = api.index()
+    assert result == {"success": True, "plugins": [], "disabled": True}
+    assert cherrypy.response.status == 200
+
+
+def test_turned_off_is_read_from_the_config_file(tmp_path, cherrypy_request):
+    path = tmp_path / "config.yaml"
+    path.write_text("plugins:\n  enabled: false\n")
+    api = PluginAPIEndpoints({"storage": {"storage_dir": str(tmp_path)}, "plugins": {"enabled": True}}, str(path))
+    assert api.index()["disabled"] is True
+    path.write_text("plugins:\n  enabled: true\n")
+    result = api.index()
+    assert result["success"] is False and cherrypy.response.status == 503

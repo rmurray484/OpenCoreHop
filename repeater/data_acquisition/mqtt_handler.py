@@ -3,6 +3,8 @@ import binascii
 import json
 import logging
 import threading
+import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
@@ -10,6 +12,14 @@ import paho.mqtt.client as mqtt
 
 from repeater import __version__
 from repeater.presets import get_preset
+
+# Packets published while a broker is briefly unreachable (token refresh, network drop) are
+# kept and sent on reconnect instead of being dropped. Their payload already carries the time
+# they were heard; MC2MQTT servers such as Beacon replace a timestamp more than 30 min away from
+# server time, so older entries are discarded rather than published with a wrong time.
+BACKLOG_TOPICS = ("packets", "packet")
+BACKLOG_MAX_DEFAULT = 2000
+BACKLOG_MAX_AGE_S_DEFAULT = 25 * 60
 
 # Try to import paho-mqtt error code mappings
 try:
@@ -274,6 +284,11 @@ class _BrokerConnection:
         # keepalives and resends are not counted. Callers of publish() hold the pusher's _lock.
         self._sent_lock = threading.Lock()
         self._sent = {"messages": 0, "payload_bytes": 0}
+        self._backlog_max = int(broker.get("backlog_max", BACKLOG_MAX_DEFAULT))
+        self._backlog_max_age_s = float(broker.get("backlog_max_age_seconds", BACKLOG_MAX_AGE_S_DEFAULT))
+        self._backlog = deque(maxlen=max(0, self._backlog_max))
+        self._backlog_lock = threading.Lock()
+        self._backlog_dropped = 0
 
         self._tls_verified = False
 
@@ -371,6 +386,8 @@ class _BrokerConnection:
                 self._reconnect_timer = None
             if self.use_jwt_auth:
                 self._schedule_jwt_refresh()  # Schedule proactive JWT refresh
+            if self._backlog:
+                threading.Thread(target=self._flush_backlog, daemon=True).start()
             if self._on_connect_callback:
                 self._on_connect_callback(self.broker["name"])
         else:
@@ -593,6 +610,45 @@ class _BrokerConnection:
             logger.warning(f"Cannot publish to {self.broker['name']} - not connected")
         return None
 
+    def buffer(self, subtopic: str, payload: str, retain: bool = False, qos: int = 0) -> bool:
+        """Keep a packet published while disconnected; it is sent on reconnect."""
+        if subtopic not in BACKLOG_TOPICS or self._backlog.maxlen == 0:
+            return False
+        with self._backlog_lock:
+            if len(self._backlog) == self._backlog.maxlen:
+                self._backlog_dropped += 1  # deque drops the oldest entry
+            self._backlog.append((time.monotonic(), subtopic, payload, retain, qos))
+        return True
+
+    def _flush_backlog(self):
+        """Publish what was kept while disconnected, oldest first, skipping stale entries."""
+        sent = expired = 0
+        now = time.monotonic()
+        with self._backlog_lock:
+            items = list(self._backlog)
+            self._backlog.clear()
+            dropped, self._backlog_dropped = self._backlog_dropped, 0
+        for i, (queued_at, subtopic, payload, retain, qos) in enumerate(items):
+            if now - queued_at > self._backlog_max_age_s:
+                expired += 1
+                continue
+            if not self._running:
+                # Lost the connection again: keep the rest for the next reconnect.
+                with self._backlog_lock:
+                    self._backlog.extendleft(reversed(items[i:]))
+                break
+            result = self.publish(subtopic, payload, retain=retain, qos=qos)
+            if getattr(result, "rc", None) == mqtt.MQTT_ERR_SUCCESS:
+                sent += 1
+        if sent or expired or dropped:
+            logger.info(
+                "Sent %d packet(s) kept while %s was unreachable (%d too old, %d dropped: backlog full)",
+                sent, self.broker["name"], expired, dropped,
+            )
+
+    def backlog_size(self) -> int:
+        return len(self._backlog)
+
     def is_enabled(self) -> bool:
         """Check if connection is enabled"""
         return self.enabled
@@ -686,7 +742,14 @@ class MeshCoreToMqttPusher:
         self.node_name = node_info["node_name"]
         self.local_identity = local_identity
         self.public_key = public_key
-        self.jwt_expiry_minutes = jwt_expiry_minutes
+        # Token lifetime: brokers built on meshcore-decoder only check `exp` when a client
+        # connects, so a longer token just means fewer proactive reconnects (each one drops
+        # whatever is published while it lasts). Configurable as mqtt_brokers.jwt_expiry_minutes.
+        try:
+            configured = int((config.get("mqtt_brokers") or {}).get("jwt_expiry_minutes") or 0)
+        except (TypeError, ValueError):
+            configured = 0
+        self.jwt_expiry_minutes = configured if 1 <= configured <= 1440 else jwt_expiry_minutes
         self.app_version = __version__
         self.radio_config = node_info["radio_config"]
         self.stats_provider = stats_provider
@@ -1163,6 +1226,8 @@ class MeshCoreToMqttPusher:
                     result = conn.publish(subtopic, message, retain=retain, qos=qos)
                     results.append((conn.broker["name"], result))
                     _trace(f"Published to {conn.broker['name']} -- {subtopic}")
+                elif conn.enabled and conn.buffer(subtopic, message, retain=retain, qos=qos):
+                    results.append((conn.broker["name"], "Buffered until reconnect"))
                 elif not conn.enabled:
                     results.append((conn.broker["name"], "Skipped due to being disabled"))
 

@@ -278,6 +278,11 @@ class APIEndpoints:
         # Create nested plugins object for /api/plugins/* routes
         self.plugins = PluginAPIEndpoints(self.config, self._config_path)
 
+        # GoKit: offline map tiles served by the repeater (/api/tiles/*)
+        from .tile_endpoints import TileAPIEndpoints
+
+        self.tiles = TileAPIEndpoints(self.config)
+
     def _is_cors_enabled(self):
         return self.config.get("web", {}).get("cors_enabled", False)
 
@@ -6866,7 +6871,13 @@ class APIEndpoints:
             # Hot reload - register identity immediately
             registration_success = False
             companion_activation_error = None
-            if identity_type == "room_server" and self.daemon_instance:
+            # GoKit: a room with no password is not registered for logins; giving it one
+            # later is a live reload (see update_identity), so no restart is needed.
+            new_settings = new_identity.get("settings") or {}
+            room_waits_for_password = identity_type == "room_server" and not (
+                new_settings.get("admin_password") or new_settings.get("guest_password")
+            )
+            if identity_type == "room_server" and self.daemon_instance and not room_waits_for_password:
                 try:
                     from openhop_core import LocalIdentity
 
@@ -6942,6 +6953,11 @@ class APIEndpoints:
                     message = (
                         f"Companion '{name}' created successfully. Restart required to activate."
                     )
+            elif room_waits_for_password:
+                message = (
+                    f"Room '{name}' created. It will accept logins once it has an admin or guest "
+                    "password; setting one applies immediately, no restart needed."
+                )
             else:
                 message = (
                     f"Identity '{name}' created successfully and activated immediately!"
@@ -6951,7 +6967,9 @@ class APIEndpoints:
             if key_was_generated:
                 message += " Identity key was auto-generated."
 
-            return self._success(new_identity, message=message)
+            # A restart helps only when a live activation failed for a reason a restart fixes.
+            restart_required = not registration_success and not companion_activation_error and not room_waits_for_password
+            return self._success(new_identity, message=message, restart_required=restart_required)
 
         except cherrypy.HTTPError:
             raise
@@ -7108,7 +7126,8 @@ class APIEndpoints:
                         f"trimmed {trimmed_count} contact(s) to fit the new limit. "
                         "Restart required to apply changes."
                     )
-                return self._success(identity, message=message)
+                # Companion settings are not applied live: a restart is really needed.
+                return self._success(identity, message=message, restart_required=True)
 
             # Room server path
             if not name_s:
@@ -7358,7 +7377,9 @@ class APIEndpoints:
                     f"Identity '{name_s}' updated successfully (settings only, no reload needed)."
                 )
 
-            return self._success(identity, message=message)
+            return self._success(
+                identity, message=message, restart_required=bool(needs_reload and not registration_success)
+            )
 
         except cherrypy.HTTPError:
             raise
@@ -7444,7 +7465,9 @@ class APIEndpoints:
                         "Restart required to fully remove."
                     )
                 )
-                return self._success({"name": resolved_name}, message=message)
+                return self._success(
+                    {"name": resolved_name}, message=message, restart_required=not unregister_success
+                )
 
             # Room server path
             if not name_s:
@@ -7518,7 +7541,9 @@ class APIEndpoints:
                 )
 
             return self._success(
-                {"name": name_s, "acl_cleanup_error": acl_cleanup_error}, message=message
+                {"name": name_s, "acl_cleanup_error": acl_cleanup_error},
+                message=message,
+                restart_required=not unregister_success,
             )
 
         except cherrypy.HTTPError:

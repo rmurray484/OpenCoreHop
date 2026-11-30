@@ -9,6 +9,10 @@ Requires=dbus.socket
 
 [Service]
 Type=simple
+# A Pi has no clock of its own: give the system up to 30 s to get the time from the network,
+# or uptimes, packet times and advert cadence are computed from a wrong date. Bounded on purpose:
+# a repeater with no Internet (field kit) must still start. Waiting on time-sync.target would not.
+ExecStartPre=/bin/sh -c 'i=0; while [ $i -lt 30 ] && [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]; do sleep 1; i=$((i+1)); done; exit 0'
 User=repeater
 Group=repeater
 WorkingDirectory=/var/lib/openhop_repeater

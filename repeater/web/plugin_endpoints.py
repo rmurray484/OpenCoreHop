@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import cherrypy
+import yaml
 
 from repeater.config import resolve_storage_dir
 from repeater.plugins.ipc import (
@@ -41,7 +42,24 @@ class PluginAPIEndpoints:
         storage_dir = resolve_storage_dir(self.config, config_path=self.config_path)
         return resolve_plugin_socket_path(self.config, storage_dir=storage_dir)
 
+    def _plugins_disabled(self) -> bool:
+        """GoKit: True when the operator turned plugins off (plugins.enabled: false).
+
+        Read from the config file when there is one, as the plugin-manager unit's
+        ExecCondition does, so a change saved elsewhere is seen at once.
+        """
+        plugins = self.config.get("plugins")
+        if self.config_path:
+            try:
+                with open(self.config_path, encoding="utf-8") as handle:
+                    plugins = (yaml.safe_load(handle) or {}).get("plugins")
+            except Exception:
+                pass
+        return isinstance(plugins, dict) and plugins.get("enabled") is False
+
     def _client_or_raise(self) -> PluginIPCClient:
+        if self._plugins_disabled():
+            raise PluginManagerUnavailable("Plugins are turned off (plugins.enabled is false)")
         path = self._socket_path()
         if self._client is None or self._client.socket_path != path:
             self._client = PluginIPCClient(path)
@@ -115,6 +133,10 @@ class PluginAPIEndpoints:
             return ""
         if cherrypy.request.method not in ("GET", "HEAD"):
             raise cherrypy.HTTPError(405)
+
+        if self._plugins_disabled():
+            # Turned off on purpose: an empty list, not a "manager unavailable" alarm.
+            return self._ok({"plugins": [], "disabled": True})
 
         def _do():
             client = self._client_or_raise()

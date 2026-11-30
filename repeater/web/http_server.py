@@ -718,6 +718,10 @@ class HTTPStatsServer:
                 "/api/config_import": {
                     "tools.require_auth.on": False,
                 },
+                # GoKit: offline base map tiles are public like any base map
+                "/api/tiles": {
+                    "tools.require_auth.on": False,
+                },
             }
 
             # Add WebSocket configuration to main config if available

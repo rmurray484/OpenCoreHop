@@ -409,7 +409,7 @@ class TestDirectForward:
         pkt.path_len = 0
         result = handler.direct_forward(pkt)
         assert result is None
-        assert "no path" in pkt.drop_reason
+        assert "last hop" in pkt.drop_reason
 
     def test_none_path_dropped(self, handler):
         pkt = Packet()
@@ -510,7 +510,7 @@ class TestForwardMultipartDirect:
         pkt.path_len = 0
         result = handler.forward_multipart_direct(pkt)
         assert result is None
-        assert "no path" in pkt.drop_reason
+        assert "last hop" in pkt.drop_reason
 
     def test_wrong_next_hop_multipart_dropped(self, handler):
         pkt = _make_multipart_ack_packet(path=bytes([0xFF, 0xCC]))
@@ -700,7 +700,7 @@ class TestForwardRoutedAck:
         pkt.path_len = 0
         result = handler.forward_routed_ack(pkt)
         assert result is None
-        assert "no path" in pkt.drop_reason
+        assert "last hop" in pkt.drop_reason
 
     def test_wrong_next_hop_ack_dropped(self, handler):
         pkt = _make_direct_ack_packet(path=bytes([0xFE, 0xCC]))
@@ -1488,7 +1488,7 @@ class TestGetDropReason:
         pkt = _make_direct_packet(path=b"")
         pkt.path_len = 0
         reason = handler._get_drop_reason(pkt)
-        assert "no path" in reason
+        assert "last hop" in reason
 
 
 # ===================================================================
@@ -1656,6 +1656,30 @@ class TestNeighbourLinkObservation:
         await handler(pkt, {"rssi": -70, "snr": 2.0}, local_transmission=True)
 
         assert handler.neighbour_link_tracker.snapshot() == []
+
+    @pytest.mark.asyncio
+    async def test_local_transmission_has_no_rssi_snr_and_is_not_published(self, handler):
+        """A packet sent from here was never received: no RSSI/SNR, not an MQTT reception."""
+        handler.config["repeater"]["mode"] = "no_tx"
+        pkt = _make_hashed_flood_packet(["11", "22"], hash_size=1)
+
+        await handler(pkt, {"rssi": 0, "snr": 0.0}, local_transmission=True)
+
+        record = handler.storage.record_packet.call_args.args[0]
+        assert record["rssi"] is None and record["snr"] is None and record["score"] is None
+        assert record["local_origin"] is True
+        assert handler.storage.record_packet.call_args.kwargs["skip_mqtt"] is True
+
+    @pytest.mark.asyncio
+    async def test_placeholder_zero_metadata_is_not_a_reception(self, handler):
+        """0 dBm with 0 dB is placeholder metadata, never a real reception."""
+        handler.config["repeater"]["mode"] = "no_tx"
+        pkt = _make_hashed_flood_packet(["11", "22"], hash_size=1)
+
+        await handler(pkt, {"rssi": 0, "snr": 0.0}, local_transmission=False)
+
+        record = handler.storage.record_packet.call_args.args[0]
+        assert record["rssi"] is None and record["snr"] is None and record["score"] is None
 
     @pytest.mark.asyncio
     async def test_transport_flood_is_observed(self, handler):
@@ -2124,7 +2148,7 @@ BAD_PACKETS = [
         "bad_direct_empty_path",
         "Direct packet with empty path",
         lambda: _make_direct_packet(path=b""),
-        "no path",
+        "last hop",
     ),
     (
         "bad_direct_none_path",
@@ -2132,7 +2156,7 @@ BAD_PACKETS = [
         lambda: (lambda p: (setattr(p, "path", None), setattr(p, "path_len", 0), p)[-1])(
             _make_direct_packet()
         ),
-        "no path",
+        "last hop",
     ),
     (
         "bad_flood_policy_off",
@@ -2178,7 +2202,7 @@ BAD_PACKETS = [
         "bad_transport_direct_empty_path",
         "Transport direct with empty path",
         lambda: _make_transport_direct_packet(path=b""),
-        "no path",
+        "last hop",
     ),
     (
         "bad_transport_direct_none_path",
@@ -2186,7 +2210,7 @@ BAD_PACKETS = [
         lambda: (lambda p: (setattr(p, "path", None), setattr(p, "path_len", 0), p)[-1])(
             _make_transport_direct_packet()
         ),
-        "no path",
+        "last hop",
     ),
     (
         "bad_flood_payload_255_zeros",
@@ -3053,3 +3077,15 @@ class TestEngineRecordAndCleanupHelpers:
         handler.cleanup()
 
         fake_task.cancel.assert_called_once()
+
+
+def test_read_noise_floor_treats_zero_dbm_as_no_reading():
+    """A 0 dBm answer from the radio is not a noise floor: report no reading."""
+    from repeater.engine import RepeaterHandler
+
+    radio = MagicMock()
+    radio.get_noise_floor.return_value = 0
+    assert RepeaterHandler._read_noise_floor(radio) is None
+
+    radio.get_noise_floor.return_value = -112
+    assert RepeaterHandler._read_noise_floor(radio) == -112

@@ -382,19 +382,6 @@ cat > "$NOTES_TMP" <<'NOTES'
     openHop Repeater LXC
   </h2>
 
-  <p style="margin: 16px 0;">
-    <a
-      href="https://buymeacoffee.com/rightup"
-      target="_blank"
-      rel="noopener noreferrer"
-    >
-      <img
-        src="https://img.shields.io/badge/❤️-Support%20openHop-FF5E5B"
-        alt="Support openHop"
-      />
-    </a>
-  </p>
-
   <p style="margin: 12px 0;">
     <a
       href="https://docs.openhop.dev/projects/openhop-repeater/"

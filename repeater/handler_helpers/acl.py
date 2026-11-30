@@ -715,7 +715,13 @@ class ACL:
             ]
 
     def _is_replay(self, client: ClientInfo, timestamp: int) -> bool:
-        if timestamp <= client.last_timestamp:
+        if timestamp == client.last_timestamp:
+            # The same login again: a client that missed the reply resends the
+            # request unchanged, and the mesh can deliver one packet twice.
+            # Still refused, as firmware does, but it is not an attack.
+            logger.info(f"Repeated login ignored (same timestamp={timestamp} as the last one)")
+            return True
+        if timestamp < client.last_timestamp:
             logger.warning(
                 f"Possible replay attack! timestamp={timestamp}, last={client.last_timestamp}"
             )

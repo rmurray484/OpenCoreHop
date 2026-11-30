@@ -1,3 +1,57 @@
+# OpenCoreHop
+
+**A MeshCore repeater for Raspberry Pi-class hardware, with a web console.** OpenCoreHop is an independent build based on
+[openHop Repeater](https://github.com/openhop-dev/openhop_repeater) (MIT). It keeps the openHop engine and adds our own fixes
+and, step by step, our own tools.
+
+*Un répéteur MeshCore pour Raspberry Pi, avec une console web. OpenCoreHop est une version indépendante, basée sur openHop
+Repeater. Elle est née dans la région YYY (Bas-Saint-Laurent et Gaspésie, Québec) pour un répéteur de terrain alimenté par
+batterie. Les signalements de bogues sont bienvenus, en français ou en anglais.*
+
+## Where this is going
+
+One tool that does three things, each of which can be turned on or off:
+
+1. **Manage** the repeater (what openHop does today, with our fixes).
+2. **Map**: nodes, neighbours and contacts on an offline-capable map.
+3. **Communicate**: MeshCore messages, channels and rooms from the same screen.
+
+Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Extra tools are optional.
+
+## What is different from openHop today
+
+- Periodic adverts keep their cadence across restarts (a daemon restarted more often than the advert interval never advertised).
+- The service waits for the system clock at start, 30 s at most, so a repeater with no Internet still starts.
+- MQTT packets are kept while a broker is unreachable and sent on reconnect.
+- True values for the repeater's own transmissions and for zero-hop packets; a 0 dBm noise floor reading is treated as no reading.
+- CPU usage on the System Stats page is the real system load, not the cost of the page's own request.
+- Packets delivered to a local identity are no longer counted as drops; routine events are no longer logged as faults.
+- Offline map tiles and a neighbour radar in the web console.
+- The built-in updater reads this repository, so an update never replaces OpenCoreHop with another build.
+- No donation links. We do not ask for coffee.
+
+## Status
+
+Early. It runs every day on our own field kit (Raspberry Pi Zero 2 W with a Heltec LoRa board as a KISS modem). Other
+hardware is expected to behave as it does with openHop, but we have not tested it.
+
+The installer scripts in this repository (`manage.sh`, the Proxmox script, Docker files) still come from openHop and still
+install openHop, not OpenCoreHop. Installation instructions for OpenCoreHop are not written yet.
+
+## Bugs and ideas
+
+Please open an issue: <https://github.com/rmurray484/OpenCoreHop/issues>. Say what hardware you run, what you expected and
+what happened. Fixes that are useful to everyone are also offered to the openHop project.
+
+## Credits and licence
+
+OpenCoreHop exists because of the work of the openHop / pyMC authors and of the MeshCore project. It is distributed under
+the same MIT licence (see `LICENSE`). OpenCoreHop is not an official MeshCore or openHop product.
+
+---
+
+The rest of this page is the original openHop Repeater README, kept for reference. Its links point to the openHop project.
+
 # openHop Repeater
 
 Lightweight Python MeshCore repeater daemon built on `openhop_core`.

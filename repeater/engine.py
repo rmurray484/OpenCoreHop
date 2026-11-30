@@ -87,6 +87,12 @@ class DropReason(str, Enum):
     PATH_TOO_LONG = "Path too long"
     INVALID_ADVERT = "Invalid advert packet"
     MULTIPART = "Multipart"
+    # Not a drop: the packet reached one of this node's own identities (companion,
+    # room, repeater login...), so there was nothing to relay.
+    DELIVERED_LOCALLY = "Delivered locally"
+    # Not a drop either: a direct packet with no remaining path is a zero-hop broadcast
+    # for the neighbours in range, or a packet at its last hop; it is never relayed.
+    ZERO_HOP = "Zero-hop or last hop"
 
     # Python 3.11+ formats a (str, Enum) member as "DropReason.X" under str()/%s;
     # return the value so log lines and stored records keep the plain reason text.
@@ -153,6 +159,22 @@ class FanoutTxResult:
             if result.success:
                 return result
         return self.results[0] if self.results else None
+
+
+_ZERO_NOISE_FLOOR = {"count": 0, "warned_at": 0.0}
+
+
+def _warn_zero_noise_floor() -> None:
+    """Count 0 dBm noise floor readings; warn at most every 10 minutes."""
+    _ZERO_NOISE_FLOOR["count"] += 1
+    now = time.time()
+    if now - _ZERO_NOISE_FLOOR["warned_at"] >= 600:
+        _ZERO_NOISE_FLOOR["warned_at"] = now
+        logger.warning(
+            "Radio reported a 0 dBm noise floor (%d reading(s) so far); ignored. "
+            "A modem reset usually clears this.",
+            _ZERO_NOISE_FLOOR["count"],
+        )
 
 
 class RepeaterHandler(BaseHandler):
@@ -238,6 +260,7 @@ class RepeaterHandler(BaseHandler):
         self.rx_count = 0
         self.forwarded_count = 0
         self.dropped_count = 0
+        self.delivered_local_count = 0
         self.max_recent_packets = 50
         self.recent_packets = deque(maxlen=self.max_recent_packets)
         self._recent_hash_index = {}
@@ -266,6 +289,7 @@ class RepeaterHandler(BaseHandler):
         self.noise_floor_interval = NOISE_FLOOR_INTERVAL  # 30 seconds
         self._background_task = None
         self._cached_noise_floor = None
+        self._noise_floor_diag_tick = 0  # GoKit: modem noise floor diagnostics every 10 samples
         # Last sample per radio id, on a fabric only. /stats reports the default
         # radio's figure as it always has; this carries the others so a bridge's
         # sidebar curves all advance on the same beat.
@@ -677,6 +701,11 @@ class RepeaterHandler(BaseHandler):
             lbt_channel_busy=lbt_channel_busy,
             packet_hash=pkt_hash_full,
         )
+        if local_transmission:
+            # Originated here (own adverts, companion and room sends): the radio never
+            # received it, so there is no RSSI/SNR to report. Storing 0 dBm / 0 dB made
+            # these packets look faulty and pulled the average RSSI and SNR towards 0.
+            packet_record.update(rssi=None, snr=None, score=None, local_origin=True)
 
         # Store packet record to persistent storage
         # Skip mqtt only for invalid packets (not duplicates or operational drops)
@@ -689,6 +718,8 @@ class RepeaterHandler(BaseHandler):
                     DropReason.PATH_TOO_LONG,
                 )
                 skip_mqtt = drop_reason in invalid_reasons if drop_reason else False
+                # An observer reports what it receives; its own sends are not receptions.
+                skip_mqtt = skip_mqtt or local_transmission
                 self.storage.record_packet(packet_record, skip_mqtt=skip_mqtt, tx_egress=tx_egress)
             except Exception as e:
                 logger.error(f"Failed to store packet record: {e}")
@@ -725,6 +756,8 @@ class RepeaterHandler(BaseHandler):
         self.rx_count += 1
         if packet_record.get("transmitted", False):
             self.forwarded_count += 1
+        elif packet_record.get("drop_reason") == DropReason.DELIVERED_LOCALLY:
+            self.delivered_local_count += 1
         else:
             self.dropped_count += 1
 
@@ -778,6 +811,8 @@ class RepeaterHandler(BaseHandler):
             ),
             packet_hash=packet.calculate_packet_hash().hex().upper(),
         )
+        if not packet_record.get("transmitted") and not packet_record.get("drop_reason"):
+            packet_record["drop_reason"] = DropReason.DELIVERED_LOCALLY
         try:
             self.storage.record_packet(packet_record, skip_mqtt=False)
         except Exception as e:
@@ -1015,6 +1050,12 @@ class RepeaterHandler(BaseHandler):
         every radio that successfully transmitted this logical packet.
         """
         pkt_hash = packet_hash or packet.calculate_packet_hash().hex().upper()
+        if rssi == 0 and not snr:
+            # Locally created packets reach the engine with placeholder metadata (0 dBm,
+            # 0 dB). A real reception never reports both at once (a 0 dBm signal has a high
+            # SNR), so record "no reception" rather than skewing RSSI/SNR averages.
+            rssi = None
+            snr = None
         payload = getattr(packet, "payload", None)
         payload_len = len(payload or b"")
         upstream_hash, upstream_hash_size = self.neighbour_link_tracker.get_upstream_peer_identity(
@@ -1059,14 +1100,18 @@ class RepeaterHandler(BaseHandler):
             "length": payload_len,
             "rssi": rssi,
             "snr": snr,
-            "score": flood_rx_metrics(
-                packet.get_raw_length() if hasattr(packet, "get_raw_length") else 0,
-                snr,
-                self.radio_config["spreading_factor"],
-                self.radio_config["bandwidth"],
-                self.radio_config["coding_rate"],
-                self.radio_config["preamble_length"],
-            ).score,
+            "score": (
+                None
+                if snr is None
+                else flood_rx_metrics(
+                    packet.get_raw_length() if hasattr(packet, "get_raw_length") else 0,
+                    snr,
+                    self.radio_config["spreading_factor"],
+                    self.radio_config["bandwidth"],
+                    self.radio_config["coding_rate"],
+                    self.radio_config["preamble_length"],
+                ).score
+            ),
             "tx_delay_ms": tx_delay_ms,
             "rx_radio_id": rx_radio_id
             or getattr(packet, "_rx_radio_id", None)
@@ -1128,7 +1173,9 @@ class RepeaterHandler(BaseHandler):
 
         if route_type == ROUTE_TYPE_DIRECT:
             hash_size = packet.get_path_hash_size()
-            if not packet.path or len(packet.path) < hash_size:
+            if not packet.path:
+                return DropReason.ZERO_HOP
+            if len(packet.path) < hash_size:
                 return DropReason.DIRECT_NO_PATH
             next_hop = bytes(packet.path[:hash_size])
             if next_hop != self.local_hash_bytes[:hash_size]:
@@ -1418,7 +1465,10 @@ class RepeaterHandler(BaseHandler):
         hop_count = packet.get_path_hash_count()
 
         # Check if we're the next hop
-        if not packet.path or len(packet.path) < hash_size:
+        if not packet.path:
+            packet.drop_reason = DropReason.ZERO_HOP
+            return None
+        if len(packet.path) < hash_size:
             packet.drop_reason = DropReason.DIRECT_NO_PATH
             return None
 
@@ -1490,7 +1540,10 @@ class RepeaterHandler(BaseHandler):
 
         # We must be the next hop (a final-hop multipart has no remaining path and
         # is handled locally, not forwarded).
-        if not packet.path or len(packet.path) < hash_size:
+        if not packet.path:
+            packet.drop_reason = DropReason.ZERO_HOP
+            return None
+        if len(packet.path) < hash_size:
             packet.drop_reason = DropReason.DIRECT_NO_PATH
             return None
         if bytes(packet.path[:hash_size]) != self.local_hash_bytes[:hash_size]:
@@ -1590,7 +1643,10 @@ class RepeaterHandler(BaseHandler):
         hop_count = packet.get_path_hash_count()
 
         # A final-hop ACK (no remaining path) is consumed locally, never relayed.
-        if not packet.path or len(packet.path) < hash_size:
+        if not packet.path:
+            packet.drop_reason = DropReason.ZERO_HOP
+            return None
+        if len(packet.path) < hash_size:
             packet.drop_reason = DropReason.DIRECT_NO_PATH
             return None
         if bytes(packet.path[:hash_size]) != self.local_hash_bytes[:hash_size]:
@@ -2413,7 +2469,15 @@ class RepeaterHandler(BaseHandler):
         """Read one radio's noise floor, or None when it cannot answer."""
         try:
             if radio is not None and hasattr(radio, "get_noise_floor"):
-                return radio.get_noise_floor()
+                value = radio.get_noise_floor()
+                if value == 0:
+                    # Some modems (seen on a Heltec V3 running the MeshCore KISS modem
+                    # firmware) start answering 0 dBm after a few hours, until they are
+                    # reset. 0 dBm is not a real LoRa noise floor: treat it as no reading
+                    # so it is not stored, charted or published over MQTT.
+                    _warn_zero_noise_floor()
+                    return None
+                return value
             return None
         except Exception as e:
             logger.debug(f"Failed to get noise floor: {e}")
@@ -2552,6 +2616,7 @@ class RepeaterHandler(BaseHandler):
             "rx_count": self.rx_count,
             "forwarded_count": self.forwarded_count,
             "dropped_count": self.dropped_count,
+            "delivered_local_count": self.delivered_local_count,
             "recv_flood_count": self.recv_flood_count,
             "recv_direct_count": self.recv_direct_count,
             "sent_flood_count": self.sent_flood_count,
@@ -2699,6 +2764,30 @@ class RepeaterHandler(BaseHandler):
             await asyncio.sleep(30)
             self._background_task = asyncio.create_task(self._background_timer_loop())
 
+    def _log_modem_noise_diag(self):
+        """GoKit: log the noise floor diagnostics our KISS modem firmware appends to GET_STATS."""
+        try:
+            import struct
+
+            from openhop_core.hardware.kiss_modem_wrapper import CMD_GET_STATS, RESP_STATS
+
+            radio = self.dispatcher.radio if self.dispatcher else None
+            if radio is None or not hasattr(radio, "_send_command"):
+                return
+            resp = radio._send_command(CMD_GET_STATS, timeout=2.0)
+            if not resp or resp[0] != RESP_STATS or len(resp[1]) < 32:
+                return
+            rx, tx, err, agc, done, ms, samples, state, receiving, sampling, reported = struct.unpack(
+                "<IIIIIIHBBhh", resp[1][:32]
+            )
+            logger.info(
+                "Modem noise diag: agc_resets=%d floor_done=%d ms_since_done=%d samples=%d "
+                "state=%d receiving=%d sampling_floor=%d reported_floor=%d rx=%d tx=%d errors=%d",
+                agc, done, ms, samples, state, receiving, sampling, reported, rx, tx, err,
+            )
+        except Exception as e:
+            logger.debug(f"Modem noise diag failed: {e}")
+
     async def _record_noise_floor_async(self):
         """Sample every radio's noise floor and persist it against that radio.
 
@@ -2710,6 +2799,9 @@ class RepeaterHandler(BaseHandler):
             return
 
         loop = asyncio.get_running_loop()
+        self._noise_floor_diag_tick += 1
+        if self._noise_floor_diag_tick % 10 == 1:
+            await loop.run_in_executor(None, self._log_modem_noise_diag)
         sampled = self._sampling_radios()
         # A radio that has left the fabric keeps no stale figure in /stats.
         live_ids = {radio_id for radio_id, _ in sampled if radio_id is not None}

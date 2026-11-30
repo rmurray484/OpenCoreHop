@@ -619,7 +619,7 @@ class TestDirectForwardMultiByte:
         pkt = _make_direct_packet(b"", hash_size=2, hash_count=0)
         result = h.direct_forward(pkt)
         assert result is None
-        assert "no path" in (pkt.drop_reason or "").lower()
+        assert "last hop" in (pkt.drop_reason or "").lower()
 
     def test_path_too_short_for_hash_size(self):
         """If path has fewer bytes than hash_size, reject."""

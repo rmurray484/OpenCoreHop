@@ -41,8 +41,11 @@ logger = logging.getLogger("HTTPServer")
 # ---------------------------------------------------------------------------
 # Repository constants
 # ---------------------------------------------------------------------------
-GITHUB_OWNER = "openhop-dev"
-GITHUB_REPO = "openhop_repeater"
+# OpenCoreHop: updates come from our own repository, never from the upstream openHop one
+# (an upstream update would replace this build and drop our fixes). Until that repository
+# publishes versions, the update check simply finds nothing to install.
+GITHUB_OWNER = os.environ.get("OPENCOREHOP_UPDATE_OWNER", "rmurray484")
+GITHUB_REPO = os.environ.get("OPENCOREHOP_UPDATE_REPO", "OpenCoreHop")
 GITHUB_RAW_BASE = f"https://raw.githubusercontent.com/{GITHUB_OWNER}/{GITHUB_REPO}"
 GITHUB_API_BASE = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
 PACKAGE_NAME = "openhop_repeater"

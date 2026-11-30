@@ -27,7 +27,7 @@ class _FakeIdentity:
         return self._pk
 
 
-def _make_config(disallowed=None) -> dict:
+def _make_config(disallowed=None, **broker_extra) -> dict:
     broker = {
         "name": "test-broker",
         "enabled": True,
@@ -40,6 +40,7 @@ def _make_config(disallowed=None) -> dict:
     }
     if disallowed is not None:
         broker["disallowed_packet_types"] = disallowed
+    broker.update(broker_extra)
     return {
         "repeater": {"node_name": "test-node"},
         "radio_type": "sx1262",
@@ -137,7 +138,7 @@ def test_a_filtered_broker_is_not_reported_as_an_absent_connection():
 
 def test_a_genuinely_absent_connection_still_warns():
     """The warning has to keep working, or the fix trades one silence for another."""
-    pusher, _ = _capturing_pusher(_make_config())
+    pusher, _ = _capturing_pusher(_make_config(backlog_max=0))
     pusher.connections[0]._running = False
 
     with patch("repeater.data_acquisition.mqtt_handler.logger") as log:
@@ -342,3 +343,45 @@ def test_trace_record_carries_the_ingress_radio_on_a_multi_radio_node():
     """A trace is as much a bridge observation as any other packet."""
     assert _trace_record(rx_radio_id="link")["rx_radio_id"] == "link"
     assert _trace_record()["rx_radio_id"] is None
+
+
+def test_packets_published_while_disconnected_are_sent_on_reconnect():
+    """A token refresh or a network drop must not lose the packets heard meanwhile."""
+    pusher, captured = _capturing_pusher(_make_config())
+    conn = pusher.connections[0]
+    conn._running = False
+
+    with patch("repeater.data_acquisition.mqtt_handler.logger") as log:
+        results = pusher.publish_packet(_packet_payload(TXT_MSG))
+    assert results == [("test-broker", "Buffered until reconnect")]
+    assert not log.warning.called
+    assert captured == [] and conn.backlog_size() == 1
+
+    conn._running = True
+    conn._flush_backlog()
+    assert len(captured) == 1 and conn.backlog_size() == 0
+    assert captured[0]["topic"].endswith("/packets")
+
+
+def test_backlog_skips_packets_too_old_for_a_correct_timestamp():
+    """Beacon replaces timestamps more than 30 min off; such entries are discarded."""
+    pusher, captured = _capturing_pusher(_make_config(backlog_max_age_seconds=60))
+    conn = pusher.connections[0]
+    conn._running = False
+    pusher.publish_packet(_packet_payload(TXT_MSG))
+    queued_at, *rest = conn._backlog[0]
+    conn._backlog[0] = (queued_at - 120, *rest)
+
+    conn._running = True
+    conn._flush_backlog()
+    assert captured == [] and conn.backlog_size() == 0
+
+
+def test_status_is_not_buffered():
+    """Only packets are kept; a stale status is useless once reconnected."""
+    pusher, captured = _capturing_pusher(_make_config())
+    conn = pusher.connections[0]
+    conn._running = False
+    pusher.publish_status(state="online")
+    assert conn.backlog_size() == 0
+

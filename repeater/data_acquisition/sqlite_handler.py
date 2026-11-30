@@ -47,6 +47,8 @@ PACKET_STATS_BY_RADIO_QUERY = """
         rx_radio_id, transmitted, tx_radio_id, tx_radio_ids,
         COUNT(*) AS n,
         SUM(is_duplicate) AS duplicates,
+        SUM(CASE WHEN transmitted = 0 AND drop_reason IS NOT NULL
+                 AND drop_reason NOT IN ('Delivered locally', 'Zero-hop or last hop') THEN 1 ELSE 0 END) AS real_drops,
         SUM(rssi) AS rssi_sum, COUNT(rssi) AS rssi_n,
         SUM(snr) AS snr_sum, COUNT(snr) AS snr_n,
         SUM(score) AS score_sum, COUNT(score) AS score_n,
@@ -615,7 +617,7 @@ def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]
     on both radios is one transmitted packet. Per radio, ``transmissions`` counts
     physical sends, so that relay is one transmission on each radio.
     """
-    total = transmitted_total = 0
+    total = transmitted_total = dropped_total = 0
     sums = {name: [0.0, 0] for name in ("rssi", "snr", "score", "payload", "delay")}
     per_radio = {
         radio_id: {
@@ -637,6 +639,9 @@ def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]
         total += n
         if transmitted:
             transmitted_total += n
+        # Packets delivered to one of this node's own identities are not drops.
+        drops = int(row["real_drops"] or 0)
+        dropped_total += drops
         for name, pair in sums.items():
             if row[f"{name}_n"]:
                 pair[0] += row[f"{name}_sum"]
@@ -654,7 +659,7 @@ def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]
             entry["received"] += n
             entry["duplicates"] += int(row["duplicates"] or 0)
             if not transmitted:
-                entry["dropped"] += n
+                entry["dropped"] += drops
             for name in ("rssi", "snr"):
                 if row[f"{name}_n"]:
                     entry[name][0] += row[f"{name}_sum"]
@@ -670,7 +675,8 @@ def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]
         # SUM() over an empty window is NULL; keep reporting it the same way.
         "total_packets": total,
         "transmitted_packets": transmitted_total if total else None,
-        "dropped_packets": total - transmitted_total if total else None,
+        "dropped_packets": dropped_total if total else None,
+        "delivered_local_packets": total - transmitted_total - dropped_total if total else None,
         "avg_rssi": _mean(*sums["rssi"]),
         "avg_snr": _mean(*sums["snr"]),
         "avg_score": _mean(*sums["score"]),
@@ -2805,7 +2811,10 @@ class SQLiteHandler:
                         SELECT
                             COUNT(*) as total_packets,
                             SUM(transmitted) as transmitted_packets,
-                            SUM(CASE WHEN transmitted = 0 THEN 1 ELSE 0 END) as dropped_packets,
+                            SUM(CASE WHEN transmitted = 0 AND drop_reason IS NOT NULL
+                                     AND drop_reason NOT IN ('Delivered locally', 'Zero-hop or last hop') THEN 1 ELSE 0 END) as dropped_packets,
+                            SUM(CASE WHEN transmitted = 0 AND (drop_reason IS NULL
+                                     OR drop_reason IN ('Delivered locally', 'Zero-hop or last hop')) THEN 1 ELSE 0 END) as delivered_local_packets,
                             AVG(rssi) as avg_rssi,
                             AVG(snr) as avg_snr,
                             AVG(score) as avg_score,
@@ -2849,6 +2858,7 @@ class SQLiteHandler:
                     "total_packets": stats["total_packets"],
                     "transmitted_packets": stats["transmitted_packets"],
                     "dropped_packets": stats["dropped_packets"],
+                    "delivered_local_packets": stats["delivered_local_packets"],
                     "avg_rssi": round(stats["avg_rssi"] or 0, 1),
                     "avg_snr": round(stats["avg_snr"] or 0, 1),
                     "avg_score": round(stats["avg_score"] or 0, 3),

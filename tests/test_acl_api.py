@@ -879,3 +879,51 @@ def test_acl_clients_names_a_client_from_its_advert_or_a_companion_contact(db, r
     )
     assert clients[via_companion.hex()]["client_name"] == "Contact Name"
     assert clients[unknown.hex()]["client_name"] is None
+
+
+# GoKit: ask for a restart only when the repeater actually needs one.
+def test_a_room_created_without_password_needs_no_restart(db, request_ctx):
+    daemon = _LiveDaemon(db, "room-a", "11" * 32)
+    api = _api(daemon, daemon.config)
+
+    request_ctx.method = "POST"
+    request_ctx.json = {"name": "room-new", "type": "room_server", "identity_key": "44" * 32}
+    result = api.create_identity()
+
+    assert result["success"] is True
+    assert result["restart_required"] is False
+    assert "password" in result["message"]
+
+
+def test_a_hot_registered_room_needs_no_restart(db, request_ctx):
+    daemon = _LiveDaemon(db, "room-a", "11" * 32)
+    api = _api(daemon, daemon.config)
+
+    request_ctx.method = "POST"
+    request_ctx.json = {
+        "name": "room-new",
+        "type": "room_server",
+        "identity_key": "44" * 32,
+        "settings": dict(ROOM_SETTINGS),
+    }
+    result = api.create_identity()
+
+    assert result["success"] is True
+    assert result["restart_required"] is False
+    assert "activated immediately" in result["message"]
+
+
+def test_a_room_created_without_a_running_daemon_needs_a_restart(db, request_ctx):
+    api = _api(None, {"identities": {"room_servers": []}})
+
+    request_ctx.method = "POST"
+    request_ctx.json = {
+        "name": "room-new",
+        "type": "room_server",
+        "identity_key": "44" * 32,
+        "settings": dict(ROOM_SETTINGS),
+    }
+    result = api.create_identity()
+
+    assert result["success"] is True
+    assert result["restart_required"] is True

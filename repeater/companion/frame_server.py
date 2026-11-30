@@ -13,7 +13,11 @@ import logging
 import shutil
 from typing import Callable, Optional
 
-from openhop_core.companion.constants import RESP_CODE_NO_MORE_MESSAGES
+from openhop_core.companion.constants import (
+    ERR_CODE_UNSUPPORTED_CMD,
+    MAX_FRAME_SIZE,
+    RESP_CODE_NO_MORE_MESSAGES,
+)
 from openhop_core.companion.frame_server import CompanionFrameServer as _BaseFrameServer
 from openhop_core.companion.models import QueuedMessage
 
@@ -58,6 +62,48 @@ class CompanionFrameServer(_BaseFrameServer):
         self.sqlite_handler = sqlite_handler
         self.batt_getter = batt_getter
         self.storage_dir = storage_dir
+        self._unknown_cmds_reported: set[int] = set()
+
+    def push_rx_raw(self, snr: float, rssi: int, raw: bytes) -> None:
+        """Push a received packet to the client's RX log, as firmware logRxRaw() does.
+
+        Firmware pushes only when ``len + 3 <= MAX_FRAME_SIZE`` and says nothing
+        otherwise: a full-size LoRa packet simply does not fit in a companion
+        frame. The base class reaches the same result by building the frame and
+        letting the transport drop it with a warning, which reads as a fault.
+        """
+        if len(raw) + 3 > MAX_FRAME_SIZE:
+            logger.debug(
+                "RX log: %s-byte packet does not fit a companion frame; not pushed",
+                len(raw),
+            )
+            return
+        super().push_rx_raw(snr, rssi, raw)
+
+    async def _handle_cmd(self, payload: bytes) -> None:
+        """Answer commands this server does not know as firmware does.
+
+        Firmware replies ERR_CODE_UNSUPPORTED_CMD and logs only in debug builds.
+        Apps probe for commands newer than the firmware they are talking to, so
+        an unknown code is routine: it is reported once per code at INFO, with
+        its bytes so it can be identified, and at DEBUG afterwards.
+        """
+        if payload and payload[0] not in self._cmd_handlers:
+            cmd = payload[0]
+            level = logging.DEBUG if cmd in self._unknown_cmds_reported else logging.INFO
+            self._unknown_cmds_reported.add(cmd)
+            logger.log(
+                level,
+                "Companion client sent unknown cmd 0x%02x (%s) len=%s data=%s; "
+                "answered ERR_CODE_UNSUPPORTED_CMD",
+                cmd,
+                cmd,
+                len(payload),
+                payload[1:17].hex(),
+            )
+            self._write_err(ERR_CODE_UNSUPPORTED_CMD)
+            return
+        await super()._handle_cmd(payload)
 
     def _get_batt_and_storage(self) -> tuple[int, int, int]:
         """Report battery millivolts and storage usage to companion clients.

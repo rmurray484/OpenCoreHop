@@ -58,8 +58,8 @@ def handler(tmp_path) -> SQLiteHandler:
 @pytest.fixture
 def bridge_db(handler) -> SQLiteHandler:
     """One of every attribution case on a two-radio bridge."""
-    # Heard on local, not repeated.
-    _store(handler, rx_radio_id="local", rssi=-80, snr=8.0)
+    # Heard on local, not repeated (the engine always records why).
+    _store(handler, rx_radio_id="local", rssi=-80, snr=8.0, drop_reason="Direct: not for us")
     # A duplicate heard on link.
     _store(
         handler, rx_radio_id="link", rssi=-100, snr=-2.0, is_duplicate=True, drop_reason="Duplicate"
@@ -371,3 +371,14 @@ def test_tracker_lists_a_radio_no_longer_configured_after_the_configured_ones():
     (link,) = tracker.snapshot(radio_ids=["local", "link"])
 
     assert [r["radio_id"] for r in link["radios"]] == ["link", "old"]
+
+
+def test_packets_delivered_locally_are_not_counted_as_dropped(handler):
+    """A packet for one of this node's own identities was delivered, not dropped."""
+    _store(handler, drop_reason="Delivered locally")
+    _store(handler)  # older rows from record_packet_only carry no reason
+    _store(handler, drop_reason="Duplicate", is_duplicate=True)
+    stats = handler.get_packet_stats(hours=24)
+    assert stats["dropped_packets"] == 1
+    assert stats["delivered_local_packets"] == 2
+
