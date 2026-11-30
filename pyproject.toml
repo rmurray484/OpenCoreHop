@@ -74,7 +74,7 @@ repeater = [
     "web/html/*.html",
     "web/html/*.ico",
     "web/html/frontend-build.json",
-    "web/html/opencorehop.svg",
+    "web/vendor/**/*",
     "web/html/assets/**/*",
     "web/*.yaml",
     "web/*.html",

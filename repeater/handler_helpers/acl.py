@@ -163,6 +163,12 @@ def _sweep_leftovers(store, label: str, current_key: Optional[str]) -> None:
         logger.info(f"Swept {swept} leftover ACL entr{'y' if swept == 1 else 'ies'} of '{label}'")
 
 
+# Admin passwords printed in config.yaml.example and in the documentation. Anyone in radio
+# range knows them, so a node still using one of them refuses admin logins (see
+# _authenticate_client_locked). The web console asks for a new password at first sign-in.
+WELL_KNOWN_ADMIN_PASSWORDS = frozenset({"admin123", "room_admin_password", "social_admin_123"})
+
+
 class ClientInfo:
     """Represents an authenticated client in the access control list."""
 
@@ -866,6 +872,15 @@ class ACL:
         logger.debug(
             f"Admin pwd len={len(admin_pwd) if admin_pwd else 0}, Guest pwd len={len(guest_pwd) if guest_pwd else 0}"
         )
+        if admin_pwd and password == admin_pwd and admin_pwd in WELL_KNOWN_ADMIN_PASSWORDS:
+            # OpenCoreHop: the password everyone can read in config.yaml.example is not a
+            # password. Until the operator sets their own, nobody administers this node by radio.
+            logger.warning(
+                "Admin login refused for '%s': the admin password is still a published default. "
+                "Set your own admin password (web console, or config.yaml) to allow admin logins.",
+                target_identity_name or "repeater",
+            )
+            return False, 0
         if admin_pwd and password == admin_pwd:
             permissions = PERM_ACL_ADMIN
             logger.info(f"Admin password validated for '{target_identity_name or 'unknown'}'")

@@ -36,6 +36,9 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - The built-in updater reads this repository, so an update never replaces OpenCoreHop with another build.
 - Operating system updates from the web console (System Stats page): check, install, reboot when needed. Optional.
 - The installer can run unattended (`manage.sh install --yes`).
+- Nothing is loaded from the Internet by the web console: fonts, map markers, the GPS globe and the API documentation page ship with it.
+- A node still using the published default admin password (`admin123`) refuses admin logins over the radio until you set your own.
+- The default MQTT region is `XXX` (not set) instead of the special `Test` region.
 - No donation links. We do not ask for coffee.
 
 ## Status

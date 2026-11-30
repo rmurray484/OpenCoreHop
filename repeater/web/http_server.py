@@ -696,6 +696,10 @@ class HTTPStatsServer:
                 "/api/docs": {
                     "tools.require_auth.on": False,
                 },
+                # OpenCoreHop: the three Swagger UI files the documentation page needs (fixed list)
+                "/api/docs_asset": {
+                    "tools.require_auth.on": False,
+                },
                 # Public setup wizard endpoints (no auth required)
                 "/api/needs_setup": {
                     "tools.require_auth.on": False,

@@ -9901,6 +9901,30 @@ class APIEndpoints:
             cherrypy.response.status = 500
             return f"Error loading OpenAPI spec: {e}".encode("utf-8")
 
+    # OpenCoreHop: the Swagger UI files ship with the package (repeater/web/vendor/swagger-ui),
+    # so the documentation page works with no Internet and loads no third-party script.
+    _DOCS_ASSETS = {
+        "swagger-ui.css": "text/css; charset=utf-8",
+        "swagger-ui-bundle.js": "application/javascript; charset=utf-8",
+        "swagger-ui-standalone-preset.js": "application/javascript; charset=utf-8",
+    }
+
+    @cherrypy.expose
+    def docs_asset(self, name=None, **kwargs):
+        """Serve one of the bundled Swagger UI files (fixed list, no path from the request)."""
+        content_type = self._DOCS_ASSETS.get(name or "")
+        if content_type is None:
+            raise cherrypy.HTTPError(404, "Not Found")
+        path = os.path.join(os.path.dirname(__file__), "vendor", "swagger-ui", name)
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            raise cherrypy.HTTPError(404, "Not Found")
+        cherrypy.response.headers["Content-Type"] = content_type
+        cherrypy.response.headers["Cache-Control"] = "public, max-age=86400"
+        return data
+
     @cherrypy.expose
     def docs(self):
         """Serve Swagger UI for interactive API documentation."""
@@ -9909,8 +9933,8 @@ class APIEndpoints:
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>openHop Repeater API Documentation</title>
-    <link rel="stylesheet" type="text/css" href="https://unpkg.com/swagger-ui-dist@5.10.0/swagger-ui.css">
+    <title>OpenCoreHop API Documentation</title>
+    <link rel="stylesheet" type="text/css" href="/api/docs_asset/swagger-ui.css">
     <style>
         body {
             margin: 0;
@@ -9920,8 +9944,8 @@ class APIEndpoints:
 </head>
 <body>
     <div id="swagger-ui"></div>
-    <script src="https://unpkg.com/swagger-ui-dist@5.10.0/swagger-ui-bundle.js"></script>
-    <script src="https://unpkg.com/swagger-ui-dist@5.10.0/swagger-ui-standalone-preset.js"></script>
+    <script src="/api/docs_asset/swagger-ui-bundle.js"></script>
+    <script src="/api/docs_asset/swagger-ui-standalone-preset.js"></script>
     <script>
         window.onload = function() {
             window.ui = SwaggerUIBundle({
