@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import queue
+import re
 import threading
 import time
 from typing import Callable, Optional
@@ -501,6 +502,72 @@ class CompanionAPIEndpoints:
         the repeater usually heard that node's advert. Read-only.
         """
         return self._success(self._get_sqlite_handler().get_advert_names())
+
+    # ----- OpenCoreHop: read marks of the console's chat -----
+
+    _CONVERSATION_RE = re.compile(r"^(ch:\d{1,3}|dm:[0-9a-f]{64})$")
+
+    def _chat_bridge(self, params):
+        bridge = self._get_bridge(**self._resolve_bridge_params(params))
+        if not getattr(bridge, "message_history", False):
+            raise cherrypy.HTTPError(404, "This companion does not keep message history")
+        return bridge
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @require_auth
+    def read_state(self, **kwargs):
+        """GET /api/companion/read_state — which messages the console's chat has read.
+
+        ``{"seen": {"*": id, "<conversation>": id}}``. A received message is unread
+        when its id is above both its conversation's mark and ``*``. Kept by the
+        node, so every screen of the console agrees. MeshCore has no notion of
+        "read": this is not shared with a MeshCore app connected to the companion.
+        """
+        bridge = self._chat_bridge(kwargs)
+        return self._success({"seen": self._get_sqlite_handler().chat_read_state(bridge.get_public_key())})
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @require_auth
+    def mark_read(self, **kwargs):
+        """POST /api/companion/mark_read  {conversation, id, companion_name?}"""
+        self._require_post()
+        body = self._get_json_body()
+        bridge = self._chat_bridge(body)
+        conversation = body.get("conversation")
+        if not isinstance(conversation, str) or not self._CONVERSATION_RE.match(conversation):
+            raise cherrypy.HTTPError(400, "conversation must be ch:<index> or dm:<public key hex>")
+        try:
+            message_id = int(body.get("id"))
+        except (TypeError, ValueError):
+            raise cherrypy.HTTPError(400, "id must be an integer")
+        if message_id < 0:
+            raise cherrypy.HTTPError(400, "id must be an integer")
+        seen = self._get_sqlite_handler().chat_mark_read(bridge.get_public_key(), conversation, message_id)
+        return self._success({"seen": seen})
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @require_auth
+    def unread(self, **kwargs):
+        """GET /api/companion/unread — unread chat messages of every companion that keeps history."""
+        bridges = getattr(self.daemon_instance, "companion_bridges", {}) or {}
+        sqlite_handler = self._get_sqlite_handler()
+        items = []
+        for h, bridge in bridges.items():
+            if not getattr(bridge, "message_history", False):
+                continue
+            counts = sqlite_handler.chat_unread_counts(bridge.get_public_key())
+            items.append(
+                {
+                    "companion_hash": f"0x{h:02X}",  # noqa: E231
+                    "node_name": bridge.prefs.node_name,
+                    "conversations": counts,
+                    "total": sum(counts.values()),
+                }
+            )
+        return self._success({"companions": items, "total": sum(i["total"] for i in items)})
 
     # ----- Statistics -----
 

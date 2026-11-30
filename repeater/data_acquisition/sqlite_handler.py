@@ -5978,6 +5978,76 @@ class SQLiteHandler:
             names.setdefault(pubkey, name)
         return names
 
+    # ----- OpenCoreHop: what has been read in the console's chat -----
+    #
+    # One JSON row per companion in companion_prefs, under its own key so the
+    # companion's protocol prefs (written whole by the bridge) never overwrite it.
+    # {"*": id, "<conversation>": id}: a received message is unread when its id is
+    # above both the conversation's mark and "*", the id history had reached when
+    # the chat was first opened. Kept in the program, not in the browser, so every
+    # screen of the console agrees.
+
+    CHAT_READ_MAX_CONVERSATIONS = 2000
+
+    @staticmethod
+    def _chat_read_key(public_key: bytes) -> str:
+        return "opencorehop.chat-read:" + bytes(public_key).hex()
+
+    def chat_last_history_id(self, public_key: bytes) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(id) FROM companion_message_history WHERE companion_public_key = ?",
+                (bytes(public_key),),
+            ).fetchone()
+        return int(row[0] or 0)
+
+    def chat_read_state(self, public_key: bytes) -> Dict[str, int]:
+        """Read marks of one companion, created at the current end of history on first use."""
+        key = self._chat_read_key(public_key)
+        state = self.companion_load_prefs(key)
+        if isinstance(state, dict) and isinstance(state.get("*"), int):
+            return {k: v for k, v in state.items() if isinstance(v, int)}
+        state = {"*": self.chat_last_history_id(public_key)}
+        self.companion_save_prefs(key, state)
+        return state
+
+    def chat_mark_read(self, public_key: bytes, conversation: str, message_id: int) -> Dict[str, int]:
+        """Move a conversation's mark forward; it never goes back."""
+        state = self.chat_read_state(public_key)
+        message_id = min(int(message_id), self.chat_last_history_id(public_key))
+        if message_id > max(state.get(conversation, 0), state["*"]):
+            if conversation not in state and len(state) > self.CHAT_READ_MAX_CONVERSATIONS:
+                # Fold the oldest marks into the baseline rather than grow without bound.
+                marks = sorted(v for k, v in state.items() if k != "*")
+                floor = marks[len(marks) // 2]
+                state = {k: v for k, v in state.items() if k == "*" or v > floor}
+                state["*"] = max(state["*"], floor)
+            state[conversation] = message_id
+            self.companion_save_prefs(self._chat_read_key(public_key), state)
+        return state
+
+    def chat_unread_counts(self, public_key: bytes) -> Dict[str, int]:
+        """Unread received messages per conversation ("ch:<index>" or "dm:<key hex>")."""
+        public_key = bytes(public_key)
+        state = self.chat_read_state(public_key)
+        baseline = state["*"]
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT id, sender_key, is_channel, channel_idx FROM companion_message_history "
+                    "WHERE companion_public_key = ? AND id > ? AND sender_key != ?",
+                    (public_key, baseline, public_key),
+                ).fetchall()
+        except Exception as e:
+            logger.error(f"Failed to count unread chat messages: {e}")
+            return {}
+        counts: Dict[str, int] = {}
+        for message_id, sender_key, is_channel, channel_idx in rows:
+            conversation = f"ch:{channel_idx}" if is_channel else "dm:" + bytes(sender_key).hex()
+            if message_id > state.get(conversation, 0):
+                counts[conversation] = counts.get(conversation, 0) + 1
+        return counts
+
     def companion_load_history(
         self, public_key: bytes, since_id: int, limit: int
     ) -> Optional[List[Dict]]:
