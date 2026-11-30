@@ -214,6 +214,7 @@ class RepeaterHandler(BaseHandler):
         self.max_duplicates_per_packet = 20
         self.tx_delay_factor = config.get("delays", {}).get("tx_delay_factor", 1.0)
         self.direct_tx_delay_factor = config.get("delays", {}).get("direct_tx_delay_factor", 0.5)
+        self.local_tx_delay_ms = self._read_local_tx_delay_ms(config)
         # These are airtime multipliers, not seconds: TX delay is a random value in
         # [0, 5 * airtime * factor] (matching MeshCore getRetransmitDelay). Flood and
         # direct share the formula and differ only in the factor.
@@ -466,8 +467,8 @@ class RepeaterHandler(BaseHandler):
         if local_transmission and allow_local_tx:
             # Mark local packet as seen to prevent duplicate processing when received back
             self.mark_seen(packet, packet_hash=pkt_hash_full)
-            # Calculate transmission delay for local packets
-            delay = self._calculate_tx_delay(packet, snr)
+            # Delay before a packet that originates here (see _local_tx_delay).
+            delay = self._local_tx_delay(packet, snr)
             result = (packet, delay)
             forwarded_path_hashes = packet.get_path_hashes_hex()
             if logger.isEnabledFor(logging.DEBUG):
@@ -1674,6 +1675,31 @@ class RepeaterHandler(BaseHandler):
         """Reception-quality score in [0, 1] via the shared core scorer
         (MeshCore RadioLibWrappers packetScoreInt)."""
         return packet_score(snr, spreading_factor, packet_len)
+
+    DEFAULT_LOCAL_TX_DELAY_MS = 200
+
+    @classmethod
+    def _read_local_tx_delay_ms(cls, config: dict) -> float:
+        """delays.local_tx_delay_ms: fixed delay before our own packets; negative = as relayed."""
+        raw = (config.get("delays", {}) or {}).get("local_tx_delay_ms", cls.DEFAULT_LOCAL_TX_DELAY_MS)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return float(cls.DEFAULT_LOCAL_TX_DELAY_MS)
+        return min(value, 5000.0)
+
+    def _local_tx_delay(self, packet: Packet, snr: float = 0.0) -> float:
+        """Delay, in seconds, before a packet that originates on this node.
+
+        The random window of _calculate_tx_delay exists so that repeaters hearing the same
+        packet do not all retransmit at once. A packet a local companion, a room or the
+        repeater itself creates has no other node competing to send that copy, so it only
+        needs a short fixed pause (the radio still listens before talking). With a negative
+        delays.local_tx_delay_ms the old behaviour is kept: the same delay as a relayed packet.
+        """
+        if self.local_tx_delay_ms < 0:
+            return self._calculate_tx_delay(packet, snr)
+        return self.local_tx_delay_ms / 1000.0
 
     def _calculate_tx_delay(self, packet: Packet, snr: float = 0.0) -> float:
 
@@ -2891,6 +2917,7 @@ class RepeaterHandler(BaseHandler):
             self.direct_tx_delay_factor = self.config.get("delays", {}).get(
                 "direct_tx_delay_factor", 0.5
             )
+            self.local_tx_delay_ms = self._read_local_tx_delay_ms(self.config)
 
             # Refresh repeater settings
             repeater_config = self.config.get("repeater", {})

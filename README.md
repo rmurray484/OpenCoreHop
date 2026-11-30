@@ -39,6 +39,9 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - Nothing is loaded from the Internet by the web console: fonts, map markers, the GPS globe and the API documentation page ship with it.
 - A node still using the published default admin password (`admin123`) refuses admin logins over the radio until you set your own.
 - The default MQTT region is `XXX` (not set) instead of the special `Test` region.
+- A companion is handed each message once (a read during the database write could deliver it twice), and stored messages are read before newer ones.
+- Packets that originate on the node (a companion's message, a room post, its own advert) wait a short fixed delay instead of the relay's random delay.
+- Upgrades build on disk, not in `/tmp` (a RAM disk on a small Pi).
 - No donation links. We do not ask for coffee.
 
 ## Status

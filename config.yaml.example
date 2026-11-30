@@ -729,6 +729,13 @@ delays:
   # directed traffic clears faster.
   direct_tx_delay_factor: 0.5
 
+  # OpenCoreHop: delay, in milliseconds, before a packet that originates on this node (a local
+  # companion's message, a room post, the repeater's own advert). Such a packet has no other
+  # repeater competing to send the same copy, so it does not need the random window above;
+  # the radio still listens before talking. Set a negative value to treat our own packets
+  # like relayed ones (the openHop behaviour).
+  local_tx_delay_ms: 200
+
 duty_cycle:
   # Enable/disable duty cycle enforcement
   # Set to false to disable airtime limits

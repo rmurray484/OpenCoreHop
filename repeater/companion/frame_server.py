@@ -171,19 +171,40 @@ class CompanionFrameServer(_BaseFrameServer):
         if retention == 0:
             self._remove_queue_entry(queue_entry)
             return
-        persisted = await asyncio.to_thread(
-            self.sqlite_handler.companion_push_message,
-            self.companion_hash,
-            msg_dict,
-            retention,
-        )
-        if persisted:
-            self._remove_queue_entry(queue_entry)
-        else:
-            logger.debug(
-                "Companion %s: retaining message in memory after SQLite queue rejection",
+        # One message lives in exactly one place at a time. The store lock is shared with
+        # _cmd_sync_next_message: without it a client could be handed the in-memory copy
+        # while this write was in flight, then the SQLite copy on its next read.
+        async with self._message_store_lock():
+            if queue_entry is not None and not self._queue_holds(queue_entry):
+                # Already delivered from memory before we got here: nothing left to keep.
+                return
+            persisted = await asyncio.to_thread(
+                self.sqlite_handler.companion_push_message,
                 self.companion_hash,
+                msg_dict,
+                retention,
             )
+            if persisted:
+                self._remove_queue_entry(queue_entry)
+            else:
+                logger.debug(
+                    "Companion %s: retaining message in memory after SQLite queue rejection",
+                    self.companion_hash,
+                )
+
+    def _message_store_lock(self) -> asyncio.Lock:
+        """Lock shared by the writer and the reader of the offline message store."""
+        lock = getattr(self, "_msg_store_lock", None)
+        if lock is None:
+            lock = self._msg_store_lock = asyncio.Lock()
+        return lock
+
+    def _queue_holds(self, queue_entry) -> bool:
+        """True when this exact entry is still waiting in the in-memory queue."""
+        entries = getattr(self.bridge.message_queue, "_queue", None)
+        if entries is None:  # unknown queue type: assume it is still there
+            return True
+        return any(entry is queue_entry for entry in entries)
 
     def _remove_queue_entry(self, queue_entry) -> None:
         """Remove exactly the persisted entry from the bridge queue by identity.
@@ -232,9 +253,11 @@ class CompanionFrameServer(_BaseFrameServer):
 
     async def _cmd_sync_next_message(self, data: bytes) -> None:
         """Sync next message; run persistence read in thread so SQLite does not block."""
-        msg = self.bridge.sync_next_message()
-        if msg is None:
+        async with self._message_store_lock():
+            # Stored messages first: they are older than anything still in memory.
             msg = await asyncio.to_thread(self._sync_next_from_persistence)
+            if msg is None:
+                msg = self.bridge.sync_next_message()
         if msg is None:
             self._write_frame(bytes([RESP_CODE_NO_MORE_MESSAGES]))
             return

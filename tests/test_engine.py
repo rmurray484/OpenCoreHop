@@ -2785,7 +2785,9 @@ class TestEngineTransmissionAndBackgroundLifecycle:
         handler.schedule_retransmit.assert_awaited_once()
         args = handler.schedule_retransmit.await_args.args
         assert args[0] is pkt
-        assert args[1] == pytest.approx(2.5)  # original delay + duty-cycle wait
+        # OpenCoreHop: our own packet waits the short local delay (0.2 s), not the relay's
+        # random delay, plus the duty-cycle wait (2.0 s).
+        assert args[1] == pytest.approx(2.2)
         assert args[2] == 120.0
         assert handler.forwarded_count == 1
         assert handler.dropped_count == 0

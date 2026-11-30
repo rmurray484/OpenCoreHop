@@ -135,12 +135,12 @@ async def test_interleaved_persist_no_dup_no_loss(tmp_path, order):
         task_b = asyncio.create_task(fs._persist_companion_message(dict_new, entry_new))
         await _settle()
 
-        if order == "a_first":
-            await gate.release(0)
-            await gate.release(1)
-        else:
-            await gate.release(1)
-            await gate.release(0)
+        # OpenCoreHop: the store lock serialises the two writes, so B only reaches its
+        # SQLite write once A has finished. Whatever order the test asks for, the gates
+        # open in arrival order; the invariant below is what matters.
+        await gate.release(0)
+        await _settle()
+        await gate.release(1)
         await asyncio.gather(task_a, task_b)
 
     memory = _memory_texts(bridge.message_queue)
@@ -204,3 +204,82 @@ async def test_cancelled_sibling_entry_survives_other_persist(tmp_path):
     assert "msg2" in memory  # cancelled sibling's message retained
     assert "msg1" not in memory  # A removed only its own entry
     assert _persisted_texts(handler) == {"msg1"}
+
+
+# --- OpenCoreHop: a message is handed to the client once (upstream issue 478) ----------------
+
+from openhop_core.companion.constants import RESP_CODE_NO_MORE_MESSAGES  # noqa: E402
+
+
+def _reading_server(handler: SQLiteHandler, bridge: _Bridge):
+    """A frame server whose written frames are collected, with a readable frame per message."""
+    fs = _server(handler, bridge)
+    frames: list[bytes] = []
+    fs._write_frame = frames.append
+    fs._build_message_frame = lambda msg: msg.text.encode()
+    bridge.sync_next_message = bridge.message_queue.pop
+    return fs, frames
+
+
+@pytest.mark.asyncio
+async def test_read_during_the_write_delivers_the_message_once(tmp_path):
+    """The client asks for its next message while the SQLite write is in flight."""
+    handler = SQLiteHandler(tmp_path)
+    bridge = _Bridge()
+    fs, frames = _reading_server(handler, bridge)
+    entry, msg_dict = _msg("hello", b"\x11", "HASH-1")
+
+    gate = _Gate()
+    with patch(_TO_THREAD, gate.to_thread):
+        bridge.message_queue.push(entry)
+        writer = asyncio.create_task(fs._persist_companion_message(msg_dict, entry))
+        await _settle()  # the write is suspended inside SQLite
+        reader = asyncio.create_task(fs._cmd_sync_next_message(b""))
+        await _settle()  # the reader waits for the write instead of taking the memory copy
+        assert frames == []
+        await gate.release(0)  # write completes
+        await _settle()
+        await gate.release(1)  # reader's SQLite read
+        await asyncio.gather(writer, reader)
+        second = asyncio.create_task(fs._cmd_sync_next_message(b""))
+        await _settle()
+        await gate.release(2)
+        await second
+
+    assert frames == [b"hello", bytes([RESP_CODE_NO_MORE_MESSAGES])]
+    assert _persisted_texts(handler) == set()
+    assert _memory_texts(bridge.message_queue) == set()
+
+
+@pytest.mark.asyncio
+async def test_read_before_the_write_does_not_store_a_delivered_message(tmp_path):
+    """The client reads the in-memory copy before the write even starts."""
+    handler = SQLiteHandler(tmp_path)
+    bridge = _Bridge()
+    fs, frames = _reading_server(handler, bridge)
+    entry, msg_dict = _msg("hello", b"\x11", "HASH-1")
+
+    bridge.message_queue.push(entry)
+    await fs._cmd_sync_next_message(b"")  # delivered from memory
+    await fs._persist_companion_message(msg_dict, entry)  # must not store it now
+    await fs._cmd_sync_next_message(b"")
+
+    assert frames == [b"hello", bytes([RESP_CODE_NO_MORE_MESSAGES])]
+    assert _persisted_texts(handler) == set()
+
+
+@pytest.mark.asyncio
+async def test_stored_messages_are_read_before_newer_ones_in_memory(tmp_path):
+    handler = SQLiteHandler(tmp_path)
+    bridge = _Bridge()
+    fs, frames = _reading_server(handler, bridge)
+    older, older_dict = _msg("older", b"\x11", "HASH-1")
+    newer, _ = _msg("newer", b"\x22", "HASH-2")
+
+    bridge.message_queue.push(older)
+    await fs._persist_companion_message(older_dict, older)  # older now lives in SQLite
+    bridge.message_queue.push(newer)  # newer still in memory
+    await fs._cmd_sync_next_message(b"")
+    await fs._cmd_sync_next_message(b"")
+
+    assert frames == [b"older", b"newer"]
