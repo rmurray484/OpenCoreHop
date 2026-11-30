@@ -32,6 +32,7 @@ CAPABILITY_NAMES = (
     (1 << 0, "agc_reset"),
     (1 << 1, "fem_rx_gain"),
     (1 << 2, "fem_tx_gain"),
+    (1 << 3, "rx_boosted_gain"),
 )
 
 DEVICE_NAME_TTL_S = 300.0

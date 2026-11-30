@@ -1,1 +1,18 @@
-{"format": 1, "builds": []}
+{
+  "format": 1,
+  "builds": [
+    {
+      "board": "Heltec V3",
+      "environment": "Heltec_v3_kiss_modem",
+      "chip": "esp32s3",
+      "kiss_version": 2,
+      "build": 1,
+      "meshcore_commit": "ae283810",
+      "file": "builds/opencorehop-kiss-heltec-v3-b1.bin",
+      "offset": "0x10000",
+      "size": 586896,
+      "sha256": "0f51471890126129f284da58e0bb558f05eb7c43fc93dd2185d3257e58388d16",
+      "tested": "2026-11-30, Heltec V3 over CP2102: identity key kept, first answer 0.3 s after reset"
+    }
+  ]
+}

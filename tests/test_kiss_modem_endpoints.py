@@ -43,6 +43,7 @@ def test_usb_hints_and_capabilities():
     assert km.usb_hint(0x1234, 0x5678) is None
     assert km.usb_hint(None, None) is None
     assert km.capability_names(0b101) == ["agc_reset", "fem_tx_gain"]
+    assert km.capability_names(0x09) == ["agc_reset", "rx_boosted_gain"]
     assert km.capability_names(None) == []
     assert km.capability_names("x") == []
 
