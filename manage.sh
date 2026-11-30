@@ -20,6 +20,11 @@ readonly CONFIG_DIR="/etc/openhop_repeater"
 readonly LOG_DIR="/var/log/openhop_repeater"
 readonly DATA_DIR="/var/lib/openhop_repeater"
 readonly SERVICE_USER="repeater"
+
+# OpenCoreHop: pip builds on disk, not in /tmp (a RAM disk of about 200 MB on a small Pi).
+if [ "$EUID" -eq 0 ] && [ -d /var/tmp ] && [ -z "${TMPDIR:-}" ]; then
+    export TMPDIR=/var/tmp
+fi
 readonly SERVICE_NAME="openhop-repeater"
 readonly SILENT_MODE="${PYMC_SILENT:-${SILENT:-}}"
 
@@ -834,6 +839,12 @@ umask 022
 cd /
 [[ "$EUID" -eq 0 ]] || { echo "Root is required" >&2; exit 1; }
 [[ "$#" -le 2 ]] || { echo "Too many arguments" >&2; exit 1; }
+# OpenCoreHop: build on disk, not in /tmp. On a small Pi /tmp is a RAM disk of about 200 MB,
+# and pip checks out and builds openhop_core there: "No space left on device" stopped upgrades.
+export TMPDIR=/var/tmp/opencorehop-build
+/bin/rm -rf "$TMPDIR"
+/bin/mkdir -m 0700 -p "$TMPDIR"
+trap '/bin/rm -rf "$TMPDIR"' EXIT
 # Never repair untrusted executable trees by chowning attacker-owned code.
 require_root_owned() {
     local path="$1" unsafe
@@ -1385,6 +1396,12 @@ umask 022
 cd /
 [[ "$EUID" -eq 0 ]] || { echo "Root is required" >&2; exit 1; }
 [[ "$#" -le 2 ]] || { echo "Too many arguments" >&2; exit 1; }
+# OpenCoreHop: build on disk, not in /tmp. On a small Pi /tmp is a RAM disk of about 200 MB,
+# and pip checks out and builds openhop_core there: "No space left on device" stopped upgrades.
+export TMPDIR=/var/tmp/opencorehop-build
+/bin/rm -rf "$TMPDIR"
+/bin/mkdir -m 0700 -p "$TMPDIR"
+trap '/bin/rm -rf "$TMPDIR"' EXIT
 # Never repair untrusted executable trees by chowning attacker-owned code.
 require_root_owned() {
     local path="$1" unsafe
