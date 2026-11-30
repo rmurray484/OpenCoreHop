@@ -1,0 +1,1 @@
+import{t as e}from"./dataService-CGY4Lo_9.js";export{e as useDataService};

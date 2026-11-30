@@ -1,11 +1,13 @@
 """KISS modem inventory (OpenCoreHop).
 
-    GET /api/kiss_modem/status   the modem in service and the serial ports that could hold one
+    GET  /api/kiss_modem/status   the modem in service and the serial ports that could hold one
+    POST /api/kiss_modem/flash    flash the modem in service; body {"confirm": true, "build": N}
 
-Read-only. It reports what the running modem says about itself (board, firmware
+The status reports what the running modem says about itself (board, firmware
 version, public key) and which USB serial adapters are plugged in, so the console can
-show which board is in service and which one could replace it. Nothing here writes to
-a modem: flashing and firmware updates are a separate, explicit step.
+show which board is in service and which one could replace it. Flashing only ever
+touches the modem in service, with a build shipped in the program for that exact board,
+and only on an explicit, confirmed request (see repeater/kiss_flash.py).
 """
 
 import logging
@@ -15,6 +17,9 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 import cherrypy
+
+from repeater import kiss_flash
+from repeater.config import resolve_storage_dir
 
 logger = logging.getLogger("KissModem")
 
@@ -163,6 +168,10 @@ class _ModemFactsCache:
             self._key, self._facts, self._at = key, facts, now
         return dict(facts)
 
+    def forget(self) -> None:
+        with self._lock:
+            self._key, self._facts, self._at = None, None, 0.0
+
 
 _modem_facts = _ModemFactsCache()
 
@@ -187,6 +196,27 @@ def modem_summary(radio, facts_cache: _ModemFactsCache = _modem_facts) -> Option
     }
 
 
+_flash_state = kiss_flash.FlashState()
+
+
+def firmware_summary(modem: Optional[dict], state: Optional[kiss_flash.FlashState] = None) -> dict:
+    """Builds the program ships for the board in service, and whether one is newer."""
+    tool = kiss_flash.find_esptool()
+    board = modem.get("board") if modem else None
+    builds = kiss_flash.builds_for_board(board, kiss_flash.load_catalogue()) if board else []
+    running = modem.get("vendor_build") if modem else None
+    latest = builds[0]["build"] if builds else None
+    return {
+        "tool_available": tool is not None,
+        "tool_reason": None if tool else kiss_flash.esptool_missing_reason(),
+        "builds": [kiss_flash.public_build(b) for b in builds],
+        "latest_build": latest,
+        # Stock firmware (0) and an older OpenCoreHop build both have something newer on offer.
+        "update_available": latest is not None and running is not None and running < latest,
+        "job": (state or _flash_state).snapshot(),
+    }
+
+
 class KissModemAPIEndpoints:
     def __init__(self, config_manager=None, config: Optional[dict] = None) -> None:
         self.config_manager = config_manager
@@ -201,7 +231,9 @@ class KissModemAPIEndpoints:
             return None
 
     def build_status(self) -> dict:
-        modem = modem_summary(self._radio())
+        busy = _flash_state.snapshot()["state"] != "idle"
+        # While a flash runs the port belongs to esptool: do not talk to the modem.
+        modem = None if busy else modem_summary(self._radio())
         ports = list_serial_ports()
         in_service = modem.get("port") if modem else None
         for port in ports:
@@ -211,7 +243,55 @@ class KissModemAPIEndpoints:
             "radio_type": str(radio_type).lower().strip() if radio_type is not None else None,
             "modem": modem,
             "ports": ports,
+            "firmware": firmware_summary(modem),
         }
+
+    def start_flash(self, body: dict) -> Optional[str]:
+        """Validate a flash request and start it. Returns an error text, or None once started."""
+        if body.get("confirm") is not True:
+            return 'Send {"confirm": true} to flash the modem.'
+        radio = self._radio()
+        modem = modem_summary(radio)
+        if modem is None:
+            return "This node does not use a KISS modem."
+        if not modem["connected"] or not modem["board"]:
+            return "The modem is not connected, so its board is unknown."
+        tool = kiss_flash.find_esptool()
+        if tool is None:
+            return kiss_flash.esptool_missing_reason()
+        builds = kiss_flash.builds_for_board(modem["board"], kiss_flash.load_catalogue())
+        try:
+            wanted = int(body.get("build"))
+        except (TypeError, ValueError):
+            return "Name the build to flash."
+        build = next((b for b in builds if b["build"] == wanted), None)
+        if build is None:
+            return f"No build {wanted} is shipped for {modem['board']}."
+        backup_dir = None
+        if body.get("backup", True) is not False:
+            backup_dir = resolve_storage_dir(self.config) / "kiss-backups"
+        if not _flash_state.begin():
+            return "A flash is already running."
+        logger.warning(
+            "[KissFlash] Flashing build %s on %s (%s) from the web console",
+            build["build"],
+            modem["board"],
+            modem["port"],
+        )
+        threading.Thread(
+            target=kiss_flash.run_flash,
+            args=(radio, build, tool, _flash_state),
+            kwargs={"backup_dir": backup_dir, "read_build": self._fresh_build},
+            daemon=True,
+            name="kiss-flash",
+        ).start()
+        return None
+
+    @staticmethod
+    def _fresh_build(radio) -> Optional[int]:
+        # The cache still holds what the previous firmware answered.
+        _modem_facts.forget()
+        return read_vendor_build(radio)
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
@@ -221,3 +301,18 @@ class KissModemAPIEndpoints:
         if cherrypy.request.method != "GET":
             raise cherrypy.HTTPError(405, "Method Not Allowed")
         return {"success": True, **self.build_status()}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def flash(self, **kwargs):
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        if cherrypy.request.method != "POST":
+            raise cherrypy.HTTPError(405, "Method Not Allowed")
+        body = getattr(cherrypy.request, "json", None)
+        refused = self.start_flash(body if isinstance(body, dict) else {})
+        if refused:
+            cherrypy.response.status = 409 if "already running" in refused else 400
+            return {"success": False, "error": refused}
+        return {"success": True, "message": "Flashing the modem. Keep this page open."}

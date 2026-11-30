@@ -51,6 +51,11 @@ hardware = [
 rrd = [
     "rrdtool",
 ]
+# Flashing a KISS modem from the console (KISS Modem page). Optional: without it the
+# page still shows the modem and says how to add the tool.
+flash = [
+    "esptool>=4.7",
+]
 dev = [
     "pytest>=7.4.0",
     "pytest-asyncio>=0.21.0",
@@ -75,6 +80,7 @@ repeater = [
     "web/html/*.ico",
     "web/html/frontend-build.json",
     "web/vendor/**/*",
+    "firmware/**/*",
     "web/html/assets/**/*",
     "web/*.yaml",
     "web/*.html",

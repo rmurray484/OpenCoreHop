@@ -56,5 +56,9 @@ modem's private key: keep it to yourself.
 
 ## Builds
 
-`builds.json` lists the builds published here, each with its board, build number,
-MeshCore base commit and SHA-256. A build is listed only after it has run on that board.
+The builds are shipped inside the program, in
+[`repeater/firmware/kiss`](../../repeater/firmware/kiss): `builds.json` lists each one
+with its board, build number, MeshCore base commit and SHA-256, and `builds/` holds the
+images. A build is listed only after it has run on that board. The console's KISS Modem
+page offers them for the modem in service, so a node with no Internet access can still
+update its modem.

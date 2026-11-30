@@ -137,7 +137,9 @@ def test_status_marks_the_port_in_service(monkeypatch):
 def test_status_without_modem_or_manager(monkeypatch):
     monkeypatch.setattr(km, "list_serial_ports", lambda: [])
     status = km.KissModemAPIEndpoints(None, None).build_status()
-    assert status == {"radio_type": None, "modem": None, "ports": []}
+    assert (status["radio_type"], status["modem"], status["ports"]) == (None, None, [])
+    assert status["firmware"]["builds"] == []
+    assert status["firmware"]["update_available"] is False
 
 
 def test_vendor_build_reads_the_second_version_byte():
