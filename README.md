@@ -35,8 +35,20 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 Early. It runs every day on our own field kit (Raspberry Pi Zero 2 W with a Heltec LoRa board as a KISS modem). Other
 hardware is expected to behave as it does with openHop, but we have not tested it.
 
-The installer scripts in this repository (`manage.sh`, the Proxmox script, Docker files) still come from openHop and still
-install openHop, not OpenCoreHop. Installation instructions for OpenCoreHop are not written yet.
+## Install
+
+On a Raspberry Pi or another Debian-based Linux machine:
+
+```bash
+git clone https://github.com/rmurray484/OpenCoreHop.git
+cd OpenCoreHop
+sudo ./manage.sh install
+```
+
+`manage.sh` installs and upgrades from this repository. The service, the folders and the Python package keep their openHop
+names (`openhop-repeater`, `/etc/openhop_repeater`, `openhop_repeater`), so an existing openHop installation can be upgraded
+in place and its configuration is kept. The Docker files and the buildroot script are still the openHop ones and have not
+been adapted.
 
 ## Bugs and ideas
 

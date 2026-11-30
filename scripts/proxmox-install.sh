@@ -3,15 +3,15 @@
 # Creates an LXC container with USB passthrough and installs openHop Repeater
 #
 # Usage (run on the Proxmox host):
-#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/openhop-dev/openhop_repeater/main/scripts/proxmox-install.sh)"
+#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/rmurray484/OpenCoreHop/main/scripts/proxmox-install.sh)"
 #
 # License: MIT
-# Source: https://github.com/openhop-dev/openhop_repeater
+# Source: https://github.com/rmurray484/OpenCoreHop
 
 set -euo pipefail
 
 # ── Defaults ───────────────────────────────────────────────────────────────
-REPO="${OPENHOP_REPO:-https://github.com/openhop-dev/openhop_repeater.git}"
+REPO="${OPENHOP_REPO:-https://github.com/rmurray484/OpenCoreHop.git}"
 BRANCH="${OPENHOP_BRANCH:-dev}"
 CT_TEMPLATE="debian-13-standard"
 CT_RAM=1024
@@ -289,7 +289,7 @@ OS=\$(. /etc/os-release && echo \"\$NAME\")
 VER=\$(. /etc/os-release && echo \"\$VERSION_ID\")
 echo \"\"
 echo \"    openHop Repeater LXC Container\"
-echo \"    🌐  GitHub: https://github.com/openhop-dev/openhop_repeater\"
+echo \"    🌐  GitHub: https://github.com/rmurray484/OpenCoreHop\"
 echo \"\"
 echo \"    🖥️   OS: \$OS - Version: \$VER\"
 echo \"    🏠  Hostname: \$HOSTNAME\"
@@ -408,7 +408,7 @@ cat > "$NOTES_TMP" <<'NOTES'
   <span style="margin: 0 10px;">
     <i class="fa fa-github fa-fw" style="color: #f5f5f5;"></i>
     <a
-      href="https://github.com/openhop-dev/openhop_repeater"
+      href="https://github.com/rmurray484/OpenCoreHop"
       target="_blank"
       rel="noopener noreferrer"
       style="text-decoration: none; color: #00617f;"
@@ -428,7 +428,7 @@ cat > "$NOTES_TMP" <<'NOTES'
   <span style="margin: 0 10px;">
     <i class="fa fa-comment-o fa-fw" style="color: #f5f5f5;"></i>
     <a
-      href="https://github.com/openhop-dev/openhop_repeater/discussions"
+      href="https://github.com/rmurray484/OpenCoreHop/issues"
       target="_blank"
       rel="noopener noreferrer"
       style="text-decoration: none; color: #00617f;"
@@ -438,7 +438,7 @@ cat > "$NOTES_TMP" <<'NOTES'
   <span style="margin: 0 10px;">
     <i class="fa fa-exclamation-circle fa-fw" style="color: #f5f5f5;"></i>
     <a
-      href="https://github.com/openhop-dev/openhop_repeater/issues"
+      href="https://github.com/rmurray484/OpenCoreHop/issues"
       target="_blank"
       rel="noopener noreferrer"
       style="text-decoration: none; color: #00617f;"

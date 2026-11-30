@@ -6,7 +6,8 @@ set -Eeuo pipefail
 readonly SCRIPT_PATH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$(basename -- "${BASH_SOURCE[0]}")"
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
-readonly REPOSITORY_URL="https://github.com/openhop-dev/openhop_repeater.git"
+# OpenCoreHop: install and upgrade from our own repository (this build, not upstream openHop).
+readonly REPOSITORY_URL="https://github.com/rmurray484/OpenCoreHop.git"
 readonly DEFAULT_UPGRADE_REF="dev"
 readonly PACKAGE_DIST_NAME="openhop_repeater"
 readonly LOCK_FILE="/run/lock/openhop-repeater-manage.lock"
@@ -53,7 +54,7 @@ is_expected_repo_checkout() {
     remote_url="$(git -C "$source_dir" remote get-url origin 2>/dev/null || true)"
     [ -n "$remote_url" ] || return 1
     case "$remote_url" in
-        "$REPOSITORY_URL"|"${REPOSITORY_URL%.git}"|git@github.com:openhop-dev/openhop_repeater.git)
+        "$REPOSITORY_URL"|"${REPOSITORY_URL%.git}"|git@github.com:rmurray484/OpenCoreHop.git)
             return 0
             ;;
     esac
@@ -354,22 +355,22 @@ fi
 
 # Function to show info box
 show_info() {
-    $DIALOG --backtitle "openHop Repeater Management" --title "$1" --msgbox "$2" 12 70
+    $DIALOG --backtitle "OpenCoreHop Management" --title "$1" --msgbox "$2" 12 70
 }
 
 # Function to show error box
 show_error() {
-    $DIALOG --backtitle "openHop Repeater Management" --title "Error" --msgbox "$1" 8 60
+    $DIALOG --backtitle "OpenCoreHop Management" --title "Error" --msgbox "$1" 8 60
 }
 
 # Function to ask yes/no question
 ask_yes_no() {
-    $DIALOG --backtitle "openHop Repeater Management" --title "$1" --yesno "$2" 10 70
+    $DIALOG --backtitle "OpenCoreHop Management" --title "$1" --yesno "$2" 10 70
 }
 
 # Function to show progress
 show_progress() {
-    echo "$2" | $DIALOG --backtitle "openHop Repeater Management" --title "$1" --gauge "$3" 8 70 0
+    echo "$2" | $DIALOG --backtitle "OpenCoreHop Management" --title "$1" --gauge "$3" 8 70 0
 }
 
 print_live_logs_header() {
@@ -493,8 +494,8 @@ get_status_display() {
 show_main_menu() {
     local status=$(get_status_display)
 
-    CHOICE=$($DIALOG --backtitle "openHop Repeater Management" --title "openHop Repeater Management" --menu "\nCurrent Status: $status\n\nChoose an action:" 18 70 9 \
-        "install" "Install openHop Repeater" \
+    CHOICE=$($DIALOG --backtitle "OpenCoreHop Management" --title "openHop Repeater Management" --menu "\nCurrent Status: $status\n\nChoose an action:" 18 70 9 \
+        "install" "Install OpenCoreHop" \
         "upgrade" "Upgrade existing installation" \
         "reset" "reset existing installation to defaults" \
         "uninstall" "Remove openHop Repeater completely" \
@@ -571,7 +572,7 @@ install_repeater() {
 
     # Welcome screen (Bypass if the script was passd with the "install" option, assume we want a silent install)
     if [[ "${1:-}" != "install" ]]; then
-        $DIALOG --backtitle "openHop Repeater Management" --title "Welcome" --msgbox "\nWelcome to openHop Repeater Setup\n\nThis installer will configure your Linux system as a LoRa mesh network repeater.\n\nPress OK to continue..." 12 70
+        $DIALOG --backtitle "OpenCoreHop Management" --title "Welcome" --msgbox "\nWelcome to OpenCoreHop Setup\n\nThis installer will configure your Linux system as a LoRa mesh network repeater.\n\nPress OK to continue..." 12 70
     fi
 
     # SPI Check - Universal approach that works on all boards (skip for CH341 USB-SPI adapter)
@@ -624,7 +625,7 @@ install_repeater() {
     # Installation progress
     echo ""
     echo "═══════════════════════════════════════════════════════════════"
-    echo "        Installing openHop Repeater"
+    echo "        Installing OpenCoreHop"
     echo "═══════════════════════════════════════════════════════════════"
     echo ""
     
@@ -865,7 +866,7 @@ fi
 if "$VENV_PYTHON" -I -m pip install \
     --upgrade \
     --no-cache-dir \
-    "openhop_repeater[hardware] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
+    "openhop_repeater[hardware] @ git+https://github.com/rmurray484/OpenCoreHop.git@${CHANNEL}"; then
     # Use the just-installed distribution, never a caller checkout or cwd.
     PLUGIN_UNIT=$("$VENV_PYTHON" -I -c 'from importlib.metadata import distribution; print(distribution("openhop_repeater").locate_file("repeater/plugins/openhop-plugin-manager.service"))')
     if [[ -f "$PLUGIN_UNIT" ]]; then
@@ -879,7 +880,7 @@ if "$VENV_PYTHON" -I -m pip install \
         echo "[pymc-do-upgrade] WARNING: selected package does not ship a plugin-manager unit; older channels may not support plugins. Re-run manage.sh upgrade from a plugin-capable release if unexpected." >&2
     fi
     # Keep web/OTA updates aligned with manage.sh install/upgrade defaults.
-    RADIO_BASE_URL="https://raw.githubusercontent.com/openhop-dev/openhop_repeater/${CHANNEL}"
+    RADIO_BASE_URL="https://raw.githubusercontent.com/rmurray484/OpenCoreHop/${CHANNEL}"
     RADIO_STORAGE_DIR="/var/lib/openhop_repeater"
     mkdir -p "$RADIO_STORAGE_DIR"
     wget -qO "$RADIO_STORAGE_DIR/radio-settings.json" "${RADIO_BASE_URL}/radio-settings.json" 2>/dev/null || true
@@ -899,7 +900,7 @@ UPGRADEEOF
     fi
 
     echo "90"; echo "# Installation files complete..."
-    ) | "$DIALOG" --backtitle "openHop Repeater Management" --title "Installing" --gauge "Setting up openHop Repeater..." 8 70 0
+    ) | "$DIALOG" --backtitle "OpenCoreHop Management" --title "Installing" --gauge "Setting up openHop Repeater..." 8 70 0
     local pipeline_status=("${PIPESTATUS[@]}")
     set -e
 
@@ -1415,7 +1416,7 @@ fi
 if "$VENV_PYTHON" -I -m pip install \
     --upgrade \
     --no-cache-dir \
-    "openhop_repeater[hardware] @ git+https://github.com/openhop-dev/openhop_repeater.git@${CHANNEL}"; then
+    "openhop_repeater[hardware] @ git+https://github.com/rmurray484/OpenCoreHop.git@${CHANNEL}"; then
     # Use the just-installed distribution, never a caller checkout or cwd.
     PLUGIN_UNIT=$("$VENV_PYTHON" -I -c 'from importlib.metadata import distribution; print(distribution("openhop_repeater").locate_file("repeater/plugins/openhop-plugin-manager.service"))')
     if [[ -f "$PLUGIN_UNIT" ]]; then
@@ -1429,7 +1430,7 @@ if "$VENV_PYTHON" -I -m pip install \
         echo "[pymc-do-upgrade] WARNING: selected package does not ship a plugin-manager unit; older channels may not support plugins. Re-run manage.sh upgrade from a plugin-capable release if unexpected." >&2
     fi
     # Keep web/OTA updates aligned with manage.sh install/upgrade defaults.
-    RADIO_BASE_URL="https://raw.githubusercontent.com/openhop-dev/openhop_repeater/${CHANNEL}"
+    RADIO_BASE_URL="https://raw.githubusercontent.com/rmurray484/OpenCoreHop/${CHANNEL}"
     RADIO_STORAGE_DIR="/var/lib/openhop_repeater"
     mkdir -p "$RADIO_STORAGE_DIR"
     wget -qO "$RADIO_STORAGE_DIR/radio-settings.json" "${RADIO_BASE_URL}/radio-settings.json" 2>/dev/null || true
@@ -1653,7 +1654,7 @@ uninstall_repeater() {
         fi
 
         echo "100"; echo "# Uninstall complete!"
-        ) | "$DIALOG" --backtitle "openHop Repeater Management" --title "Uninstalling" --gauge "Removing openHop Repeater..." 8 70 0
+        ) | "$DIALOG" --backtitle "OpenCoreHop Management" --title "Uninstalling" --gauge "Removing openHop Repeater..." 8 70 0
         local pipeline_status=("${PIPESTATUS[@]}")
         set -e
 
@@ -1902,15 +1903,15 @@ validate_and_update_config() {
 }
 
 usage() {
-    echo "openHop Repeater Management Script"
+    echo "OpenCoreHop Management Script (based on openHop Repeater)"
     echo ""
     echo "Usage: $SCRIPT_PATH [action]"
     echo ""
     echo "Actions:"
-    echo "  install   - Install openHop Repeater"
+    echo "  install   - Install OpenCoreHop"
     echo "  upgrade   - Upgrade existing installation (CLI is silent by default; use --interactive to show dialogs)"
     echo "  reset     - Reset existing installation to defaults"
-    echo "  uninstall - Remove openHop Repeater"
+    echo "  uninstall - Remove OpenCoreHop"
     echo "  config    - Configure radio settings"
     echo "  start     - Start the service (CLI is silent by default; use --interactive to show dialogs)"
     echo "  stop      - Stop the service (CLI is silent by default; use --interactive to show dialogs)"
@@ -1946,7 +1947,7 @@ main() {
             echo "Script: $SCRIPT_PATH"
             echo ""
             echo "Testing dialog..."
-            "$DIALOG" --backtitle "openHop Repeater Management" --title "Test" --msgbox "Dialog test successful!" 8 40
+            "$DIALOG" --backtitle "OpenCoreHop Management" --title "Test" --msgbox "Dialog test successful!" 8 40
             echo "Dialog test completed."
             return 0
             ;;

@@ -27,7 +27,7 @@ def test_template_selection_matches_the_proxmox_host_architecture() -> None:
 def test_installer_allows_explicit_repository_and_branch_for_fork_testing() -> None:
     script = INSTALLER.read_text()
 
-    assert 'REPO="${OPENHOP_REPO:-https://github.com/openhop-dev/openhop_repeater.git}"' in script
+    assert 'REPO="${OPENHOP_REPO:-https://github.com/rmurray484/OpenCoreHop.git}"' in script
     assert 'BRANCH="${OPENHOP_BRANCH:-dev}"' in script
 
 
