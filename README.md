@@ -41,7 +41,7 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - The default MQTT region is `XXX` (not set) instead of the special `Test` region.
 - A companion is handed each message once (a read during the database write could deliver it twice), and stored messages are read before newer ones.
 - Packets that originate on the node (a companion's message, a room post, its own advert) wait a short fixed delay instead of the relay's random delay.
-- A KISS Modem page (System menu) shows the board in service, its firmware and build, and the other boards plugged in, and flashes the modem in service with a build shipped in the program: no Internet access needed, the whole board is saved first, and nothing is written without a confirmation. It needs `esptool` (`pip install esptool` in the program's environment).
+- A KISS Modem page (System menu) shows the board in service, its firmware and build, and the other boards plugged in, and flashes the modem in service with a build shipped in the program: no Internet access needed, the whole board is saved first, and nothing is written without a confirmation. The installer adds the flashing tool (`esptool`); `OPENCOREHOP_FLASH_TOOL=0` leaves it out.
 - The KISS modem firmware OpenCoreHop is tested with is in [`firmware/kiss`](firmware/kiss): MeshCore's KISS modem with a small patch, and how to build and flash it.
 - Periodic statistics (network usage, noise floor) are written to the database in batches instead of every few seconds, to spare SD cards; `storage.write_batch_seconds` sets the pace, 0 restores a write per sample.
 - Upgrades build on disk, not in `/tmp` (a RAM disk on a small Pi).
@@ -69,6 +69,21 @@ messages are printed instead of shown in dialogs.
 names (`openhop-repeater`, `/etc/openhop_repeater`, `openhop_repeater`), so an existing openHop installation can be upgraded
 in place and its configuration is kept. The Docker files and the buildroot script are still the openHop ones and have not
 been adapted.
+
+What the installer fetches, and from where:
+
+| What | From | To leave it out |
+|---|---|---|
+| OpenCoreHop itself | this repository | |
+| The radio engine (`openhop_core`), at a pinned commit | the openHop project on GitHub | |
+| Other Python packages | PyPI | |
+| Pre-built wheels of four of those packages, to spare ARM boards a long build | a server run by the openHop authors (`wheel.pymc.dev`) | `OPENCOREHOP_PREBUILT_WHEELS=0` |
+| The modem flashing tool (`esptool`) | PyPI | `OPENCOREHOP_FLASH_TOOL=0` |
+| Operating system updates from the console | your distribution's own package sources | `OPENCOREHOP_OS_UPDATES=0` |
+
+Set a variable on the command line, for example `sudo OPENCOREHOP_PREBUILT_WHEELS=0 ./manage.sh install`. The choice is
+remembered for later upgrades, including the ones started from the console. The plug-in catalogue is the openHop one;
+`plugins: enabled: false` in the configuration turns plug-ins off.
 
 ## Bugs and ideas
 

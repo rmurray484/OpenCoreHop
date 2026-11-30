@@ -33,9 +33,26 @@ readonly LEGACY_PYMC_CONFIG_DIR="/etc/pymc_repeater"
 readonly LEGACY_PYMC_LOG_DIR="/var/log/pymc_repeater"
 readonly LEGACY_PYMC_DATA_DIR="/var/lib/pymc_repeater"
 
-# R2 Wheels Configuration improves install speed on ARM devices
+# Pre-built wheels of four dependencies (pycryptodome, PyNaCl, cffi, PyYAML), hosted by the
+# upstream openHop authors. They make installs much faster on ARM boards, where building
+# from source takes a long time. They are third-party binaries: OPENCOREHOP_PREBUILT_WHEELS=0
+# skips them, now and on later upgrades from the web console (marker file below), and the
+# same packages then come from PyPI.
 readonly R2_BASE_URL="https://wheel.pymc.dev/pymc_build_deps"
-readonly R2_ENABLED=1  # Set to 0 to disable R2 wheels and always build from source
+readonly PREBUILT_WHEELS_OPT_OUT="/etc/openhop_repeater/no-prebuilt-wheels"
+if [ "${OPENCOREHOP_PREBUILT_WHEELS:-1}" = "0" ]; then
+    readonly R2_ENABLED=0
+    if [ "$(id -u)" -eq 0 ]; then
+        mkdir -p "$(dirname "$PREBUILT_WHEELS_OPT_OUT")" && : > "$PREBUILT_WHEELS_OPT_OUT"
+    fi
+elif [ -e "$PREBUILT_WHEELS_OPT_OUT" ] && [ -z "${OPENCOREHOP_PREBUILT_WHEELS:-}" ]; then
+    readonly R2_ENABLED=0
+else
+    readonly R2_ENABLED=1
+    if [ "$(id -u)" -eq 0 ] && [ "${OPENCOREHOP_PREBUILT_WHEELS:-}" = "1" ]; then
+        rm -f "$PREBUILT_WHEELS_OPT_OUT"
+    fi
+fi
 
 error() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -397,6 +414,26 @@ install_os_update_helper() {
         return 0
     fi
     mv "${rule}.tmp" "$rule"
+}
+
+# OpenCoreHop: the tool the KISS Modem page uses to flash a modem (esptool).
+# Best effort: a platform where it cannot be built still gets a working repeater,
+# and the page then says the tool is missing. OPENCOREHOP_FLASH_TOOL=0 leaves it out,
+# now and on later upgrades from the web console (marker file below).
+FLASH_TOOL_OPT_OUT="/etc/openhop_repeater/no-flash-tool"
+install_flash_tool() {
+    if [ "${OPENCOREHOP_FLASH_TOOL:-1}" = "0" ]; then
+        mkdir -p "$(dirname "$FLASH_TOOL_OPT_OUT")" && : > "$FLASH_TOOL_OPT_OUT"
+        echo "    KISS modem flashing tool: left out (OPENCOREHOP_FLASH_TOOL=0)"
+        return 0
+    fi
+    rm -f "$FLASH_TOOL_OPT_OUT"
+    if "$VENV_PYTHON" -m pip install --quiet --no-cache-dir "esptool>=4.7"; then
+        echo "    KISS modem flashing tool installed"
+    else
+        echo "    Warning: the KISS modem flashing tool (esptool) could not be installed; the repeater works without it"
+    fi
+    return 0
 }
 
 # Function to show info box
@@ -925,7 +962,9 @@ case "$MACHINE_ARCH" in
     x86_64) ARCH_TAG="x86_64"; PLATFORM_TAG="x86_64" ;;
     *) ARCH_TAG=""; PLATFORM_TAG="" ;;
 esac
-if [ -n "$ARCH_TAG" ]; then
+if [[ -e /etc/openhop_repeater/no-prebuilt-wheels ]]; then
+    echo "[pymc-do-upgrade] Pre-built wheels turned off; dependencies come from PyPI"
+elif [ -n "$ARCH_TAG" ]; then
     PY_TAG=$("$VENV_PYTHON" -I -c 'import sys; v=f"cp{sys.version_info.major}{sys.version_info.minor}"; print(f"{v}-{v}")' 2>/dev/null || echo "cp311-cp311")
     WHEEL_BASE="${R2_BASE_URL}/${ARCH_TAG}/${PLATFORM_TAG}/${PY_TAG}"
     echo "[pymc-do-upgrade] Trying dependencies from R2 wheels..."
@@ -947,6 +986,11 @@ if "$VENV_PYTHON" -I -m pip install \
         systemctl restart openhop-plugin-manager || echo "[pymc-do-upgrade] WARNING: inspect openhop-plugin-manager service status" >&2
     else
         echo "[pymc-do-upgrade] WARNING: selected package does not ship a plugin-manager unit; older channels may not support plugins. Re-run manage.sh upgrade from a plugin-capable release if unexpected." >&2
+    fi
+    # The KISS Modem page flashes with esptool. Best effort: never fail an upgrade for it.
+    if [[ ! -e /etc/openhop_repeater/no-flash-tool ]]; then
+        "$VENV_PYTHON" -I -m pip install --quiet --no-cache-dir "esptool>=4.7" \
+            || echo "[pymc-do-upgrade] WARNING: esptool could not be installed; modem flashing from the console is unavailable" >&2
     fi
     # Keep web/OTA updates aligned with manage.sh install/upgrade defaults.
     RADIO_BASE_URL="https://raw.githubusercontent.com/rmurray484/OpenCoreHop/${CHANNEL}"
@@ -1049,6 +1093,7 @@ UPGRADEEOF
         error "Python package installation failed"
         return 1
     fi
+    install_flash_tool
     echo ""
     echo "✓ Python package installation completed successfully!"
 
@@ -1482,7 +1527,9 @@ case "$MACHINE_ARCH" in
     x86_64) ARCH_TAG="x86_64"; PLATFORM_TAG="x86_64" ;;
     *) ARCH_TAG=""; PLATFORM_TAG="" ;;
 esac
-if [ -n "$ARCH_TAG" ]; then
+if [[ -e /etc/openhop_repeater/no-prebuilt-wheels ]]; then
+    echo "[pymc-do-upgrade] Pre-built wheels turned off; dependencies come from PyPI"
+elif [ -n "$ARCH_TAG" ]; then
     PY_TAG=$("$VENV_PYTHON" -I -c 'import sys; v=f"cp{sys.version_info.major}{sys.version_info.minor}"; print(f"{v}-{v}")' 2>/dev/null || echo "cp311-cp311")
     WHEEL_BASE="${R2_BASE_URL}/${ARCH_TAG}/${PLATFORM_TAG}/${PY_TAG}"
     echo "[pymc-do-upgrade] Trying dependencies from R2 wheels..."
@@ -1504,6 +1551,11 @@ if "$VENV_PYTHON" -I -m pip install \
         systemctl restart openhop-plugin-manager || echo "[pymc-do-upgrade] WARNING: inspect openhop-plugin-manager service status" >&2
     else
         echo "[pymc-do-upgrade] WARNING: selected package does not ship a plugin-manager unit; older channels may not support plugins. Re-run manage.sh upgrade from a plugin-capable release if unexpected." >&2
+    fi
+    # The KISS Modem page flashes with esptool. Best effort: never fail an upgrade for it.
+    if [[ ! -e /etc/openhop_repeater/no-flash-tool ]]; then
+        "$VENV_PYTHON" -I -m pip install --quiet --no-cache-dir "esptool>=4.7" \
+            || echo "[pymc-do-upgrade] WARNING: esptool could not be installed; modem flashing from the console is unavailable" >&2
     fi
     # Keep web/OTA updates aligned with manage.sh install/upgrade defaults.
     RADIO_BASE_URL="https://raw.githubusercontent.com/rmurray484/OpenCoreHop/${CHANNEL}"
@@ -1559,6 +1611,7 @@ UPGRADEEOF
         error "Package upgrade failed"
         return 1
     fi
+    install_flash_tool
     echo ""
     echo "✓ Package and dependencies upgraded successfully!"
 

@@ -114,7 +114,10 @@ def find_esptool() -> Optional[List[str]]:
 
 def esptool_missing_reason() -> str:
     pip = os.path.join(os.path.dirname(sys.executable), "pip")
-    return f"The flashing tool (esptool) is not installed. Add it with: {pip} install esptool"
+    return (
+        "The flashing tool (esptool) is not installed. Run manage.sh upgrade to add it, "
+        f"or: sudo {pip} install esptool"
+    )
 
 
 class FlashState:
@@ -178,6 +181,8 @@ def _run_tool(command: List[str], timeout: int, state: FlashState) -> int:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL,
+        # esptool reads ./esptool.cfg and stops if the current folder is not readable.
+        cwd="/",
         env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "PYTHONUNBUFFERED": "1"},
     )
     deadline = time.monotonic() + timeout

@@ -322,3 +322,15 @@ def test_status_offers_the_update_and_goes_quiet_while_flashing(api, monkeypatch
     assert busy["firmware"]["flashing"] is True
     assert busy["firmware"]["job"]["state"] == "preparing"
     assert busy["firmware"]["builds"][0]["build"] == 1
+
+
+def test_run_tool_does_not_depend_on_the_current_folder(tmp_path, monkeypatch):
+    script = tmp_path / "tool.sh"
+    script.write_text("#!/bin/sh\npwd\n")
+    script.chmod(0o755)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    monkeypatch.chdir(locked)
+    state = kf.FlashState()
+    assert kf._run_tool([str(script)], 20, state) == 0
+    assert state.snapshot()["log"] == ["/"]
