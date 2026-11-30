@@ -286,6 +286,8 @@ class CompanionAPIEndpoints:
                     "node_name": b.prefs.node_name,
                     "public_key": b.get_public_key().hex(),
                     "is_running": b.is_running,
+                    # OpenCoreHop: the Communications page reads past messages from here.
+                    "message_history": bool(getattr(b, "message_history", False)),
                     "contacts_count": b.contacts.get_count(),
                     "channels_count": b.channels.get_count(),
                     "max_contacts": b.contacts.max_contacts,
