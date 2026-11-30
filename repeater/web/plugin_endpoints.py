@@ -504,6 +504,11 @@ class PluginAPIEndpoints:
         else:
             force = bool(raw)
 
+        # OpenCoreHop: plugins turned off is a state, not a failed catalogue check. The console
+        # shows "Off" instead of an error next to "Up to date".
+        if self._plugins_disabled():
+            return self._ok({"plugins": [], "disabled": True})
+
         def _do():
             return self._client_or_raise().catalogue(force_refresh=force)
 

@@ -196,3 +196,11 @@ def test_turned_off_is_read_from_the_config_file(tmp_path, cherrypy_request):
     path.write_text("plugins:\n  enabled: true\n")
     result = api.index()
     assert result["success"] is False and cherrypy.response.status == 503
+
+
+# OpenCoreHop: the catalogue check too reports "turned off" as a state, not as an error.
+def test_catalogue_reports_plugins_turned_off(tmp_path, cherrypy_request):
+    cfg = {"storage": {"storage_dir": str(tmp_path)}, "plugins": {"enabled": False}}
+    api = PluginAPIEndpoints(cfg)
+    assert api.catalogue() == {"success": True, "plugins": [], "disabled": True}
+    assert cherrypy.response.status == 200
