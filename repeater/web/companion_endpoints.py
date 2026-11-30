@@ -490,6 +490,18 @@ class CompanionAPIEndpoints:
             logger.error(f"channels endpoint error: {exc}", exc_info=True)
             return self._error(str(exc))
 
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @require_auth
+    def known_names(self, **kwargs):
+        """GET /api/companion/known_names — names of the nodes the repeater has heard.
+
+        ``{public_key_hex: name}``, from the repeater's own advert log. A companion
+        only names its contacts; a message can come from a node it has none for, and
+        the repeater usually heard that node's advert. Read-only.
+        """
+        return self._success(self._get_sqlite_handler().get_advert_names())
+
     # ----- Statistics -----
 
     @cherrypy.expose

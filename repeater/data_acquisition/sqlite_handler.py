@@ -5956,6 +5956,28 @@ class SQLiteHandler:
         except Exception as e:
             logger.error(f"Failed to record companion message history: {e}")
 
+    def get_advert_names(self, limit: int = 5000) -> Dict[str, str]:
+        """Public key (lowercase hex) -> name of every node the repeater heard an advert from.
+
+        OpenCoreHop: lets the console name the other party of a conversation when the
+        companion has no contact for it. Most recently heard first when capped.
+        """
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT lower(pubkey), node_name FROM adverts "
+                    "WHERE node_name IS NOT NULL AND node_name != '' "
+                    "ORDER BY last_seen DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+        except Exception as e:
+            logger.error(f"Failed to read advert names: {e}")
+            return {}
+        names: Dict[str, str] = {}
+        for pubkey, name in rows:
+            names.setdefault(pubkey, name)
+        return names
+
     def companion_load_history(
         self, public_key: bytes, since_id: int, limit: int
     ) -> Optional[List[Dict]]:

@@ -41,7 +41,7 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - The default MQTT region is `XXX` (not set) instead of the special `Test` region.
 - A companion is handed each message once (a read during the database write could deliver it twice), and stored messages are read before newer ones.
 - Packets that originate on the node (a companion's message, a room post, its own advert) wait a short fixed delay instead of the relay's random delay.
-- A Communications page reads and sends MeshCore messages from the console, as one of the node's companions: channels, direct messages and room posts, with unread counts. It needs `message_history: true` on that companion.
+- A Communications page reads and sends MeshCore messages from the console, as one of the node's companions: channels, direct messages and room posts, with unread counts. Chat is turned on and off per companion on the Companions page ("Chat in the console"), and the page leaves the menu when no companion has it.
 - A KISS Modem page (System menu) shows the board in service, its firmware and build, and the other boards plugged in, and flashes the modem in service with a build shipped in the program: no Internet access needed, the whole board is saved first, and nothing is written without a confirmation. The installer adds the flashing tool (`esptool`); `OPENCOREHOP_FLASH_TOOL=0` leaves it out.
 - The KISS modem firmware OpenCoreHop is tested with is in [`firmware/kiss`](firmware/kiss): MeshCore's KISS modem with a small patch, and how to build and flash it.
 - Periodic statistics (network usage, noise floor) are written to the database in batches instead of every few seconds, to spare SD cards; `storage.write_batch_seconds` sets the pace, 0 restores a write per sample.
