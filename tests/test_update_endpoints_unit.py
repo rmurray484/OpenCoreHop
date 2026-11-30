@@ -6,6 +6,15 @@ import pytest
 
 import repeater.web.update_endpoints as ue
 
+# OpenCoreHop: the real check reads the root upgrade helper from disk. Keep a reference for the
+# test that exercises it, and let every other test treat the faked helper as ours.
+_REAL_WRAPPER_CHECK = ue._wrapper_installs_this_build
+
+
+@pytest.fixture(autouse=True)
+def _upgrade_helper_is_ours(monkeypatch):
+    monkeypatch.setattr(ue, "_wrapper_installs_this_build", lambda path: True)
+
 
 @pytest.fixture
 def cherrypy_ctx(monkeypatch):
@@ -633,3 +642,51 @@ def test_do_install_wrapper_call_omits_pretend_version(isolated_state, monkeypat
 
     assert calls[-1]["cmd"] == [ue._SUDO_BIN, "/usr/local/bin/pymc-do-upgrade", "dev"]
     assert "SETUPTOOLS_SCM_PRETEND_VERSION" not in calls[-1]["env"]
+
+
+def test_version_check_asks_github_for_a_light_comparison(monkeypatch):
+    """OpenCoreHop: the comparison must not carry file diffs (megabytes on a slow link)."""
+    asked = []
+
+    def fake_fetch(url, timeout=10):
+        asked.append(url)
+        return '{"ahead_by": 7}'
+
+    monkeypatch.setattr(ue, "_fetch_url", fake_fetch)
+    assert ue._compare_ahead_by("1.1.4", "main") == 7
+    assert asked[0].endswith("/compare/1.1.4...main?per_page=1&page=2")
+
+
+def test_changelog_lists_only_the_new_commits(monkeypatch):
+    asked = []
+
+    def fake_fetch(url, timeout=10):
+        asked.append(url)
+        if "/compare/" in url:
+            return '{"ahead_by": 12}'
+        return '[{"sha": "abcdef1234", "commit": {"message": "Title\\n\\nBody", "author": {"name": "A", "date": "d"}}}]'
+
+    monkeypatch.setattr(ue, "_get_latest_tag", lambda: "1.1.4")
+    monkeypatch.setattr(ue, "_branch_is_dynamic", lambda channel: True)
+    monkeypatch.setattr(ue, "_fetch_url", fake_fetch)
+    out = ue._fetch_changelog("main", "1.1.5.dev10", max_commits=50)
+    assert asked[1].endswith("/commits?sha=main&per_page=2")  # 12 ahead, 10 already installed
+    assert out[0]["title"] == "Title" and out[0]["short_sha"] == "abcdef1"
+
+
+def test_changelog_is_empty_when_nothing_is_new(monkeypatch):
+    monkeypatch.setattr(ue, "_get_latest_tag", lambda: "1.1.4")
+    monkeypatch.setattr(ue, "_branch_is_dynamic", lambda channel: True)
+    monkeypatch.setattr(ue, "_fetch_url", lambda url, timeout=10: '{"ahead_by": 10}')
+    assert ue._fetch_changelog("main", "1.1.5.dev10") == []
+
+
+def test_upgrade_helper_from_another_build_is_refused(tmp_path, monkeypatch):
+    """OpenCoreHop: a helper left by openHop would install openHop over this build."""
+    theirs = tmp_path / "theirs"
+    theirs.write_text('pip install "x @ git+https://github.com/openhop-dev/openhop_repeater.git@main"\n')
+    ours = tmp_path / "ours"
+    ours.write_text(f'pip install "x @ git+https://github.com/{ue.GITHUB_OWNER}/{ue.GITHUB_REPO}.git@main"\n')
+    assert _REAL_WRAPPER_CHECK(str(theirs)) is False
+    assert _REAL_WRAPPER_CHECK(str(ours)) is True
+    assert _REAL_WRAPPER_CHECK(str(tmp_path / "missing")) is False

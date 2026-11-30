@@ -9,7 +9,10 @@ import shutil
 import subprocess  # nosec B404 - maintainer-only CLI uses read-only Git commands, no shell
 from pathlib import Path
 
-REPOSITORY = "https://github.com/openhop-dev/openHop_RepeaterUI"
+# OpenCoreHop: the web console is our own build of the openHop RepeaterUI
+# (https://github.com/openhop-dev/openHop_RepeaterUI). Its sources are not published yet;
+# this is where they will be. The recorded commit identifies the exact source of the bundle.
+REPOSITORY = "https://github.com/rmurray484/OpenCoreHop-UI"
 MANIFEST = "frontend-build.json"
 DEFAULT_ROOT = Path(__file__).resolve().parents[1] / "repeater/web/html"
 

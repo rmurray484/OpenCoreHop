@@ -673,6 +673,18 @@ def _has_update(installed: str, latest: str) -> bool:
     return installed != latest
 
 
+def _compare_ahead_by(base: str, head: str, timeout: int = 10) -> int:
+    """How many commits ``head`` is ahead of ``base``.
+
+    Asks GitHub for the second page of a one-commit-per-page comparison: the counters are
+    in every page, the file diffs only in the first. The plain comparison weighs megabytes
+    when the build ships compiled web assets, and timed out on a slow link (a Pi Zero on
+    Wi-Fi); this one weighs a few kilobytes.
+    """
+    body = _fetch_url(f"{GITHUB_API_BASE}/compare/{base}...{head}?per_page=1&page=2", timeout=timeout)
+    return int(json.loads(body).get("ahead_by", 0))
+
+
 def _fetch_latest_version(channel: str) -> str:
     """Return the version currently published on ``channel``.
 
@@ -685,11 +697,8 @@ def _fetch_latest_version(channel: str) -> str:
     base_tag = _get_latest_tag()  # always needed for dynamic branches
 
     if _branch_is_dynamic(channel):
-        compare_url = f"{GITHUB_API_BASE}/compare/{base_tag}...{channel}"
         try:
-            body = _fetch_url(compare_url, timeout=10)
-            data = json.loads(body)
-            ahead_by = int(data.get("ahead_by", 0))
+            ahead_by = _compare_ahead_by(base_tag, channel)
         except _RateLimitError:
             raise
         except Exception as exc:
@@ -724,23 +733,22 @@ def _fetch_changelog(channel: str, installed: str, max_commits: int = 50) -> Lis
         installed_dev = _parse_dev_number(installed)
 
         if _branch_is_dynamic(channel):
-            compare_url = f"{GITHUB_API_BASE}/compare/{base_tag}...{channel}?per_page=100"
+            from_ref = base_tag
         else:
             # For static channels compare from the installed tag if we know it
             from_ref = installed if re.match(r"^\d+\.\d+", installed) else base_tag
-            compare_url = f"{GITHUB_API_BASE}/compare/{from_ref}...{channel}?per_page=100"
 
-        body = _fetch_url(compare_url, timeout=12)
-        data = json.loads(body)
-        commits = data.get("commits", [])
-
-        # For dynamic branches: skip commits the user already has (first N)
+        # Count first (light request), then list only the new commits. The commit list
+        # carries no file diffs, unlike the comparison (see _compare_ahead_by).
+        new_count = _compare_ahead_by(from_ref, channel, timeout=12)
         if installed_dev is not None and _branch_is_dynamic(channel):
-            # commits are oldest-first; user has the first `installed_dev` of them
-            commits = commits[installed_dev:]
-
-        # Newest first
-        commits = list(reversed(commits))[:max_commits]
+            # the user already has the first `installed_dev` commits after the tag
+            new_count -= installed_dev
+        wanted = max(0, min(max_commits, new_count))
+        if wanted == 0:
+            return []
+        body = _fetch_url(f"{GITHUB_API_BASE}/commits?sha={channel}&per_page={wanted}", timeout=12)
+        commits = json.loads(body)  # newest first
 
         result = []
         for c in commits:
@@ -977,6 +985,16 @@ for action in ('daemon-reload', 'enable', 'restart'):
         return False
 
 
+def _wrapper_installs_this_build(path: str) -> bool:
+    """True when the root upgrade helper downloads this repository, not another one."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return False
+    return f"github.com/{GITHUB_OWNER}/{GITHUB_REPO}".lower() in text.lower()
+
+
 def _do_install() -> None:
 
     channel = _state.channel
@@ -1089,6 +1107,17 @@ def _do_install() -> None:
             "--no-cache-dir",
             install_spec,
         ]
+    elif _os.path.isfile(_UPGRADE_WRAPPER) and not _wrapper_installs_this_build(_UPGRADE_WRAPPER):
+        # OpenCoreHop: a helper left by an openHop installation downloads openHop, and would
+        # replace this build with it. Refuse rather than install another program.
+        msg = (
+            f"The upgrade helper at {_UPGRADE_WRAPPER} installs another build "
+            f"(not {GITHUB_OWNER}/{GITHUB_REPO}). Nothing was installed. "
+            "Run manage.sh upgrade once from an OpenCoreHop checkout to replace the helper."
+        )
+        _state.append_line(f"[OpenCoreHop updater] {msg}")
+        _state.finish_install(False, msg)
+        return
     elif _os.path.isfile(_UPGRADE_WRAPPER):
         _state.append_line(f"[pyMC updater] Using sudo wrapper: {_UPGRADE_WRAPPER}")
         _state.append_line(
