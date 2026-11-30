@@ -795,7 +795,9 @@ storage:
 
 
 mqtt_brokers:
-  iata_code: "Test"  # e.g., "SFO", "LHR", "Test"
+  # OpenCoreHop: "XXX" means "not set yet" and is refused by MeshCore MQTT servers. The openHop default,
+  # "Test", is a special region that bypasses their checks. Put the IATA code of your nearest airport.
+  iata_code: "XXX"  # e.g., "SFO", "LHR", "YYY"
   status_interval: 300 # How often a status message is sent (in seconds)
   owner: ""
   email: ""
