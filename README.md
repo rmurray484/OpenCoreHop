@@ -34,6 +34,8 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - Packets delivered to a local identity are no longer counted as drops; routine events are no longer logged as faults.
 - Offline map tiles and a neighbour radar in the web console.
 - The built-in updater reads this repository, so an update never replaces OpenCoreHop with another build.
+- Operating system updates from the web console (System Stats page): check, install, reboot when needed. Optional.
+- The installer can run unattended (`manage.sh install --yes`).
 - No donation links. We do not ask for coffee.
 
 ## Status

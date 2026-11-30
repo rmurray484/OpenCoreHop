@@ -46,6 +46,7 @@ from .cad_calibration_engine import CADCalibrationEngine
 from .companion_endpoints import CompanionAPIEndpoints
 from .plugin_endpoints import PluginAPIEndpoints
 from .update_endpoints import UpdateAPIEndpoints
+from .os_update_endpoints import OsUpdateAPIEndpoints
 
 logger = logging.getLogger("HTTPServer")
 REDACTED_CONFIG_VALUE = "*** REDACTED ***"
@@ -274,6 +275,9 @@ class APIEndpoints:
 
         # Create nested update object for /api/update/* routes
         self.update = UpdateAPIEndpoints()
+
+        # OpenCoreHop: nested object for /api/os_update/* routes (operating system updates)
+        self.os_update = OsUpdateAPIEndpoints()
 
         # Create nested plugins object for /api/plugins/* routes
         self.plugins = PluginAPIEndpoints(self.config, self._config_path)

@@ -362,6 +362,38 @@ else
     fi
 fi
 
+# OpenCoreHop: operating system updates from the web console (System Stats page).
+# A root-owned helper plus a sudoers rule limited to that one file. It is an option:
+# set OPENCOREHOP_OS_UPDATES=0 to leave it out, or delete the sudoers file to turn it off later.
+install_os_update_helper() {
+    local helper=/usr/local/bin/opencorehop-os-update
+    local rule=/etc/sudoers.d/opencorehop-os-update
+    local source="${SCRIPT_DIR}/scripts/opencorehop-os-update"
+
+    if [ "${OPENCOREHOP_OS_UPDATES:-1}" = "0" ]; then
+        rm -f "$rule"
+        echo "    Operating system updates from the web console: left out (OPENCOREHOP_OS_UPDATES=0)"
+        return 0
+    fi
+    command -v apt-get >/dev/null 2>&1 || return 0
+    if [ ! -f "$source" ]; then
+        echo "    Warning: scripts/opencorehop-os-update not found; operating system updates not set up"
+        return 0
+    fi
+    install -o root -g root -m 0755 "$source" "$helper"
+    {
+        echo "# OpenCoreHop: let the repeater service check, install and finish operating system updates."
+        echo "${SERVICE_USER} ALL=(root) NOPASSWD: ${helper} check, ${helper} install, ${helper} reboot"
+    } > "${rule}.tmp"
+    chmod 0440 "${rule}.tmp"
+    if command -v visudo >/dev/null 2>&1 && ! visudo -cf "${rule}.tmp" >/dev/null 2>&1; then
+        rm -f "${rule}.tmp"
+        echo "    Warning: sudoers rule for operating system updates was not valid; not installed"
+        return 0
+    fi
+    mv "${rule}.tmp" "$rule"
+}
+
 # Function to show info box
 show_info() {
     if [ "$ASSUME_YES" -eq 1 ]; then printf '[info] %s: %b\n' "$1" "$2"; return 0; fi
@@ -790,6 +822,7 @@ EOF
 repeater ALL=(root) NOPASSWD: /usr/bin/systemd-run --quiet --collect --unit=openhop-repeater-restart --on-active=2s --timer-property=AccuracySec=100ms --timer-property=RemainAfterElapse=no /usr/bin/systemctl restart openhop-repeater, /usr/bin/systemctl restart openhop-repeater, /usr/bin/systemctl stop openhop-repeater, /usr/bin/systemctl start openhop-repeater, /usr/bin/systemctl status openhop-repeater, /usr/local/bin/pymc-do-upgrade
 EOF
     chmod 0440 /etc/sudoers.d/openhop-repeater
+    install_os_update_helper
 
     echo ">>> Installing OTA upgrade wrapper..."
     cat > /usr/local/bin/pymc-do-upgrade <<'UPGRADEEOF'
@@ -1341,6 +1374,7 @@ EOF
 repeater ALL=(root) NOPASSWD: /usr/bin/systemd-run --quiet --collect --unit=openhop-repeater-restart --on-active=2s --timer-property=AccuracySec=100ms --timer-property=RemainAfterElapse=no /usr/bin/systemctl restart openhop-repeater, /usr/bin/systemctl restart openhop-repeater, /usr/bin/systemctl stop openhop-repeater, /usr/bin/systemctl start openhop-repeater, /usr/bin/systemctl status openhop-repeater, /usr/local/bin/pymc-do-upgrade
 EOF
     chmod 0440 /etc/sudoers.d/openhop-repeater
+    install_os_update_helper
 
     cat > /usr/local/bin/pymc-do-upgrade <<'UPGRADEEOF'
 #!/bin/bash -p
@@ -1661,6 +1695,7 @@ uninstall_repeater() {
         rm -f /etc/polkit-1/rules.d/10-openhop-repeater.rules || true
         rm -f /etc/polkit-1/localauthority/50-local.d/10-openhop-repeater.pkla || true
         rm -f /etc/sudoers.d/openhop-repeater
+        rm -f /etc/sudoers.d/opencorehop-os-update /usr/local/bin/opencorehop-os-update
         rm -f /usr/local/bin/pymc-do-upgrade
 
         echo "60"; echo "# Removing installation..."

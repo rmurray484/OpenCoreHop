@@ -1,0 +1,58 @@
+#!/bin/bash
+# OpenCoreHop: operating system updates, run as root through sudo by the repeater service.
+#
+#   opencorehop-os-update check     refresh the package lists and report what can be upgraded
+#   opencorehop-os-update install   install the pending upgrades (apt-get upgrade: nothing is removed)
+#   opencorehop-os-update reboot    reboot the machine in 3 seconds
+#
+# Installed root-owned in /usr/local/bin with a sudoers rule limited to this one file
+# (/etc/sudoers.d/opencorehop-os-update). Delete that sudoers file to turn the feature off.
+# Output lines meant for the service are tab separated: PKG, REBOOT, DONE, ERROR.
+set -uo pipefail
+
+[[ "$EUID" -eq 0 ]] || { printf 'ERROR\troot is required\n'; exit 1; }
+[[ "$#" -eq 1 ]] || { printf 'ERROR\tone action is expected: check, install or reboot\n'; exit 2; }
+
+export DEBIAN_FRONTEND=noninteractive
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C LANG=C
+unset PYTHONPATH PYTHONHOME PIP_CONFIG_FILE GIT_DIR BASH_ENV ENV
+
+FLAG=/run/opencorehop-reboot-suggested
+APT_OPTS=(-o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
+command -v apt-get >/dev/null 2>&1 || { printf 'ERROR\tapt-get was not found: this system is not Debian based\n'; exit 3; }
+
+report() {
+    # "name/suite version arch [upgradable from: old]"
+    apt list --upgradable 2>/dev/null | awk 'NR>1 && NF>=2 { n=$1; sub(/\/.*/, "", n); o=$NF; sub(/\]$/, "", o); printf "PKG\t%s\t%s\t%s\n", n, o, $2 }'
+    if [[ -f /run/reboot-required || -f "$FLAG" ]]; then printf 'REBOOT\tyes\n'; else printf 'REBOOT\tno\n'; fi
+}
+
+case "$1" in
+    check)
+        apt-get "${APT_OPTS[@]}" update 2>&1 | tail -n 5
+        rc=${PIPESTATUS[0]}
+        report
+        [[ "$rc" -eq 0 ]] || { printf 'ERROR\tthe package lists could not be refreshed (no Internet?)\n'; exit 4; }
+        printf 'DONE\tcheck\n'
+        ;;
+    install)
+        # Packages whose upgrade only takes effect after a reboot.
+        if apt list --upgradable 2>/dev/null | grep -Eq '^(linux-image|raspberrypi-kernel|raspi-firmware|raspberrypi-bootloader|libc6|systemd|dbus|firmware-)'; then
+            touch "$FLAG"
+        fi
+        apt-get "${APT_OPTS[@]}" -y upgrade 2>&1
+        rc=$?
+        report
+        [[ "$rc" -eq 0 ]] || { printf 'ERROR\tapt-get upgrade stopped with status %s\n' "$rc"; exit 5; }
+        printf 'DONE\tinstall\n'
+        ;;
+    reboot)
+        printf 'DONE\treboot\n'
+        systemd-run --quiet --collect --on-active=3s /usr/bin/systemctl reboot >/dev/null 2>&1 || (sleep 3; reboot) &
+        ;;
+    *)
+        printf 'ERROR\tunknown action\n'; exit 2
+        ;;
+esac
