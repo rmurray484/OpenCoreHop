@@ -1,0 +1,1 @@
+import{t as e}from"./dataService-CHgt3DNx.js";export{e as useDataService};
