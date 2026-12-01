@@ -52,7 +52,6 @@ from .node_export_endpoints import NodeExportAPIEndpoints
 from .ntp_endpoints import NtpAPIEndpoints
 from .tls_endpoints import TlsAPIEndpoints
 from .signal_endpoints import SignalAPIEndpoints
-from .listener_endpoints import ListenerAPIEndpoints
 from .os_update_endpoints import OsUpdateAPIEndpoints
 
 logger = logging.getLogger("HTTPServer")
@@ -300,10 +299,6 @@ class APIEndpoints:
         self.kiss_modem = KissModemAPIEndpoints(self.config_manager, self.config)
         # A day of the modem's temperature and damaged packets, kept in memory.
         self.kiss_modem.recorder.start()
-
-        # OpenCoreHop: nested object for /api/listener/* (a second modem that only listens)
-        self.listener = ListenerAPIEndpoints(self)
-        self.listener.listener.start()
 
         # Create nested plugins object for /api/plugins/* routes
         self.plugins = PluginAPIEndpoints(self.config, self._config_path)

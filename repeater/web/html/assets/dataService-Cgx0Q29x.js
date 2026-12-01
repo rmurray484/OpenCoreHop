@@ -1,1 +1,0 @@
-import{t as e}from"./dataService-BIWdDI4z.js";export{e as useDataService};
