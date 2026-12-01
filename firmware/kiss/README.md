@@ -73,7 +73,7 @@ other MeshCore firmwares for the board, so a board that already runs MeshCore ke
 identity key and settings.
 
 ```bash
-esptool.py --chip esp32s3 --port /dev/ttyUSB0 --baud 921600 write_flash 0x10000 firmware.bin
+esptool.py --chip esp32s3 --port /dev/ttyUSB0 --baud 460800 write_flash 0x10000 firmware.bin
 ```
 
 Stop the repeater service first, and keep a full backup of the board

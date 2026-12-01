@@ -27,7 +27,12 @@ logger = logging.getLogger("KissFlash")
 
 CATALOGUE_DIR = Path(__file__).resolve().parent / "firmware" / "kiss"
 ESPTOOL_FALLBACKS = ("/opt/esptool/bin/esptool.py",)
-FLASH_BAUD = 921600
+# 921600 is what esptool suggests, but on a Raspberry Pi 3 with a CP2102 bridge
+# a read at that speed stops after two seconds with "Corrupt data" (seen
+# 2026-12-01). 460800 reads and writes the whole 8 MB without fault there.
+FLASH_BAUD = 460800
+# What esptool starts at before it changes speed; used to wake the board up.
+WAKE_BAUD = 115200
 BACKUP_TIMEOUT_S = 900
 WRITE_TIMEOUT_S = 300
 RECONNECT_ATTEMPTS = 6
@@ -285,8 +290,26 @@ def run_flash(
             )
     except Exception as exc:  # noqa: BLE001 - reported to the operator
         error = str(exc) or type(exc).__name__
-        logger.error("[KissFlash] %s", error)
+        # With what esptool last said, so that the cause is in the journal and not
+        # only on a page that may be closed.
+        said = [line for line in state.snapshot().get("log", []) if line][-3:]
+        logger.error("[KissFlash] %s%s", error, f" (esptool: {' | '.join(said)})" if said else "")
     finally:
+        if released and error is not None:
+            # esptool leaves the board in its programming mode when it stops on an
+            # error: the modem then answers nothing until it is powered again. Put it
+            # back in its own program. This reads the MAC address and writes nothing.
+            try:
+                state.note("Putting the board back in its own program")
+                runner(
+                    tool
+                    + ["--chip", build["chip"], "--port", str(getattr(radio, "port", "")), "--baud", str(WAKE_BAUD)]
+                    + ["--after", "hard_reset", "read_mac"],
+                    60,
+                    state,
+                )
+            except Exception as exc:  # noqa: BLE001 - the reconnection below says how it ended
+                state.note(f"The board could not be restarted: {exc}")
         if released:
             state.step("reconnecting")
             connected = False

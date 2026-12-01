@@ -54,7 +54,7 @@ def _runner(codes=(0, 0), fill=None):
         if "read_flash" in command and fill is not None:
             with open(command[-1], "wb") as handle:
                 handle.write(fill)
-        return codes[len(calls) - 1]
+        return codes[len(calls) - 1] if len(calls) <= len(codes) else 0
 
     run.calls = calls
     return run
@@ -106,7 +106,7 @@ def test_flash_releases_port_backs_up_writes_and_reconnects(tmp_path):
     )
     assert radio.events == ["disconnect", "connect"]
     read, write = runner.calls
-    assert read[:7] == ["esptool", "--chip", "esp32s3", "--port", "/dev/ttyUSB0", "--baud", "921600"]
+    assert read[:7] == ["esptool", "--chip", "esp32s3", "--port", "/dev/ttyUSB0", "--baud", "460800"]
     assert read[7:10] == ["read_flash", "0", "ALL"]
     assert write[7:] == ["write_flash", "0x10000", str(build["path"])]
     saved = list(backups.glob("modem-*.bin"))
@@ -125,7 +125,12 @@ def test_failed_backup_writes_nothing_and_reconnects(tmp_path):
     runner = _runner(codes=(2,))
     state.begin()
     kf.run_flash(radio, build, ["esptool"], state, backup_dir=tmp_path / "b", runner=runner, pause=lambda s: None)
-    assert len(runner.calls) == 1  # no write_flash
+    assert not any("write_flash" in call for call in runner.calls)
+    # esptool leaves the board in its programming mode after an error: it is woken up,
+    # by a command that writes nothing, before the service talks to it again.
+    assert len(runner.calls) == 2
+    assert runner.calls[1][-3:] == ["--after", "hard_reset", "read_mac"]
+    assert runner.calls[1][runner.calls[1].index("--baud") + 1] == "115200"
     assert radio.events == ["disconnect", "connect"]
     assert "backup failed" in state.snapshot()["error"]
     assert list((tmp_path / "b").glob("*.bin")) == []
@@ -137,7 +142,8 @@ def test_truncated_backup_counts_as_failed(tmp_path):
     runner = _runner(fill=b"short")
     state.begin()
     kf.run_flash(radio, build, ["esptool"], state, backup_dir=tmp_path / "b", runner=runner, pause=lambda s: None)
-    assert len(runner.calls) == 1
+    assert not any("write_flash" in call for call in runner.calls)
+    assert runner.calls[-1][-1] == "read_mac"
     assert "backup failed" in state.snapshot()["error"]
 
 
@@ -157,9 +163,21 @@ def test_write_failure_is_reported_and_link_restored(tmp_path):
     build = _catalogue(tmp_path)[0]
     radio, state = _Radio(), kf.FlashState()
     state.begin()
-    kf.run_flash(radio, build, ["esptool"], state, runner=_runner(codes=(1,)), pause=lambda s: None)
+    runner = _runner(codes=(1,))
+    kf.run_flash(radio, build, ["esptool"], state, runner=runner, pause=lambda s: None)
     assert radio.events == ["disconnect", "connect"]
     assert "status 1" in state.snapshot()["error"]
+    assert runner.calls[-1][-3:] == ["--after", "hard_reset", "read_mac"]
+
+
+def test_a_successful_flash_needs_no_wake_up(tmp_path):
+    build = _catalogue(tmp_path)[0]
+    radio, state = _Radio(), kf.FlashState()
+    runner = _runner()
+    state.begin()
+    kf.run_flash(radio, build, ["esptool"], state, read_build=lambda r: 1, runner=runner, pause=lambda s: None)
+    assert [call[-1] for call in runner.calls if call[-1] == "read_mac"] == []
+    assert state.snapshot()["error"] is None
 
 
 def test_reconnect_is_retried_then_reported(tmp_path):
