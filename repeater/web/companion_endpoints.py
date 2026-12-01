@@ -47,6 +47,10 @@ class CompanionAPIEndpoints:
         http_cfg = self.config.get("http", {}) if isinstance(self.config, dict) else {}
         self._sse_queue_maxsize = max(32, int(http_cfg.get("sse_queue_maxsize", 64)))
         self._sse_keepalive_sec = max(5, int(http_cfg.get("sse_keepalive_sec", 15)))
+        # OpenCoreHop: each stream holds one server thread for as long as it is
+        # open. Capped so that browser tabs left open cannot take the whole pool
+        # and freeze the console; a refused page falls back to polling.
+        self._sse_max_clients = max(1, int(http_cfg.get("sse_max_clients", 4)))
 
         # SSE clients: each gets a thread-safe queue, mapped to its companion's hash
         self._sse_clients: dict[queue.Queue, str] = {}
@@ -914,6 +918,8 @@ class CompanionAPIEndpoints:
 
         client_queue: queue.Queue = queue.Queue(maxsize=self._sse_queue_maxsize)
         with self._sse_lock:
+            if len(self._sse_clients) >= getattr(self, "_sse_max_clients", 4):
+                raise cherrypy.HTTPError(503, "Too many event streams open")
             self._sse_clients[client_queue] = companion_hash
 
         def generate():

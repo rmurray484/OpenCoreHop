@@ -168,3 +168,25 @@ async def test_a_stream_follows_the_companion_it_names():
 
     assert next(default) == ": keepalive\n\n"
     assert json.loads(next(named).removeprefix("data: "))["companion_hash"] == second_hash
+
+
+def test_open_streams_are_capped_so_tabs_cannot_take_the_thread_pool(bridge):
+    """OpenCoreHop: each stream holds a server thread; past the cap a page polls instead."""
+    import cherrypy
+
+    from repeater.web.companion_endpoints import CompanionAPIEndpoints
+
+    ep = CompanionAPIEndpoints()
+    ep._get_bridge = lambda **kw: bridge
+    ep._sse_max_clients = 2
+    first, second = ep.events(), ep.events()
+    next(first), next(second)
+    with pytest.raises(cherrypy.HTTPError) as refused:
+        ep.events()
+    assert refused.value.status == 503
+
+    first.close()  # a page that leaves frees its place
+    third = ep.events()
+    assert next(third).startswith("data: ")
+    second.close(), third.close()
+    assert ep._sse_clients == {}
