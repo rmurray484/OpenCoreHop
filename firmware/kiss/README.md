@@ -37,6 +37,14 @@ interval, external front-end controls, boosted RX gain).
    transmission and CAD added nothing measurable, while raising a false "busy" about once
    in 250 scans on a quiet channel; treat CAD as something to measure on your own network.
 
+6. **A look across the band** (build 3). `ScanBand` (0x24) steps the receiver across a
+   range of frequencies, listens a few milliseconds on each and reports the strongest
+   and the average level heard there, then returns to the channel. It is a level meter
+   moved across the band, not a spectrum analyser, and the modem receives nothing on
+   its own channel while it sweeps: the console asks for it on a button, with a
+   confirmation. On our bench it showed two steady levels at exact multiples of 12 MHz,
+   which we take for the electronics next to the radio rather than transmitters.
+
 ## Build
 
 ```bash

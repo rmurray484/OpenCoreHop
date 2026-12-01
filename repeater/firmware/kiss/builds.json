@@ -27,6 +27,20 @@
       "sha256": "63685d6b487e0894cb664141d3d814fe916bf4d31b88f1500e3669c05106b14a",
       "changes": "Hardware CAD before transmitting (off unless turned on) and a count of transmissions held back for a busy channel",
       "tested": "2026-12-01, Heltec V3 over CP2102: identity key kept; CAD on/off read back; an earlier compile of the same source saw real transmissions as busy and received 47 packets while scanning"
+    },
+    {
+      "board": "Heltec V3",
+      "environment": "Heltec_v3_kiss_modem",
+      "chip": "esp32s3",
+      "kiss_version": 2,
+      "build": 3,
+      "meshcore_commit": "93b63e98",
+      "file": "builds/opencorehop-kiss-heltec-v3-b3.bin",
+      "offset": "0x10000",
+      "size": 588272,
+      "sha256": "9906c0600e43522dc37be5ed5998ff0c0928b37d7ae99f009bf71d5f875f53d9",
+      "changes": "Band sweep: the modem can step its receiver across a range of frequencies and report the level on each",
+      "tested": "2026-12-01, Heltec V3 over CP2102: identity key kept; 902-928 MHz swept in 4.8 s, receiver back on its channel"
     }
   ]
 }

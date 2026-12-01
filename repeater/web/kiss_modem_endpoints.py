@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import cherrypy
 
-from repeater import kiss_cad, kiss_flash, kiss_identity
+from repeater import kiss_cad, kiss_flash, kiss_identity, kiss_scan
 from repeater.config import resolve_storage_dir
 
 logger = logging.getLogger("KissModem")
@@ -320,6 +320,11 @@ class _VitalsCache:
 
 _vitals = _VitalsCache()
 
+# The last band sweep, kept in memory for whoever opens the page next.
+SCAN_MIN_INTERVAL = 20.0
+_scan_lock = threading.Lock()
+_last_scan: Optional[dict] = None
+
 
 class VitalsRecorder:
     """Keeps a day of the modem's temperature and damaged-packet count, in memory.
@@ -602,6 +607,77 @@ class KissModemAPIEndpoints:
                 logger.warning("CAD setting not saved: %s", exc)
         _vitals.forget()
         return {"success": True, "state": state, "saved": saved}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def scan(self, **kwargs):
+        """GET: can this modem sweep the band, and the last sweep. POST: sweep now.
+
+        POST {"confirm": true, "start_mhz": 902, "stop_mhz": 928, "step_khz": 100, "dwell_ms": 10}.
+        The modem hears nothing on the node's channel while it sweeps.
+        """
+        global _last_scan
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        radio = self._radio()
+        node_hz = None
+        try:
+            node_hz = int((self.config.get("radio") or {}).get("frequency"))
+        except (TypeError, ValueError):
+            pass
+        if cherrypy.request.method == "GET":
+            return {
+                "success": True,
+                "supported": kiss_scan.has_scan(radio),
+                "node_frequency_hz": node_hz,
+                "last": _last_scan,
+            }
+        if cherrypy.request.method != "POST":
+            raise cherrypy.HTTPError(405, "Method Not Allowed")
+        body = getattr(cherrypy.request, "json", None)
+        body = body if isinstance(body, dict) else {}
+        if body.get("confirm") is not True:
+            cherrypy.response.status = 400
+            return {"success": False, "error": 'Send {"confirm": true}: the node hears nothing while its modem sweeps.'}
+        if _flash_state.snapshot()["state"] != "idle":
+            cherrypy.response.status = 409
+            return {"success": False, "error": "The modem is being flashed."}
+        try:
+            start = float(body.get("start_mhz", 902)) * 1_000_000
+            stop = float(body.get("stop_mhz", 928)) * 1_000_000
+            step = float(body.get("step_khz", 100)) * 1000
+            dwell = int(body.get("dwell_ms", 10))
+            kiss_scan.plan(start, stop, step, dwell)
+        except (TypeError, ValueError):
+            cherrypy.response.status = 400
+            return {"success": False, "error": "Range, step and listening time must be numbers."}
+        except kiss_scan.ScanError as exc:
+            cherrypy.response.status = 400
+            return {"success": False, "error": str(exc)}
+        if not _scan_lock.acquire(blocking=False):
+            cherrypy.response.status = 409
+            return {"success": False, "error": "A sweep is already under way."}
+        try:
+            if _last_scan and time.time() - _last_scan["at"] < SCAN_MIN_INTERVAL:
+                cherrypy.response.status = 429
+                return {"success": False, "error": "The band was swept a moment ago; the node needs to listen too. Try again shortly."}
+            try:
+                result = kiss_scan.scan_band(radio, start, stop, step, dwell)
+            except kiss_scan.ScanError as exc:
+                cherrypy.response.status = 409
+                return {"success": False, "error": str(exc)}
+            logger.warning(
+                "[BandScan] %d frequencies from %.3f MHz swept in %.1f s; nothing was received meanwhile",
+                result["points"],
+                result["start_hz"] / 1e6,
+                result["took_seconds"],
+            )
+            _last_scan = result
+            _vitals.forget()
+            return {"success": True, "node_frequency_hz": node_hz, "last": result}
+        finally:
+            _scan_lock.release()
 
     @cherrypy.expose
     @cherrypy.tools.json_out()

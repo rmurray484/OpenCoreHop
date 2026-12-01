@@ -1,33 +1,36 @@
 diff --git a/docs/kiss_modem_protocol.md b/docs/kiss_modem_protocol.md
-index 5075cf4c..7e2b6efc 100644
+index 5075cf4c..c079d366 100644
 --- a/docs/kiss_modem_protocol.md
 +++ b/docs/kiss_modem_protocol.md
-@@ -125,6 +125,8 @@ MeshCore-specific functionality uses the standard KISS SetHardware command. The
+@@ -125,6 +125,9 @@ MeshCore-specific functionality uses the standard KISS SetHardware command. The
  | GetFemState     | `0x1F` | -                                        |
  | SetRxBoostedGain | `0x20` | Enable (1): 0x00=disable, nonzero=enable |
  | GetRxBoostedGain | `0x21` | -                                       |
 +| SetCad          | `0x22` | Enable (1): 0x00=disable, nonzero=enable |
 +| GetCad          | `0x23` | -                                        |
++| ScanBand        | `0x24` | Start Hz (4) + Step Hz (4) + Count (2) + Dwell ms (1) |
  
  ### Response Sub-commands (TNC to Host)
  
-@@ -158,6 +160,7 @@ Response codes use the high-bit convention: `response = command | 0x80`. Generic
+@@ -158,6 +161,8 @@ Response codes use the high-bit convention: `response = command | 0x80`. Generic
  | AgcResetInterval | `0x9D` | Effective seconds (2)               |
  | FemState     | `0x9F` | Capability mask (1) + Value mask (1)    |
  | RxBoostedGain | `0xA1` | Status (1): 0x00=disabled, 0x01=enabled |
 +| Cad          | `0xA2`, `0xA3` | Status (1) + Deferred transmissions (4) |
++| BandScan     | `0xA4` | Start Hz (4) + Step Hz (4) + Count (2) + Peaks (Count) + Averages (Count) |
  | OK           | `0xF0` | -                                       |
  | Error        | `0xF1` | Error code (1)                          |
  | TxDone       | `0xF8` | Result (1): 0x00=failed, 0x01=success   |
-@@ -243,6 +246,7 @@ All values little-endian. Hosts should probe capabilities rather than infer them
+@@ -243,6 +248,8 @@ All values little-endian. Hosts should probe capabilities rather than infer them
  | 1   | `0x02` | External FEM RX (LNA) gain control        |
  | 2   | `0x04` | External FEM TX (PA) gain control         |
  | 3   | `0x08` | Radio chip boosted RX gain control        |
 +| 4   | `0x10` | Hardware channel activity detection (CAD) before transmitting |
++| 5   | `0x20` | Band sweep (ScanBand)                     |
  
  Remaining bits are reserved and sent as 0.
  
-@@ -307,6 +311,17 @@ All values little-endian.
+@@ -307,6 +314,23 @@ All values little-endian.
  | TX     | 4 bytes | Packets transmitted |
  | Errors | 4 bytes | Receive errors      |
  
@@ -42,14 +45,20 @@ index 5075cf4c..7e2b6efc 100644
 +
 +SetCad replies with `0xA2` and GetCad with `0xA3`, both carrying the state read back. Turning CAD on first runs one scan: a radio whose scan answers neither "free" nor "activity" replies `Unsupported` and stays off. A scan takes the radio out of receive for a few symbols, so SetCad replies `TxBusy` and changes nothing while a packet is on air or host output is backed up; any completed received packet is delivered first. While a transmission waits on a busy channel with CAD on, the channel is scanned again only once per slot time, so that the packet on the air can still be received. The wait is bounded as before: after 1.5 times the airtime of a maximum-size packet the transmission goes out regardless.
 +
++### Band Sweep (ScanBand / BandScan response)
++
++Vendor build 3 and later. The modem tunes its receiver to `Count` frequencies in turn, from `Start Hz` in steps of `Step Hz`, listens `Dwell ms` on each with the bandwidth it is set to, and reports the strongest and the average signal level heard there, as signed bytes in dBm. It then puts the receiver back on the frequency last set with SetRadio. It is a level meter stepped across the band, not a spectrum analyser: it shows what is occupied and how strongly, not what the signal is.
++
++`Count` is 1 to 200 and `Dwell ms` 1 to 50; anything else replies `InvalidParam`. A sweep takes about `Count * (Dwell + 3)` ms and the modem receives nothing on its own channel meanwhile, so it is something to ask for, not to leave running. The modem replies `TxBusy` and does nothing while a packet waits to go out or is on the air, or while host output is backed up; any completed received packet is delivered first. If the radio refuses a frequency the sweep stops there and `Count` in the reply is the number of points actually measured.
++
  ### Battery (Battery response)
  
  All values little-endian.
 diff --git a/examples/kiss_modem/KissModem.cpp b/examples/kiss_modem/KissModem.cpp
-index 4d9cdbdb..49828373 100644
+index 4d9cdbdb..62351f73 100644
 --- a/examples/kiss_modem/KissModem.cpp
 +++ b/examples/kiss_modem/KissModem.cpp
-@@ -427,6 +427,12 @@ void KissModem::handleHardwareCommand(uint8_t sub_cmd, const uint8_t* data, uint
+@@ -427,6 +427,15 @@ void KissModem::handleHardwareCommand(uint8_t sub_cmd, const uint8_t* data, uint
      case HW_CMD_GET_RX_BOOSTED_GAIN:
        handleGetRxBoostedGain();
        break;
@@ -59,10 +68,13 @@ index 4d9cdbdb..49828373 100644
 +    case HW_CMD_GET_CAD:
 +      handleGetCad();
 +      break;
++    case HW_CMD_SCAN_BAND:
++      handleScanBand(data, len);
++      break;
      default:
        writeHardwareError(HW_ERR_UNKNOWN_CMD);
        break;
-@@ -437,6 +443,8 @@ void KissModem::processTx() {
+@@ -437,6 +446,8 @@ void KissModem::processTx() {
    switch (_tx_state) {
      case TX_IDLE:
        if (_has_pending_tx) {
@@ -71,7 +83,7 @@ index 4d9cdbdb..49828373 100644
          if (_fullduplex) {
            _tx_timer = millis();
            _tx_state = TX_DELAY;
-@@ -447,8 +455,27 @@ void KissModem::processTx() {
+@@ -447,8 +458,27 @@ void KissModem::processTx() {
        }
        break;
  
@@ -101,7 +113,7 @@ index 4d9cdbdb..49828373 100644
          uint8_t rand_val;
          _rng.random(&rand_val, 1);
          if (rand_val <= _persistence) {
-@@ -463,6 +490,7 @@ void KissModem::processTx() {
+@@ -463,6 +493,7 @@ void KissModem::processTx() {
          _tx_state = TX_DELAY;
        }
        break;
@@ -109,7 +121,7 @@ index 4d9cdbdb..49828373 100644
  
      case TX_SLOT_WAIT:
        if (millis() - _tx_timer >= (uint32_t)_slottime * 10) {
-@@ -667,7 +695,7 @@ void KissModem::handleGetTxPower() {
+@@ -667,7 +698,7 @@ void KissModem::handleGetTxPower() {
  void KissModem::handleGetVersion() {
    uint8_t buf[2];
    buf[0] = KISS_FIRMWARE_VERSION;
@@ -118,7 +130,7 @@ index 4d9cdbdb..49828373 100644
    writeHardwareFrame(HW_RESP(HW_CMD_GET_VERSION), buf, 2);
  }
  
-@@ -711,11 +739,15 @@ void KissModem::handleGetStats() {
+@@ -711,11 +742,15 @@ void KissModem::handleGetStats() {
  
    uint32_t rx, tx, errors;
    _getStatsCallback(&rx, &tx, &errors);
@@ -136,7 +148,7 @@ index 4d9cdbdb..49828373 100644
  }
  
  void KissModem::handleGetBattery() {
-@@ -733,6 +765,13 @@ void KissModem::handleGetSensors(const uint8_t* data, uint16_t len) {
+@@ -733,6 +768,13 @@ void KissModem::handleGetSensors(const uint8_t* data, uint16_t len) {
      return;
    }
  
@@ -150,15 +162,16 @@ index 4d9cdbdb..49828373 100644
    uint8_t permissions = data[0];
    CayenneLPP telemetry(255);
    if (_sensors.querySensors(permissions, telemetry)) {
-@@ -786,6 +825,7 @@ void KissModem::handleGetCapabilities() {
+@@ -786,6 +828,8 @@ void KissModem::handleGetCapabilities() {
    if (fem_caps & HW_FEM_RX_GAIN) caps |= HW_CAP_FEM_RX_GAIN;
    if (fem_caps & HW_FEM_TX_GAIN) caps |= HW_CAP_FEM_TX_GAIN;
    if (_setRxBoostedGainCallback && _getRxBoostedGainCallback) caps |= HW_CAP_RX_BOOSTED_GAIN;
 +  if (_setCadCallback && _getCadCallback) caps |= HW_CAP_CAD;
++  if (_scanBandCallback) caps |= HW_CAP_BAND_SCAN;
    uint8_t buf[4] = { (uint8_t)caps, (uint8_t)(caps >> 8), (uint8_t)(caps >> 16), (uint8_t)(caps >> 24) };
    writeHardwareFrame(HW_RESP(HW_CMD_GET_CAPABILITIES), buf, 4);
  }
-@@ -950,6 +990,50 @@ void KissModem::handleSetRxBoostedGain(const uint8_t* data, uint16_t len) {
+@@ -950,6 +994,96 @@ void KissModem::handleSetRxBoostedGain(const uint8_t* data, uint16_t len) {
    handleGetRxBoostedGain();
  }
  
@@ -206,43 +219,91 @@ index 4d9cdbdb..49828373 100644
 +  writeHardwareFrame(resp, buf, 5);
 +}
 +
++void KissModem::handleScanBand(const uint8_t* data, uint16_t len) {
++  if (len < 11) {
++    writeHardwareError(HW_ERR_INVALID_LENGTH);
++    return;
++  }
++  if (!_scanBandCallback) {
++    writeHardwareError(HW_ERR_UNSUPPORTED);
++    return;
++  }
++  uint32_t start_hz, step_hz;
++  uint16_t count;
++  memcpy(&start_hz, data, 4);
++  memcpy(&step_hz, data + 4, 4);
++  memcpy(&count, data + 8, 2);
++  uint8_t dwell_ms = data[10];
++  if (count == 0 || count > KISS_SCAN_MAX_POINTS || dwell_ms == 0 || dwell_ms > KISS_SCAN_MAX_DWELL_MS ||
++      step_hz == 0 || start_hz < 100000000UL) {
++    writeHardwareError(HW_ERR_INVALID_PARAM);
++    return;
++  }
++  // the radio leaves the channel for the whole sweep: never with a packet waiting to go out
++  // or on the air, and only after handing over what was already received
++  if (_tx_state != TX_IDLE || _has_pending_tx || isHostOutputBackedUp()) {
++    writeHardwareError(HW_ERR_TX_BUSY);
++    return;
++  }
++  if (_pollRxCallback) _pollRxCallback();
++  tryFlushFrames();
++  if (_tx_frame_count >= KISS_TX_FRAME_QUEUE_DEPTH) {
++    writeHardwareError(HW_ERR_TX_BUSY);
++    return;
++  }
++  uint8_t buf[10 + 2 * KISS_SCAN_MAX_POINTS];
++  int8_t* peak = (int8_t*)(buf + 10);
++  int8_t* mean = (int8_t*)(buf + 10 + count);
++  uint16_t done = _scanBandCallback(start_hz, step_hz, count, dwell_ms, peak, mean);
++  if (done < count) {
++    // keep the two series side by side: averages follow the peaks actually measured
++    memmove(buf + 10 + done, buf + 10 + count, done);
++  }
++  memcpy(buf, &start_hz, 4);
++  memcpy(buf + 4, &step_hz, 4);
++  memcpy(buf + 8, &done, 2);
++  writeHardwareFrame(HW_RESP(HW_CMD_SCAN_BAND), buf, 10 + 2 * done);
++}
++
  void KissModem::handleGetRxBoostedGain() {
    if (!_getRxBoostedGainCallback) {
      writeHardwareError(HW_ERR_UNSUPPORTED);
 diff --git a/examples/kiss_modem/KissModem.h b/examples/kiss_modem/KissModem.h
-index bee41634..62251ba0 100644
+index bee41634..18f8fc0a 100644
 --- a/examples/kiss_modem/KissModem.h
 +++ b/examples/kiss_modem/KissModem.h
-@@ -69,6 +69,8 @@
+@@ -69,6 +69,9 @@
  #define HW_CMD_GET_FEM_STATE     0x1F
  #define HW_CMD_SET_RX_BOOSTED_GAIN 0x20
  #define HW_CMD_GET_RX_BOOSTED_GAIN 0x21
 +#define HW_CMD_SET_CAD           0x22
 +#define HW_CMD_GET_CAD           0x23
++#define HW_CMD_SCAN_BAND         0x24
  
  /* Response code = command code | 0x80.  Generic / unsolicited use 0xF0+. */
  #define HW_RESP(cmd)             ((cmd) | 0x80)
-@@ -95,6 +97,7 @@
+@@ -95,6 +98,8 @@
  #define HW_CAP_FEM_RX_GAIN       (1UL << 1)
  #define HW_CAP_FEM_TX_GAIN       (1UL << 2)
  #define HW_CAP_RX_BOOSTED_GAIN   (1UL << 3)
 +#define HW_CAP_CAD               (1UL << 4)
++#define HW_CAP_BAND_SCAN         (1UL << 5)
  
  /* SetFemState / GetFemState mask bits */
  #define HW_FEM_RX_GAIN           (1 << 0)
-@@ -111,6 +114,11 @@
+@@ -111,6 +116,11 @@
  #define KISS_AGC_RESET_STEP_SEC    4
  
  #define KISS_FIRMWARE_VERSION 2
 +// Second byte of the GetVersion reply. Stock MeshCore always sends 0 there; a
 +// vendor build numbers its releases so a host can tell which build is running.
 +#ifndef KISS_VENDOR_BUILD
-+#define KISS_VENDOR_BUILD 2
++#define KISS_VENDOR_BUILD 3
 +#endif
  
  typedef void (*SetRadioCallback)(float freq, float bw, uint8_t sf, uint8_t cr);
  typedef void (*SetTxPowerCallback)(uint8_t power);
-@@ -118,7 +126,13 @@ typedef float (*GetCurrentRssiCallback)();
+@@ -118,7 +128,19 @@ typedef float (*GetCurrentRssiCallback)();
  typedef void (*GetStatsCallback)(uint32_t* rx, uint32_t* tx, uint32_t* errors);
  typedef bool (*SetRxBoostedGainCallback)(bool enable);
  typedef bool (*GetRxBoostedGainCallback)();
@@ -250,13 +311,19 @@ index bee41634..62251ba0 100644
 +// cannot do it, in which case nothing changes.
 +typedef bool (*SetCadCallback)(bool enable);
 +typedef bool (*GetCadCallback)();
++// Band sweep: fills peak[] and mean[] (dBm) for count frequencies from start_hz in steps of
++// step_hz, listening dwell_ms on each, then puts the receiver back. Returns the points measured.
++#define KISS_SCAN_MAX_POINTS 200
++#define KISS_SCAN_MAX_DWELL_MS 50
++typedef uint16_t (*ScanBandCallback)(uint32_t start_hz, uint32_t step_hz, uint16_t count,
++                                     uint8_t dwell_ms, int8_t* peak, int8_t* mean);
  typedef void (*PollRxCallback)();
 +// Optional extra bytes appended after the 12 standard GET_STATS bytes (older hosts ignore them).
 +typedef uint8_t (*GetStatsExtraCallback)(uint8_t* buf, uint8_t max_len);
  
  struct RadioConfig {
    uint32_t freq_hz;
-@@ -157,6 +171,7 @@ class KissModem {
+@@ -157,6 +179,7 @@ class KissModem {
    mesh::Radio& _radio;
    mesh::MainBoard& _board;
    SensorManager& _sensors;
@@ -264,12 +331,13 @@ index bee41634..62251ba0 100644
  
    uint8_t _rx_buf[KISS_MAX_FRAME_SIZE];
    uint16_t _rx_len;
-@@ -182,7 +197,16 @@ class KissModem {
+@@ -182,7 +205,17 @@ class KissModem {
    GetStatsCallback _getStatsCallback;
    SetRxBoostedGainCallback _setRxBoostedGainCallback;
    GetRxBoostedGainCallback _getRxBoostedGainCallback;
 +  SetCadCallback _setCadCallback = nullptr;
 +  GetCadCallback _getCadCallback = nullptr;
++  ScanBandCallback _scanBandCallback = nullptr;
 +  // Transmissions that found the channel busy at least once before going out, since boot.
 +  uint32_t _tx_deferred = 0;
 +  bool _tx_was_deferred = false;
@@ -281,22 +349,24 @@ index bee41634..62251ba0 100644
  
    RadioConfig _config;
    bool _signal_report_enabled;
-@@ -259,6 +283,9 @@ class KissModem {
+@@ -259,6 +292,10 @@ class KissModem {
    void handleGetFemState();
    void handleSetRxBoostedGain(const uint8_t* data, uint16_t len);
    void handleGetRxBoostedGain();
 +  void handleSetCad(const uint8_t* data, uint16_t len);
 +  void handleGetCad();
 +  void writeCadState(uint8_t resp);
++  void handleScanBand(const uint8_t* data, uint16_t len);
  
  public:
    KissModem(Stream& serial, mesh::LocalIdentity& identity, mesh::RNG& rng,
-@@ -278,6 +305,12 @@ public:
+@@ -278,6 +315,13 @@ public:
      _setRxBoostedGainCallback = set_cb;
      _getRxBoostedGainCallback = get_cb;
    }
 +  void setGetStatsExtraCallback(GetStatsExtraCallback cb) { _getStatsExtraCallback = cb; }
 +  // Only register these when the radio driver can scan the channel; they define the capability.
++  void setScanBandCallback(ScanBandCallback cb) { _scanBandCallback = cb; }
 +  void setCadCallbacks(SetCadCallback set_cb, GetCadCallback get_cb) {
 +    _setCadCallback = set_cb;
 +    _getCadCallback = get_cb;
@@ -305,10 +375,29 @@ index bee41634..62251ba0 100644
    void onPacketReceived(int8_t snr, int8_t rssi, const uint8_t* packet, uint16_t len);
    bool isTxBusy() const { return _tx_state != TX_IDLE; }
 diff --git a/examples/kiss_modem/main.cpp b/examples/kiss_modem/main.cpp
-index dd1ee14f..6778f00f 100644
+index dd1ee14f..8e855812 100644
 --- a/examples/kiss_modem/main.cpp
 +++ b/examples/kiss_modem/main.cpp
-@@ -91,6 +91,39 @@ bool onGetRxBoostedGain() {
+@@ -55,8 +55,18 @@ void loadOrCreateIdentity() {
+   }
+ }
+ 
++// Where the receiver must be put back after a band sweep.
++static float current_freq_mhz = LORA_FREQ;
++
+ void onSetRadio(float freq, float bw, uint8_t sf, uint8_t cr) {
+   radio_driver.setParams(freq, bw, sf, cr);
++  current_freq_mhz = freq;
++}
++
++uint16_t onScanBand(uint32_t start_hz, uint32_t step_hz, uint16_t count, uint8_t dwell_ms,
++                    int8_t* peak, int8_t* mean) {
++  return radio_driver.sweepRssi(start_hz / 1000000.0f, step_hz / 1000000.0f, count, dwell_ms,
++                                current_freq_mhz, peak, mean);
+ }
+ 
+ void onSetTxPower(uint8_t power) {
+@@ -91,6 +101,39 @@ bool onGetRxBoostedGain() {
    return radio_driver.getRxBoostedGainMode();
  }
  
@@ -348,7 +437,7 @@ index dd1ee14f..6778f00f 100644
  void setup() {
    board.begin();
  
-@@ -103,7 +136,7 @@ void setup() {
+@@ -103,7 +146,7 @@ void setup() {
    rng.begin(radio_driver.getRngSeed());
    loadOrCreateIdentity();
  
@@ -357,17 +446,18 @@ index dd1ee14f..6778f00f 100644
  
  #if defined(KISS_UART_RX) && defined(KISS_UART_TX)
  #if defined(ESP32)
-@@ -147,6 +180,8 @@ void setup() {
+@@ -147,6 +190,9 @@ void setup() {
    if (radio_driver.supportsRxBoostedGain()) {
      modem->setRxBoostedGainCallbacks(onSetRxBoostedGain, onGetRxBoostedGain);
    }
 +  modem->setGetStatsExtraCallback(onGetStatsExtra);
 +  modem->setCadCallbacks(onSetCad, onGetCad);
++  modem->setScanBandCallback(onScanBand);
    modem->begin();
  
    board.onBootComplete();
 diff --git a/src/helpers/radiolib/RadioLibWrappers.cpp b/src/helpers/radiolib/RadioLibWrappers.cpp
-index 0faeebac..8323cfd3 100644
+index 0faeebac..01f07ca1 100644
 --- a/src/helpers/radiolib/RadioLibWrappers.cpp
 +++ b/src/helpers/radiolib/RadioLibWrappers.cpp
 @@ -35,6 +35,7 @@ void RadioLibWrapper::begin() {
@@ -409,7 +499,7 @@ index 0faeebac..8323cfd3 100644
      _floor_sample_sum = 0;
  
      #ifdef MESH_DEBUG_NOISE_FLOOR
-@@ -198,6 +213,14 @@ int16_t RadioLibWrapper::performChannelScan() {
+@@ -198,6 +213,47 @@ int16_t RadioLibWrapper::performChannelScan() {
    return _radio->scanChannel();
  }
  
@@ -421,11 +511,44 @@ index 0faeebac..8323cfd3 100644
 +  return result;
 +}
 +
++uint16_t RadioLibWrapper::sweepRssi(float start_mhz, float step_mhz, uint16_t count, uint8_t dwell_ms,
++                                    float restore_mhz, int8_t* peak, int8_t* mean) {
++  uint16_t done = 0;
++  for (uint16_t i = 0; i < count; i++) {
++    _radio->standby();
++    if (_radio->setFrequency(start_mhz + (float)i * step_mhz) != RADIOLIB_ERR_NONE) break;
++    if (_radio->startReceive() != RADIOLIB_ERR_NONE) break;
++    delay(2);   // let the receiver settle on the new frequency
++    int16_t top = -128;
++    int32_t sum = 0;
++    uint16_t n = 0;
++    uint32_t began = millis();
++    do {
++      int16_t r = (int16_t)getCurrentRSSI();
++      if (r < -128) r = -128;
++      if (r > 0) r = 0;
++      if (r > top) top = r;
++      sum += r;
++      n++;
++      delay(1);
++    } while (millis() - began < dwell_ms && n < 250);
++    peak[i] = (int8_t)top;
++    mean[i] = (int8_t)(sum / n);
++    done++;
++  }
++  // back where we were: a packet or CAD interrupt raised meanwhile is not a received packet
++  _radio->standby();
++  _radio->setFrequency(restore_mhz);
++  state = STATE_IDLE;
++  startRecv();
++  return done;
++}
++
  bool RadioLibWrapper::isChannelActive() {
    // int.thresh: RSSI-based interference detection (relative to noise floor)
    if (_threshold != 0 && getCurrentRSSI() > _noise_floor + _threshold) return true;
 diff --git a/src/helpers/radiolib/RadioLibWrappers.h b/src/helpers/radiolib/RadioLibWrappers.h
-index 02ce8343..c456876f 100644
+index 02ce8343..4ebc75d3 100644
 --- a/src/helpers/radiolib/RadioLibWrappers.h
 +++ b/src/helpers/radiolib/RadioLibWrappers.h
 @@ -17,6 +17,8 @@ protected:
@@ -446,7 +569,7 @@ index 02ce8343..c456876f 100644
    }
  
    void begin() override;
-@@ -62,9 +66,20 @@ public:
+@@ -62,9 +66,26 @@ public:
    PacketMillis calcMaxPacketMillis(uint8_t sf, float bw, uint8_t cr, uint8_t preambleSymbols);
    virtual int16_t performChannelScan();
  
@@ -465,6 +588,12 @@ index 02ce8343..c456876f 100644
 +  bool getCADEnabled() const { return _cad_enabled; }
 +  // One hardware CAD scan with the receiver restarted afterwards; the raw RadioLib result.
 +  int16_t probeChannelScan();
++  // Band sweep: tune to each frequency in turn, listen for dwell_ms and note the strongest and
++  // the average level heard there. The receiver is put back on restore_mhz afterwards. Blocks
++  // for about count * (dwell_ms + 3) ms, during which nothing is received. Returns the number
++  // of points measured (fewer than count if the radio refused a frequency).
++  uint16_t sweepRssi(float start_mhz, float step_mhz, uint16_t count, uint8_t dwell_ms,
++                     float restore_mhz, int8_t* peak, int8_t* mean);
    void resetAGC() override;
  
    void loop() override;
