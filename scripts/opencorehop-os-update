@@ -21,6 +21,17 @@ unset PYTHONPATH PYTHONHOME PIP_CONFIG_FILE GIT_DIR BASH_ENV ENV
 FLAG=/run/opencorehop-reboot-suggested
 APT_OPTS=(-o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 
+# The repeater service runs with a short list of capabilities, and whatever it starts
+# inherits that limit, root included: dpkg then cannot own or replace system files and
+# apt-get stops with status 100. The work is therefore handed to a unit of its own,
+# outside the service, and its output is piped back. One level only (OPENCOREHOP_OS_UNIT).
+if [[ "$1" == "check" || "$1" == "install" ]] && [[ -z "${OPENCOREHOP_OS_UNIT:-}" ]] \
+    && command -v systemd-run >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    exec systemd-run --quiet --collect --wait --pipe \
+        --unit="opencorehop-os-$1" --description="OpenCoreHop operating system $1" \
+        --setenv=OPENCOREHOP_OS_UNIT=1 "$0" "$1"
+fi
+
 command -v apt-get >/dev/null 2>&1 || { printf 'ERROR\tapt-get was not found: this system is not Debian based\n'; exit 3; }
 
 report() {
@@ -38,12 +49,15 @@ case "$1" in
         printf 'DONE\tcheck\n'
         ;;
     install)
-        # Packages whose upgrade only takes effect after a reboot.
-        if apt list --upgradable 2>/dev/null | grep -Eq '^(linux-image|raspberrypi-kernel|raspi-firmware|raspberrypi-bootloader|libc6|systemd|dbus|firmware-)'; then
-            touch "$FLAG"
+        # Packages whose upgrade only takes effect after a reboot. Noted before, said after:
+        # an upgrade that failed changed nothing and asks for no reboot.
+        needs_reboot=no
+        if apt-get "${APT_OPTS[@]}" -s upgrade 2>/dev/null | grep -Eq '^Inst (linux-image|raspberrypi-kernel|raspi-firmware|raspberrypi-bootloader|libc6|systemd|dbus|firmware-)'; then
+            needs_reboot=yes
         fi
         apt-get "${APT_OPTS[@]}" -y upgrade 2>&1
         rc=$?
+        [[ "$rc" -eq 0 && "$needs_reboot" == yes ]] && touch "$FLAG"
         report
         [[ "$rc" -eq 0 ]] || { printf 'ERROR\tapt-get upgrade stopped with status %s\n' "$rc"; exit 5; }
         printf 'DONE\tinstall\n'
