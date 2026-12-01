@@ -20,6 +20,12 @@ export LC_ALL=C LANG=C
 unset PYTHONPATH PYTHONHOME PIP_CONFIG_FILE GIT_DIR BASH_ENV ENV
 
 FLAG=/run/opencorehop-reboot-suggested
+LOG=/var/log/opencorehop-os-update.log
+
+# The reader of this output is the repeater service. If it restarts in the middle of an
+# upgrade, apt must neither notice nor fail: a broken pipe is ignored, and what apt says
+# also goes to $LOG, so the outcome is kept whatever happens to the web console.
+trap '' PIPE
 APT_OPTS=(-o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 
 # The repeater service runs with a short list of capabilities, and whatever it starts
@@ -35,10 +41,23 @@ fi
 
 command -v apt-get >/dev/null 2>&1 || { printf 'ERROR\tapt-get was not found: this system is not Debian based\n'; exit 3; }
 
+# True when a kernel of the same flavour as the running one, but newer, is installed:
+# the machine runs the old one until it reboots. Seen from the disk, so it holds even
+# when the upgrade was not started from here or its outcome was lost.
+newer_kernel_installed() {
+    local running flavour newest
+    running=$(uname -r)
+    flavour=${running#*[+-]}
+    [[ "$flavour" != "$running" && -d /lib/modules ]] || return 1
+    newest=$(ls -1 /lib/modules 2>/dev/null | grep -F -- "$flavour" | sort -V | tail -n 1)
+    [[ -n "$newest" && "$newest" != "$running" ]] || return 1
+    [[ "$(printf '%s\n%s\n' "$running" "$newest" | sort -V | tail -n 1)" == "$newest" ]]
+}
+
 report() {
     # "name/suite version arch [upgradable from: old]"
     apt list --upgradable 2>/dev/null | awk 'NR>1 && NF>=2 { n=$1; sub(/\/.*/, "", n); o=$NF; sub(/\]$/, "", o); printf "PKG\t%s\t%s\t%s\n", n, o, $2 }'
-    if [[ -f /run/reboot-required || -f "$FLAG" ]]; then printf 'REBOOT\tyes\n'; else printf 'REBOOT\tno\n'; fi
+    if [[ -f /run/reboot-required || -f "$FLAG" ]] || newer_kernel_installed; then printf 'REBOOT\tyes\n'; else printf 'REBOOT\tno\n'; fi
 }
 
 case "$1" in
@@ -58,8 +77,10 @@ case "$1" in
         fi
         # --with-new-pkgs: a kernel upgrade arrives as a new package the old one depends on.
         # Without it apt keeps those upgrades back for ever. Nothing is removed either way.
-        apt-get "${APT_OPTS[@]}" -y --with-new-pkgs upgrade 2>&1
-        rc=$?
+        printf '=== %s install\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG" 2>/dev/null
+        apt-get "${APT_OPTS[@]}" -y --with-new-pkgs upgrade 2>&1 | tee --output-error=warn -a "$LOG" 2>/dev/null
+        rc=${PIPESTATUS[0]}
+        printf '=== %s apt-get ended with status %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$rc" >> "$LOG" 2>/dev/null
         [[ "$rc" -eq 0 && "$needs_reboot" == yes ]] && touch "$FLAG"
         report
         [[ "$rc" -eq 0 ]] || { printf 'ERROR\tapt-get upgrade stopped with status %s\n' "$rc"; exit 5; }
