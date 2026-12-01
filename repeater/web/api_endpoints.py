@@ -51,6 +51,7 @@ from .meshcore_import_endpoints import MeshcoreImportAPIEndpoints
 from .node_export_endpoints import NodeExportAPIEndpoints
 from .ntp_endpoints import NtpAPIEndpoints
 from .tls_endpoints import TlsAPIEndpoints
+from .signal_endpoints import SignalAPIEndpoints
 from .os_update_endpoints import OsUpdateAPIEndpoints
 
 logger = logging.getLogger("HTTPServer")
@@ -287,6 +288,8 @@ class APIEndpoints:
         self.ntp = NtpAPIEndpoints()
         # OpenCoreHop: nested object for /api/tls/* (HTTPS of the console)
         self.tls = TlsAPIEndpoints(self)
+        # OpenCoreHop: nested object for /api/signal/* (the channel's signal level, live)
+        self.signal = SignalAPIEndpoints(self)
         # OpenCoreHop: nested object for /api/node_export/* (whole node, one encrypted file)
         self.node_export = NodeExportAPIEndpoints(self)
         # OpenCoreHop: nested object for /api/meshcore_import/* (take over a MeshCore node by USB)
