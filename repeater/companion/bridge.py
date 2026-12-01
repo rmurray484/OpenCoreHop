@@ -130,6 +130,11 @@ class RepeaterCompanionBridge(CompanionBridge):
             on_message_sent = getattr(self, "on_message_sent", None)
             if callable(on_message_sent):
                 on_message_sent(self._record_sent)
+            # OpenCoreHop: when a sent message is confirmed, so the console can
+            # show it as delivered.
+            on_send_confirmed = getattr(self, "on_send_confirmed", None)
+            if callable(on_send_confirmed):
+                on_send_confirmed(self._record_ack)
 
     def _record_history(self, event) -> None:
         """Record a received MessageEvent, ChannelMessageEvent or ChannelDataEvent.
@@ -172,6 +177,19 @@ class RepeaterCompanionBridge(CompanionBridge):
         }
         self._queue_history(msg)
 
+    def _record_ack(self, crc, trip_ms=0, *_args, **_kwargs) -> None:
+        """Queue the ACK of a sent message behind the row it confirms.
+
+        Through the same queue as the rows, so an ACK that arrives before its
+        message is written still finds it.
+        """
+        if isinstance(crc, (bytes, bytearray)):
+            crc = int.from_bytes(crc, "little")
+        try:
+            self._queue_history({"_ack": int(crc), "_trip_ms": int(trip_ms or 0)})
+        except (TypeError, ValueError):
+            logger.debug("Companion %s: unreadable ACK %r", self._companion_hash, crc)
+
     def _queue_history(self, msg: dict) -> None:
         """Queue a row for the history writer.
 
@@ -199,9 +217,17 @@ class RepeaterCompanionBridge(CompanionBridge):
         """Write queued rows in order."""
         while True:
             public_key, msg, generation = await self._history_queue.get()
-            await asyncio.to_thread(
-                self._sqlite_handler.companion_record_history, public_key, msg, generation
-            )
+            if "_ack" in msg:
+                await asyncio.to_thread(
+                    self._sqlite_handler.companion_record_ack,
+                    public_key,
+                    msg["_ack"],
+                    msg["_trip_ms"],
+                )
+            else:
+                await asyncio.to_thread(
+                    self._sqlite_handler.companion_record_history, public_key, msg, generation
+                )
             self._history_queue.task_done()
 
     async def stop(self) -> None:

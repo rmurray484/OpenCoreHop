@@ -376,6 +376,25 @@ async def test_a_send_from_either_client_is_recorded(db, client, to):
         assert (row["is_channel"], row["channel_idx"], row["recipient_key"]) == (True, 0, "")
 
 
+@_reports_sends
+@pytest.mark.asyncio
+async def test_the_ack_of_a_sent_message_marks_it_delivered(db):
+    """OpenCoreHop: core's send_confirmed reaches the history row, in order."""
+    bridge = _bridge(db)
+    ep = _endpoints(db, bridge)
+    reply = await _post(
+        ep, "send_text", {"pub_key": _PEER_KEY.hex(), "text": "hi", "wait_for_ack": False}
+    )
+    # The ACK comes back right behind the send: it must still find its row.
+    assert await bridge._try_confirm_send(reply["expected_ack"]) is True
+    await bridge.stop()
+
+    (row,) = _messages(ep)
+    assert row["acked_at"] is not None and row["ack_trip_ms"] >= 0
+    acks = CompanionAPIEndpoints.message_acks.__wrapped__(ep, since=str(row["id"]))["data"]
+    assert acks == {str(row["id"]): {"acked_at": row["acked_at"], "ack_trip_ms": row["ack_trip_ms"]}}
+
+
 @pytest.mark.asyncio
 async def test_cli_traffic_stays_out_of_the_history(db):
     bridge = _bridge(db)

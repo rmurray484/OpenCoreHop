@@ -617,6 +617,28 @@ class CompanionAPIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @require_auth
+    def message_acks(self, **kwargs):
+        """GET /api/companion/message_acks?since=<id> — delivery of sent direct messages.
+
+        OpenCoreHop. ``{"<id>": {"acked_at", "ack_trip_ms"}}`` for the confirmed
+        messages with ``id >= since``: history is read by cursor, so the console
+        asks here about the rows it still shows as unconfirmed.
+        """
+        bridge = self._get_bridge(**self._resolve_bridge_params(kwargs))
+        if not getattr(bridge, "message_history", False):
+            raise cherrypy.HTTPError(404, "This companion does not keep message history")
+        try:
+            since = max(0, int(kwargs.get("since", 0)))
+        except (TypeError, ValueError):
+            raise cherrypy.HTTPError(400, "since must be an integer")
+        acks = self._get_sqlite_handler().companion_history_acks(bridge.get_public_key(), since)
+        if acks is None:
+            raise cherrypy.HTTPError(503, "Message history unavailable")
+        return self._success({str(k): v for k, v in acks.items()})
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @require_auth
     def send_text(self, **kwargs):
         """POST /api/companion/send_text  {pub_key, text, txt_type?, attempt?, timestamp?, wait_for_ack?, companion_name?}"""
         self._require_post()

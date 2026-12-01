@@ -1890,6 +1890,38 @@ class SQLiteHandler:
                     )
                     logger.info(f"Migration '{migration_name}' applied successfully")
 
+                # OpenCoreHop: when the ACK of a sent direct message came back, and
+                # how long it took. NULL until then: "sent, not confirmed".
+                migration_name = "add_companion_message_history_ack"
+                existing = conn.execute(
+                    "SELECT migration_name FROM migrations WHERE migration_name = ?",
+                    (migration_name,),
+                ).fetchone()
+                if not existing:
+                    columns = {
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(companion_message_history)")
+                    }
+                    if "acked_at" not in columns:
+                        conn.execute(
+                            "ALTER TABLE companion_message_history ADD COLUMN acked_at REAL"
+                        )
+                    if "ack_trip_ms" not in columns:
+                        conn.execute(
+                            "ALTER TABLE companion_message_history ADD COLUMN ack_trip_ms INTEGER"
+                        )
+                    # What was sent before ACKs were kept: delivery unknown (-1), so
+                    # the console does not call an old delivered message unconfirmed.
+                    conn.execute(
+                        "UPDATE companion_message_history SET ack_trip_ms = -1 "
+                        "WHERE acked_at IS NULL AND ack_trip_ms IS NULL"
+                    )
+                    conn.execute(
+                        "INSERT INTO migrations (migration_name, applied_at) VALUES (?, ?)",
+                        (migration_name, time.time()),
+                    )
+                    logger.info(f"Migration '{migration_name}' applied successfully")
+
                 conn.commit()
 
         except Exception as e:
@@ -5956,6 +5988,71 @@ class SQLiteHandler:
         except Exception as e:
             logger.error(f"Failed to record companion message history: {e}")
 
+    # How far back an ACK looks for its message: an ACK answers a recent send.
+    ACK_LOOKBACK_ROWS = 2000
+
+    def companion_record_ack(self, public_key: bytes, expected_ack: int, trip_ms: int = 0) -> bool:
+        """Mark the companion's latest unconfirmed direct message with this ACK as delivered.
+
+        OpenCoreHop: the console shows "delivered" from this. Returns True when a
+        row was marked. Only the newest matching row: a resend reuses nothing, and
+        an old message with the same CRC stays as it was.
+        """
+        try:
+            with self._connect() as conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE companion_message_history
+                    SET acked_at = ?, ack_trip_ms = ?
+                    WHERE id = (
+                        SELECT id FROM companion_message_history
+                        WHERE companion_public_key = ? AND expected_ack = ?
+                          AND acked_at IS NULL AND ack_trip_ms IS NULL AND is_channel = 0
+                          AND id > (SELECT COALESCE(MAX(id), 0) FROM companion_message_history) - ?
+                        ORDER BY id DESC LIMIT 1
+                    )
+                    """,
+                    (
+                        time.time(),
+                        max(0, int(trip_ms or 0)),
+                        public_key,
+                        int(expected_ack),
+                        self.ACK_LOOKBACK_ROWS,
+                    ),
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Failed to record companion message ACK: {e}")
+            return False
+
+    def companion_history_acks(
+        self, public_key: bytes, since_id: int, limit: int = 200
+    ) -> Optional[Dict[int, Dict]]:
+        """Delivery state of the confirmed direct messages with ``id >= since_id``.
+
+        OpenCoreHop: history is read by cursor, so a row confirmed after it was
+        read is not read again; the console asks here for those it still shows
+        as unconfirmed. None when the read failed.
+        """
+        try:
+            with self._connect() as conn:
+                cursor = conn.execute(
+                    """
+                    SELECT id, acked_at, ack_trip_ms FROM companion_message_history
+                    WHERE companion_public_key = ? AND id >= ? AND acked_at IS NOT NULL
+                    ORDER BY id ASC LIMIT ?
+                    """,
+                    (public_key, int(since_id), int(limit)),
+                )
+                return {
+                    row[0]: {"acked_at": row[1], "ack_trip_ms": row[2]}
+                    for row in cursor.fetchall()
+                }
+        except Exception as e:
+            logger.error(f"Failed to load companion message ACKs: {e}")
+            return None
+
     def get_advert_names(self, limit: int = 5000) -> Dict[str, str]:
         """Public key (lowercase hex) -> name of every node the repeater heard an advert from.
 
@@ -6063,7 +6160,8 @@ class SQLiteHandler:
                     """
                     SELECT id, sender_key, recipient_key, txt_type, timestamp, text, is_channel,
                            channel_idx, path_len, sender_prefix, snr, rssi, channel_data_type,
-                           channel_data_payload, packet_hash, expected_ack, created_at
+                           channel_data_payload, packet_hash, expected_ack, created_at,
+                           acked_at, ack_trip_ms
                     FROM companion_message_history
                     WHERE companion_public_key = ? AND id > ?
                     ORDER BY id ASC LIMIT ?
