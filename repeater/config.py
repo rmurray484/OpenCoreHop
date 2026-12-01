@@ -912,6 +912,20 @@ def get_radio_for_board(board_config: dict):
             except Exception as e:
                 raise RuntimeError(f"Failed to initialize KISS modem: {e}") from e
 
+        # OpenCoreHop: the port only says which socket; the modem's own key says
+        # which modem. Another modem than the one this node was set up with is
+        # let go at once, before anything is sent on the air through it.
+        from repeater import kiss_identity
+
+        try:
+            kiss_identity.check(radio, board_config, port=str(port))
+        except kiss_identity.WrongModemError:
+            try:
+                radio.disconnect()
+            except Exception:  # noqa: BLE001 - it is being dropped either way
+                pass
+            raise
+
         return radio
 
     elif radio_type == "modem_tcp":

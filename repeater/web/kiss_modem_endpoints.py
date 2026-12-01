@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import cherrypy
 
-from repeater import kiss_cad, kiss_flash
+from repeater import kiss_cad, kiss_flash, kiss_identity
 from repeater.config import resolve_storage_dir
 
 logger = logging.getLogger("KissModem")
@@ -450,6 +450,11 @@ class KissModemAPIEndpoints:
             "modem": modem,
             "ports": ports,
             "firmware": firmware,
+            # The modem this node was set up with, and the one it refused at start, if any.
+            "identity": {
+                "expected": kiss_identity.expected_identity(self.config),
+                "refused": kiss_identity.refused(),
+            },
         }
 
     def start_flash(self, body: dict) -> Optional[str]:
@@ -520,6 +525,43 @@ class KissModemAPIEndpoints:
         if _flash_state.snapshot()["state"] != "idle":
             return {"success": True, "modem": None, "reason": "The modem is being flashed."}
         return {"success": True, "modem": _vitals.get(self._radio())}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def adopt(self, **kwargs):
+        """POST {"confirm": true}: take the modem refused at start as this node's modem."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        if cherrypy.request.method != "POST":
+            raise cherrypy.HTTPError(405, "Method Not Allowed")
+        body = getattr(cherrypy.request, "json", None)
+        if not isinstance(body, dict) or body.get("confirm") is not True:
+            cherrypy.response.status = 400
+            return {"success": False, "error": 'Send {"confirm": true}.'}
+        waiting = kiss_identity.refused()
+        if not waiting:
+            cherrypy.response.status = 409
+            return {"success": False, "error": "No modem is waiting to be accepted."}
+        found = kiss_identity.adopt(self.config)
+        saved = False
+        saver = getattr(self.config_manager, "save_to_file", None)
+        if callable(saver):
+            try:
+                saved = bool(saver())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Accepted modem not saved: %s", exc)
+        if not saved:
+            # Not kept: the next start would refuse it again. Say so rather than pretend.
+            self.config.setdefault("kiss", {})["identity"] = waiting["expected"]
+            cherrypy.response.status = 500
+            return {"success": False, "error": "The configuration could not be saved; nothing was changed."}
+        kiss_identity.clear_refusal()
+        return {
+            "success": True,
+            "identity": found,
+            "message": "This modem is now the node's modem. Restart the service to use it.",
+        }
 
     @cherrypy.expose
     @cherrypy.tools.json_out()

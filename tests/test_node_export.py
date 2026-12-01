@@ -249,3 +249,33 @@ def test_nothing_automatic_without_a_padlock_or_an_hour(tmp_path):
     ep, _storage = _endpoints(tmp_path / "b", {"directory": str(out), "padlock": ne.make_padlock(PASSPHRASE)})
     assert ep.run_automatic() is None
     assert list(out.iterdir()) == []
+
+
+def test_the_console_certificate_travels_with_the_node(tmp_path):
+    config, storage = _node(tmp_path, "a")
+    tls = os.path.join(os.path.dirname(config), "tls")
+    os.makedirs(tls)
+    contents = {"ca.crt": b"autorite", "ca.key": b"cle de l autorite", "server.crt": b"certificat", "server.key": b"cle du serveur"}
+    for name, data in contents.items():
+        with open(os.path.join(tls, name), "wb") as f:
+            f.write(data)
+    sealed = ne.export_node(config, storage, PASSPHRASE, "Essai", "1.2.3")
+    assert b"cle de l autorite" not in sealed  # sealed like the rest
+    other_config, other_storage = str(tmp_path / "b" / "etc" / "config.yaml"), str(tmp_path / "b" / "var")
+    done = ne.restore_node(sealed, PASSPHRASE, other_config, other_storage)
+    other_tls = os.path.join(os.path.dirname(other_config), "tls")
+    for name, data in contents.items():
+        path = os.path.join(other_tls, name)
+        assert open(path, "rb").read() == data
+        assert stat.S_IMODE(os.stat(path).st_mode) == (0o600 if name.endswith(".key") else 0o644)
+    assert stat.S_IMODE(os.stat(other_tls).st_mode) == 0o750
+    assert "config/tls/ca.key" in done["restored"]
+
+
+def test_a_node_without_its_own_certificate_exports_as_before(tmp_path):
+    config, storage = _node(tmp_path, "a")
+    sealed = ne.export_node(config, storage, PASSPHRASE, "Essai", "1.2.3")
+    other_config, other_storage = str(tmp_path / "b" / "etc" / "config.yaml"), str(tmp_path / "b" / "var")
+    done = ne.restore_node(sealed, PASSPHRASE, other_config, other_storage)
+    assert not any(name.startswith("config/tls/") for name in done["restored"])
+    assert not os.path.exists(os.path.join(os.path.dirname(other_config), "tls"))

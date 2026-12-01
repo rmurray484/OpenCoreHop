@@ -46,7 +46,15 @@ STORAGE_FILES = {
     "storage/periodic_adverts.json": "periodic_adverts.json",
     "storage/identity.key": os.path.join(".config", "openhop_repeater", "identity.key"),
 }
-CONFIG_SIDE_FILES = {"config/ntp-servers": "ntp-servers"}
+CONFIG_SIDE_FILES = {
+    "config/ntp-servers": "ntp-servers",
+    # The console's own certificate authority and certificate: a restored node
+    # keeps the certificate its browsers already trust instead of making a new one.
+    "config/tls/ca.crt": os.path.join("tls", "ca.crt"),
+    "config/tls/ca.key": os.path.join("tls", "ca.key"),
+    "config/tls/server.crt": os.path.join("tls", "server.crt"),
+    "config/tls/server.key": os.path.join("tls", "server.key"),
+}
 
 
 class ExportError(Exception):
@@ -302,8 +310,12 @@ def restore_node(sealed: bytes, passphrase: str, config_path: str, storage_dir: 
         if "storage/repeater.db" in files and os.path.exists(side):
             os.unlink(side)
     for name, data in files.items():
-        mode = 0o640 if name == "config/config.yaml" else 0o600 if name.endswith("identity.key") else 0o644
+        mode = 0o640 if name == "config/config.yaml" else 0o600 if name.endswith(".key") else 0o644
         write_private(targets[name], data, mode)
+    # The certificate folder holds private keys: not for everyone on the machine.
+    tls_dir = os.path.join(os.path.dirname(config_path), "tls")
+    if any(name.startswith("config/tls/") for name in files) and os.path.isdir(tls_dir):
+        os.chmod(tls_dir, 0o750)
     return {
         "node_name": manifest.get("node_name"),
         "created": manifest.get("created"),

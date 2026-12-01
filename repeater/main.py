@@ -403,6 +403,19 @@ class RepeaterDaemon:
                         meta.get("origin_tx"),
                     )
 
+                # OpenCoreHop: first start with a KISS modem: remember its key, so that
+                # a later start refuses another modem in the same socket.
+                try:
+                    from repeater import kiss_identity
+
+                    learnt_root = getattr(self.radio, "_radio", self.radio)
+                    if kiss_identity.learn(learnt_root, self.config):
+                        config_path = getattr(self, "config_path", None)
+                        if config_path:
+                            save_config(self.config, config_path)
+                except Exception as e:
+                    logger.warning(f"Modem identity not remembered: {e}")
+
                 # Physical radios for per-device setup (CAD, event loop).
                 root = getattr(self.radio, "_radio", self.radio)
                 fabric = getattr(root, "fabric", None)

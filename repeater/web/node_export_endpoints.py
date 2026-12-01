@@ -333,6 +333,15 @@ class NodeExportAPIEndpoints:
                 name = self._save_with_padlock(directory, settings)
             except (node_export.ExportError, OSError) as exc:
                 return self._err(str(exc), 500)
+            # An export asked for by hand is an export all the same: what watches
+            # "when was the node last exported" must see it.
+            try:
+                _config_path, storage = self._paths()
+                state = read_state(storage)
+                state.update(last_ok=time.time(), last_name=name, last_error=None)
+                write_state(storage, state)
+            except Exception as exc:  # noqa: BLE001 - the export itself succeeded
+                logger.warning("[NodeExport] export done, state not recorded: %s", type(exc).__name__)
             return self._ok({"name": name, "padlock": True, "exports": list_exports(directory)[:20]})
         if not _lock.acquire(blocking=False):
             return self._err("An export is already being made.", 409)
