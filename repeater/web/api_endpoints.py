@@ -50,6 +50,7 @@ from .kiss_modem_endpoints import KissModemAPIEndpoints
 from .meshcore_import_endpoints import MeshcoreImportAPIEndpoints
 from .node_export_endpoints import NodeExportAPIEndpoints
 from .ntp_endpoints import NtpAPIEndpoints
+from .tls_endpoints import TlsAPIEndpoints
 from .os_update_endpoints import OsUpdateAPIEndpoints
 
 logger = logging.getLogger("HTTPServer")
@@ -284,6 +285,8 @@ class APIEndpoints:
         self.os_update = OsUpdateAPIEndpoints()
         # OpenCoreHop: nested object for /api/ntp/* routes (NTP servers of the machine)
         self.ntp = NtpAPIEndpoints()
+        # OpenCoreHop: nested object for /api/tls/* (HTTPS of the console)
+        self.tls = TlsAPIEndpoints(self)
         # OpenCoreHop: nested object for /api/node_export/* (whole node, one encrypted file)
         self.node_export = NodeExportAPIEndpoints(self)
         # OpenCoreHop: nested object for /api/meshcore_import/* (take over a MeshCore node by USB)
@@ -5560,6 +5563,7 @@ class APIEndpoints:
             adverts = storage.sqlite_handler.get_adverts_by_contact_type(
                 contact_type=contact_type, limit=limit_int, offset=offset_int, hours=hours_int
             )
+            adverts = self._without_own_identities(adverts)
 
             return self._success(
                 adverts,
@@ -5593,6 +5597,11 @@ class APIEndpoints:
             count = storage.sqlite_handler.get_adverts_count_by_contact_type(
                 contact_type=contact_type, hours=hours_int
             )
+            # The node does not count itself: see _without_own_identities.
+            heard = storage.sqlite_handler.get_adverts_by_contact_type(
+                contact_type=contact_type, limit=None, offset=None, hours=hours_int
+            )
+            count = max(0, count - (len(heard) - len(self._without_own_identities(heard))))
 
             return self._success(
                 {"count": count},
@@ -7751,6 +7760,21 @@ class APIEndpoints:
             return False
 
     # ========== ACL (Access Control List) Endpoints ==========
+
+    def _without_own_identities(self, adverts):
+        """Heard nodes, minus this node's own repeater, rooms and companions.
+
+        OpenCoreHop. An identity taken over from another device was heard as a
+        neighbour until the takeover, and its own adverts can come back through
+        another repeater: the node would list itself among the nodes it tracks.
+        """
+        try:
+            own = {key.lower() for key in self._other_identity_pubkeys(-1)}
+        except Exception:  # noqa: BLE001 - a listing must never fail on this
+            return adverts
+        if not own or not isinstance(adverts, list):
+            return adverts
+        return [a for a in adverts if str((a or {}).get("pubkey") or "").lower() not in own]
 
     def _other_identity_pubkeys(self, room_index: int) -> set:
         """Public keys of every configured identity except room server ``room_index``."""

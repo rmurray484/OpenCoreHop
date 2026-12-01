@@ -542,6 +542,47 @@ class StatsApp:
         return self.index()
 
 
+_SAFE_HOST = re.compile(r"^[A-Za-z0-9.-]+$|^\[[0-9A-Fa-f:.]+\]$")
+
+
+def https_redirect_target(scheme, remote_ip, host_header, path, query, https_port, upgrade=""):
+    """Where a plain-HTTP request should go, or None to answer it as it is.
+
+    OpenCoreHop. Left alone: requests already on HTTPS, this machine's own tools
+    (loopback), WebSocket upgrades of pages opened before, and a Host header that is
+    not a plain name or address (never echoed into a redirect).
+    """
+    if scheme == "https" or not https_port:
+        return None
+    if remote_ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return None
+    if (upgrade or "").lower() == "websocket":
+        return None
+    host = (host_header or "").strip()
+    if host.startswith("["):
+        host = host[: host.find("]") + 1]
+    else:
+        host = host.split(":", 1)[0]
+    if not host or not _SAFE_HOST.match(host):
+        return None
+    return f"https://{host}:{https_port}{path or '/'}" + (f"?{query}" if query else "")
+
+
+def _redirect_to_https():
+    request = cherrypy.request
+    target = https_redirect_target(
+        request.scheme,
+        getattr(request.remote, "ip", ""),
+        request.headers.get("Host", ""),
+        request.path_info,
+        request.query_string,
+        cherrypy.config.get("opencorehop.https_port"),
+        request.headers.get("Upgrade", ""),
+    )
+    if target:
+        raise cherrypy.HTTPRedirect(target, 307)
+
+
 class HTTPStatsServer:
     def __init__(
         self,
@@ -864,13 +905,72 @@ class HTTPStatsServer:
             cherrypy.log.access_log.propagate = False
             cherrypy.log.error_log.setLevel(logging.ERROR)
 
+            https_port = self._start_https(thread_pool, thread_pool_max, socket_timeout, socket_queue_size)
+
             cherrypy.engine.start()
             server_url = "http://{}:{}".format(self.host, self.port)
             logger.info(f"HTTP stats server started on {server_url}")
+            if https_port:
+                logger.info("HTTPS console started on https://%s:%s", self.host, https_port)
 
         except Exception as e:
             logger.error(f"Failed to start HTTP server: {e}")
             raise
+
+    def _start_https(self, thread_pool, thread_pool_max, socket_timeout, socket_queue_size):
+        """OpenCoreHop: serve the console over HTTPS too, with a certificate the node makes itself.
+
+        Never in the way of the console: whatever goes wrong here is logged and plain HTTP
+        carries on alone. Returns the HTTPS port, or None.
+        """
+        try:
+            import socket
+
+            from .tls_setup import ensure_certificates, https_settings
+
+            settings = https_settings(self.config)
+            cherrypy.config.update({"opencorehop.https_port": None, "opencorehop.tls_dir": None})
+            if not settings["enabled"] or settings["port"] == self.port:
+                return None
+            if settings["certificate"] and settings["private_key"]:
+                certificate, private_key, directory = settings["certificate"], settings["private_key"], None
+            else:
+                config_path = self.config_path or os.getenv(
+                    "OPENHOP_REPEATER_CONFIG", "/etc/openhop_repeater/config.yaml"
+                )
+                directory = os.path.join(os.path.dirname(config_path), "tls")
+                certificate, private_key = ensure_certificates(directory, settings["names"])
+            # A port that is taken must not stop the whole web server at engine start.
+            probe = socket.socket(socket.AF_INET6 if ":" in self.host else socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind((self.host, settings["port"]))
+            finally:
+                probe.close()
+            server = cherrypy._cpserver.Server()
+            server.socket_host = self.host
+            server.socket_port = settings["port"]
+            server.socket_queue_size = socket_queue_size
+            server.socket_timeout = socket_timeout
+            server.thread_pool = thread_pool
+            server.thread_pool_max = thread_pool_max
+            server.ssl_module = "builtin"
+            server.ssl_certificate = certificate
+            server.ssl_private_key = private_key
+            server.subscribe()
+            self._https_server = server
+            cherrypy.config.update(
+                {"opencorehop.https_port": settings["port"], "opencorehop.tls_dir": directory}
+            )
+            if settings["redirect"]:
+                cherrypy.tools.https_redirect = cherrypy.Tool(
+                    "on_start_resource", _redirect_to_https, priority=5
+                )
+                cherrypy.config.update({"tools.https_redirect.on": True})
+            return settings["port"]
+        except Exception as e:
+            logger.error("HTTPS not started, the console stays on HTTP alone: %s", e)
+            return None
 
     def stop(self):
         try:
