@@ -293,12 +293,12 @@ def test_recorder_keeps_complete_rounds_only_and_a_day_at_most():
     recorder = VitalsRecorder(lambda: object(), cache=Cache(), busy=lambda: False, clock=lambda: now[0])
     assert recorder.record_once() is True
     assert recorder.record_once() is False and recorder.record_once() is False
-    assert recorder.history() == [[1000, 40.5, 2, 30]]
+    assert recorder.history() == [[1000, 40.5, 2, 30, None]]
     for i in range(400):
         now[0] += 300
         recorder.record_once()
     history = recorder.history()
-    assert len(history) == VitalsRecorder.KEEP and history[-1] == [round(now[0]), 41.0, 3, 31]
+    assert len(history) == VitalsRecorder.KEEP and history[-1] == [round(now[0]), 41.0, 3, 31, None]
     history[0][1] = "changed"
     assert recorder.history()[0][1] != "changed"
 

@@ -27,6 +27,16 @@ interval, external front-end controls, boosted RX gain).
    MeshCore, carries the OpenCoreHop build number. The console uses it to tell which
    build a modem runs.
 
+5. **Listening before sending, and a count of what had to wait** (build 2). Two new
+   commands, `SetCad` (0x22) and `GetCad` (0x23), turn on the radio's hardware channel
+   activity detection before each transmission, as `set cad on` does on a MeshCore
+   repeater. It is off at power-on and off unless the console's `kiss.cad` setting asks
+   for it. Their reply also carries the number of transmissions the modem has held back
+   because the channel was busy since it started, CAD on or off: that figure is the reason
+   to run this build. On our bench the modem's ordinary detection already saw every real
+   transmission and CAD added nothing measurable, while raising a false "busy" about once
+   in 250 scans on a quiet channel; treat CAD as something to measure on your own network.
+
 ## Build
 
 ```bash
@@ -39,6 +49,14 @@ pio run -e heltec_v4_kiss_modem      # Heltec V4
 ```
 
 The application image is `.pio/build/<environment>/firmware.bin`.
+
+The image embeds the paths of the files it was compiled from. To keep your own folders
+out of an image you mean to share, map them away:
+
+```bash
+export PLATFORMIO_BUILD_FLAGS="-ffile-prefix-map=$HOME/.platformio=/pio -ffile-prefix-map=$PWD=/src -fmacro-prefix-map=$HOME/.platformio=/pio -fmacro-prefix-map=$PWD=/src"
+pio run -e Heltec_v3_kiss_modem -t clean && pio run -e Heltec_v3_kiss_modem
+```
 
 ## Flash
 

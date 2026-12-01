@@ -1,8 +1,115 @@
+diff --git a/docs/kiss_modem_protocol.md b/docs/kiss_modem_protocol.md
+index 5075cf4c..7e2b6efc 100644
+--- a/docs/kiss_modem_protocol.md
++++ b/docs/kiss_modem_protocol.md
+@@ -125,6 +125,8 @@ MeshCore-specific functionality uses the standard KISS SetHardware command. The
+ | GetFemState     | `0x1F` | -                                        |
+ | SetRxBoostedGain | `0x20` | Enable (1): 0x00=disable, nonzero=enable |
+ | GetRxBoostedGain | `0x21` | -                                       |
++| SetCad          | `0x22` | Enable (1): 0x00=disable, nonzero=enable |
++| GetCad          | `0x23` | -                                        |
+ 
+ ### Response Sub-commands (TNC to Host)
+ 
+@@ -158,6 +160,7 @@ Response codes use the high-bit convention: `response = command | 0x80`. Generic
+ | AgcResetInterval | `0x9D` | Effective seconds (2)               |
+ | FemState     | `0x9F` | Capability mask (1) + Value mask (1)    |
+ | RxBoostedGain | `0xA1` | Status (1): 0x00=disabled, 0x01=enabled |
++| Cad          | `0xA2`, `0xA3` | Status (1) + Deferred transmissions (4) |
+ | OK           | `0xF0` | -                                       |
+ | Error        | `0xF1` | Error code (1)                          |
+ | TxDone       | `0xF8` | Result (1): 0x00=failed, 0x01=success   |
+@@ -243,6 +246,7 @@ All values little-endian. Hosts should probe capabilities rather than infer them
+ | 1   | `0x02` | External FEM RX (LNA) gain control        |
+ | 2   | `0x04` | External FEM TX (PA) gain control         |
+ | 3   | `0x08` | Radio chip boosted RX gain control        |
++| 4   | `0x10` | Hardware channel activity detection (CAD) before transmitting |
+ 
+ Remaining bits are reserved and sent as 0.
+ 
+@@ -307,6 +311,17 @@ All values little-endian.
+ | TX     | 4 bytes | Packets transmitted |
+ | Errors | 4 bytes | Receive errors      |
+ 
++### Channel Activity Detection (SetCad / GetCad / Cad response)
++
++Vendor build 2 and later. The equivalent of the MeshCore `cad` setting: before each transmission the radio runs a hardware channel activity scan and holds the packet back while a LoRa preamble is on the air, instead of relying only on having already locked onto a packet. Off at power-on; not persisted.
++
++| Field    | Size    | Description                                                        |
++|----------|---------|--------------------------------------------------------------------|
++| Status   | 1 byte  | 0x00 = off, 0x01 = on                                              |
++| Deferred | 4 bytes | uint32_t, transmissions that found the channel busy at least once since boot, by any detector, CAD on or off |
++
++SetCad replies with `0xA2` and GetCad with `0xA3`, both carrying the state read back. Turning CAD on first runs one scan: a radio whose scan answers neither "free" nor "activity" replies `Unsupported` and stays off. A scan takes the radio out of receive for a few symbols, so SetCad replies `TxBusy` and changes nothing while a packet is on air or host output is backed up; any completed received packet is delivered first. While a transmission waits on a busy channel with CAD on, the channel is scanned again only once per slot time, so that the packet on the air can still be received. The wait is bounded as before: after 1.5 times the airtime of a maximum-size packet the transmission goes out regardless.
++
+ ### Battery (Battery response)
+ 
+ All values little-endian.
 diff --git a/examples/kiss_modem/KissModem.cpp b/examples/kiss_modem/KissModem.cpp
-index 4d9cdbdb..d5cd813f 100644
+index 4d9cdbdb..49828373 100644
 --- a/examples/kiss_modem/KissModem.cpp
 +++ b/examples/kiss_modem/KissModem.cpp
-@@ -667,7 +667,7 @@ void KissModem::handleGetTxPower() {
+@@ -427,6 +427,12 @@ void KissModem::handleHardwareCommand(uint8_t sub_cmd, const uint8_t* data, uint
+     case HW_CMD_GET_RX_BOOSTED_GAIN:
+       handleGetRxBoostedGain();
+       break;
++    case HW_CMD_SET_CAD:
++      handleSetCad(data, len);
++      break;
++    case HW_CMD_GET_CAD:
++      handleGetCad();
++      break;
+     default:
+       writeHardwareError(HW_ERR_UNKNOWN_CMD);
+       break;
+@@ -437,6 +443,8 @@ void KissModem::processTx() {
+   switch (_tx_state) {
+     case TX_IDLE:
+       if (_has_pending_tx) {
++        _tx_was_deferred = false;
++        _busy_hold_ms = 0;
+         if (_fullduplex) {
+           _tx_timer = millis();
+           _tx_state = TX_DELAY;
+@@ -447,8 +455,27 @@ void KissModem::processTx() {
+       }
+       break;
+ 
+-    case TX_WAIT_CLEAR:
+-      if (!_radio.isReceiving()) {
++    case TX_WAIT_CLEAR: {
++      bool busy;
++      if (_busy_hold_ms && millis() - _busy_hold_at < _busy_hold_ms) {
++        busy = true;   // still holding off after the last busy answer; do not look again yet
++      } else {
++        busy = _radio.isReceiving();
++        if (busy) {
++          if (!_tx_was_deferred) {
++            _tx_was_deferred = true;
++            _tx_deferred++;
++          }
++          // With hardware CAD on, every look at the channel is a scan that takes the receiver
++          // away for a few symbols. Wait one slot before the next one, so the packet that is
++          // on the air can still be received. Without CAD nothing changes: look again at once.
++          _busy_hold_at = millis();
++          _busy_hold_ms = (_getCadCallback && _getCadCallback()) ? (uint32_t)_slottime * 10 : 0;
++        } else {
++          _busy_hold_ms = 0;
++        }
++      }
++      if (!busy) {
+         uint8_t rand_val;
+         _rng.random(&rand_val, 1);
+         if (rand_val <= _persistence) {
+@@ -463,6 +490,7 @@ void KissModem::processTx() {
+         _tx_state = TX_DELAY;
+       }
+       break;
++    }
+ 
+     case TX_SLOT_WAIT:
+       if (millis() - _tx_timer >= (uint32_t)_slottime * 10) {
+@@ -667,7 +695,7 @@ void KissModem::handleGetTxPower() {
  void KissModem::handleGetVersion() {
    uint8_t buf[2];
    buf[0] = KISS_FIRMWARE_VERSION;
@@ -11,7 +118,7 @@ index 4d9cdbdb..d5cd813f 100644
    writeHardwareFrame(HW_RESP(HW_CMD_GET_VERSION), buf, 2);
  }
  
-@@ -711,11 +711,15 @@ void KissModem::handleGetStats() {
+@@ -711,11 +739,15 @@ void KissModem::handleGetStats() {
  
    uint32_t rx, tx, errors;
    _getStatsCallback(&rx, &tx, &errors);
@@ -29,7 +136,7 @@ index 4d9cdbdb..d5cd813f 100644
  }
  
  void KissModem::handleGetBattery() {
-@@ -733,6 +737,13 @@ void KissModem::handleGetSensors(const uint8_t* data, uint16_t len) {
+@@ -733,6 +765,13 @@ void KissModem::handleGetSensors(const uint8_t* data, uint16_t len) {
      return;
    }
  
@@ -43,32 +150,113 @@ index 4d9cdbdb..d5cd813f 100644
    uint8_t permissions = data[0];
    CayenneLPP telemetry(255);
    if (_sensors.querySensors(permissions, telemetry)) {
+@@ -786,6 +825,7 @@ void KissModem::handleGetCapabilities() {
+   if (fem_caps & HW_FEM_RX_GAIN) caps |= HW_CAP_FEM_RX_GAIN;
+   if (fem_caps & HW_FEM_TX_GAIN) caps |= HW_CAP_FEM_TX_GAIN;
+   if (_setRxBoostedGainCallback && _getRxBoostedGainCallback) caps |= HW_CAP_RX_BOOSTED_GAIN;
++  if (_setCadCallback && _getCadCallback) caps |= HW_CAP_CAD;
+   uint8_t buf[4] = { (uint8_t)caps, (uint8_t)(caps >> 8), (uint8_t)(caps >> 16), (uint8_t)(caps >> 24) };
+   writeHardwareFrame(HW_RESP(HW_CMD_GET_CAPABILITIES), buf, 4);
+ }
+@@ -950,6 +990,50 @@ void KissModem::handleSetRxBoostedGain(const uint8_t* data, uint16_t len) {
+   handleGetRxBoostedGain();
+ }
+ 
++void KissModem::handleSetCad(const uint8_t* data, uint16_t len) {
++  if (len < 1) {
++    writeHardwareError(HW_ERR_INVALID_LENGTH);
++    return;
++  }
++  if (!_setCadCallback || !_getCadCallback) {
++    writeHardwareError(HW_ERR_UNSUPPORTED);
++    return;
++  }
++  // turning it on runs one scan to check that the radio can do it; a scan takes the radio
++  // out of receive, so never during TX, and only after draining RX (as for the RX gain)
++  if (_tx_state == TX_SENDING || isHostOutputBackedUp()) {
++    writeHardwareError(HW_ERR_TX_BUSY);
++    return;
++  }
++  if (_pollRxCallback) _pollRxCallback();
++  tryFlushFrames();
++  if (_tx_frame_count >= KISS_TX_FRAME_QUEUE_DEPTH) {
++    writeHardwareError(HW_ERR_TX_BUSY);  // no room left for the reply; change nothing
++    return;
++  }
++  if (!_setCadCallback(data[0] != 0x00)) {
++    writeHardwareError(HW_ERR_UNSUPPORTED);  // this radio's scan gives no usable answer
++    return;
++  }
++  // replies under its own code (command | 0x80), with the state read back
++  writeCadState(HW_RESP(HW_CMD_SET_CAD));
++}
++
++void KissModem::handleGetCad() {
++  if (!_getCadCallback) {
++    writeHardwareError(HW_ERR_UNSUPPORTED);
++    return;
++  }
++  writeCadState(HW_RESP(HW_CMD_GET_CAD));
++}
++
++void KissModem::writeCadState(uint8_t resp) {
++  uint8_t buf[5];
++  buf[0] = _getCadCallback() ? 0x01 : 0x00;
++  memcpy(buf + 1, &_tx_deferred, 4);
++  writeHardwareFrame(resp, buf, 5);
++}
++
+ void KissModem::handleGetRxBoostedGain() {
+   if (!_getRxBoostedGainCallback) {
+     writeHardwareError(HW_ERR_UNSUPPORTED);
 diff --git a/examples/kiss_modem/KissModem.h b/examples/kiss_modem/KissModem.h
-index bee41634..677df170 100644
+index bee41634..62251ba0 100644
 --- a/examples/kiss_modem/KissModem.h
 +++ b/examples/kiss_modem/KissModem.h
-@@ -111,6 +111,11 @@
+@@ -69,6 +69,8 @@
+ #define HW_CMD_GET_FEM_STATE     0x1F
+ #define HW_CMD_SET_RX_BOOSTED_GAIN 0x20
+ #define HW_CMD_GET_RX_BOOSTED_GAIN 0x21
++#define HW_CMD_SET_CAD           0x22
++#define HW_CMD_GET_CAD           0x23
+ 
+ /* Response code = command code | 0x80.  Generic / unsolicited use 0xF0+. */
+ #define HW_RESP(cmd)             ((cmd) | 0x80)
+@@ -95,6 +97,7 @@
+ #define HW_CAP_FEM_RX_GAIN       (1UL << 1)
+ #define HW_CAP_FEM_TX_GAIN       (1UL << 2)
+ #define HW_CAP_RX_BOOSTED_GAIN   (1UL << 3)
++#define HW_CAP_CAD               (1UL << 4)
+ 
+ /* SetFemState / GetFemState mask bits */
+ #define HW_FEM_RX_GAIN           (1 << 0)
+@@ -111,6 +114,11 @@
  #define KISS_AGC_RESET_STEP_SEC    4
  
  #define KISS_FIRMWARE_VERSION 2
 +// Second byte of the GetVersion reply. Stock MeshCore always sends 0 there; a
 +// vendor build numbers its releases so a host can tell which build is running.
 +#ifndef KISS_VENDOR_BUILD
-+#define KISS_VENDOR_BUILD 1
++#define KISS_VENDOR_BUILD 2
 +#endif
  
  typedef void (*SetRadioCallback)(float freq, float bw, uint8_t sf, uint8_t cr);
  typedef void (*SetTxPowerCallback)(uint8_t power);
-@@ -119,6 +124,8 @@ typedef void (*GetStatsCallback)(uint32_t* rx, uint32_t* tx, uint32_t* errors);
+@@ -118,7 +126,13 @@ typedef float (*GetCurrentRssiCallback)();
+ typedef void (*GetStatsCallback)(uint32_t* rx, uint32_t* tx, uint32_t* errors);
  typedef bool (*SetRxBoostedGainCallback)(bool enable);
  typedef bool (*GetRxBoostedGainCallback)();
++// Hardware channel activity detection before transmitting. Set returns false when the radio
++// cannot do it, in which case nothing changes.
++typedef bool (*SetCadCallback)(bool enable);
++typedef bool (*GetCadCallback)();
  typedef void (*PollRxCallback)();
 +// Optional extra bytes appended after the 12 standard GET_STATS bytes (older hosts ignore them).
 +typedef uint8_t (*GetStatsExtraCallback)(uint8_t* buf, uint8_t max_len);
  
  struct RadioConfig {
    uint32_t freq_hz;
-@@ -157,6 +164,7 @@ class KissModem {
+@@ -157,6 +171,7 @@ class KissModem {
    mesh::Radio& _radio;
    mesh::MainBoard& _board;
    SensorManager& _sensors;
@@ -76,30 +264,71 @@ index bee41634..677df170 100644
  
    uint8_t _rx_buf[KISS_MAX_FRAME_SIZE];
    uint16_t _rx_len;
-@@ -183,6 +191,7 @@ class KissModem {
+@@ -182,7 +197,16 @@ class KissModem {
+   GetStatsCallback _getStatsCallback;
    SetRxBoostedGainCallback _setRxBoostedGainCallback;
    GetRxBoostedGainCallback _getRxBoostedGainCallback;
++  SetCadCallback _setCadCallback = nullptr;
++  GetCadCallback _getCadCallback = nullptr;
++  // Transmissions that found the channel busy at least once before going out, since boot.
++  uint32_t _tx_deferred = 0;
++  bool _tx_was_deferred = false;
++  // After a busy answer, the channel is not looked at again before this much time has passed.
++  uint32_t _busy_hold_at = 0;
++  uint32_t _busy_hold_ms = 0;
    PollRxCallback _pollRxCallback;
 +  GetStatsExtraCallback _getStatsExtraCallback = nullptr;
  
    RadioConfig _config;
    bool _signal_report_enabled;
-@@ -278,6 +287,7 @@ public:
+@@ -259,6 +283,9 @@ class KissModem {
+   void handleGetFemState();
+   void handleSetRxBoostedGain(const uint8_t* data, uint16_t len);
+   void handleGetRxBoostedGain();
++  void handleSetCad(const uint8_t* data, uint16_t len);
++  void handleGetCad();
++  void writeCadState(uint8_t resp);
+ 
+ public:
+   KissModem(Stream& serial, mesh::LocalIdentity& identity, mesh::RNG& rng,
+@@ -278,6 +305,12 @@ public:
      _setRxBoostedGainCallback = set_cb;
      _getRxBoostedGainCallback = get_cb;
    }
 +  void setGetStatsExtraCallback(GetStatsExtraCallback cb) { _getStatsExtraCallback = cb; }
++  // Only register these when the radio driver can scan the channel; they define the capability.
++  void setCadCallbacks(SetCadCallback set_cb, GetCadCallback get_cb) {
++    _setCadCallback = set_cb;
++    _getCadCallback = get_cb;
++  }
  
    void onPacketReceived(int8_t snr, int8_t rssi, const uint8_t* packet, uint16_t len);
    bool isTxBusy() const { return _tx_state != TX_IDLE; }
 diff --git a/examples/kiss_modem/main.cpp b/examples/kiss_modem/main.cpp
-index dd1ee14f..f76073f6 100644
+index dd1ee14f..6778f00f 100644
 --- a/examples/kiss_modem/main.cpp
 +++ b/examples/kiss_modem/main.cpp
-@@ -91,6 +91,22 @@ bool onGetRxBoostedGain() {
+@@ -91,6 +91,39 @@ bool onGetRxBoostedGain() {
    return radio_driver.getRxBoostedGainMode();
  }
  
++// Hardware CAD before transmitting. Turning it on runs one scan first: a radio whose scan
++// answers neither "free" nor "activity" would otherwise report a busy channel for ever.
++bool onSetCad(bool enable) {
++  if (enable) {
++    int16_t r = radio_driver.probeChannelScan();
++    if (r != RADIOLIB_CHANNEL_FREE && r != RADIOLIB_LORA_DETECTED && r != RADIOLIB_PREAMBLE_DETECTED) {
++      return false;
++    }
++  }
++  radio_driver.setCADEnabled(enable);
++  return true;
++}
++
++bool onGetCad() {
++  return radio_driver.getCADEnabled();
++}
++
 +// Noise floor diagnostics appended to GET_STATS (20 bytes, little-endian):
 +// agc_resets u32, floor_done u32, ms_since_floor_done u32, samples u16, radio_state u8,
 +// receiving u8, sampling_floor i16, reported_floor i16
@@ -119,7 +348,7 @@ index dd1ee14f..f76073f6 100644
  void setup() {
    board.begin();
  
-@@ -103,7 +119,7 @@ void setup() {
+@@ -103,7 +136,7 @@ void setup() {
    rng.begin(radio_driver.getRngSeed());
    loadOrCreateIdentity();
  
@@ -128,16 +357,17 @@ index dd1ee14f..f76073f6 100644
  
  #if defined(KISS_UART_RX) && defined(KISS_UART_TX)
  #if defined(ESP32)
-@@ -147,6 +163,7 @@ void setup() {
+@@ -147,6 +180,8 @@ void setup() {
    if (radio_driver.supportsRxBoostedGain()) {
      modem->setRxBoostedGainCallbacks(onSetRxBoostedGain, onGetRxBoostedGain);
    }
 +  modem->setGetStatsExtraCallback(onGetStatsExtra);
++  modem->setCadCallbacks(onSetCad, onGetCad);
    modem->begin();
  
    board.onBootComplete();
 diff --git a/src/helpers/radiolib/RadioLibWrappers.cpp b/src/helpers/radiolib/RadioLibWrappers.cpp
-index 0faeebac..8226a2a1 100644
+index 0faeebac..8323cfd3 100644
 --- a/src/helpers/radiolib/RadioLibWrappers.cpp
 +++ b/src/helpers/radiolib/RadioLibWrappers.cpp
 @@ -35,6 +35,7 @@ void RadioLibWrapper::begin() {
@@ -179,8 +409,23 @@ index 0faeebac..8226a2a1 100644
      _floor_sample_sum = 0;
  
      #ifdef MESH_DEBUG_NOISE_FLOOR
+@@ -198,6 +213,14 @@ int16_t RadioLibWrapper::performChannelScan() {
+   return _radio->scanChannel();
+ }
+ 
++int16_t RadioLibWrapper::probeChannelScan() {
++  int16_t result = performChannelScan();
++  // same clean-up as isChannelActive(): the CAD-done interrupt is not a received packet
++  state = STATE_IDLE;
++  startRecv();
++  return result;
++}
++
+ bool RadioLibWrapper::isChannelActive() {
+   // int.thresh: RSSI-based interference detection (relative to noise floor)
+   if (_threshold != 0 && getCurrentRSSI() > _noise_floor + _threshold) return true;
 diff --git a/src/helpers/radiolib/RadioLibWrappers.h b/src/helpers/radiolib/RadioLibWrappers.h
-index 02ce8343..83611952 100644
+index 02ce8343..c456876f 100644
 --- a/src/helpers/radiolib/RadioLibWrappers.h
 +++ b/src/helpers/radiolib/RadioLibWrappers.h
 @@ -17,6 +17,8 @@ protected:
@@ -201,7 +446,7 @@ index 02ce8343..83611952 100644
    }
  
    void begin() override;
-@@ -62,7 +66,15 @@ public:
+@@ -62,9 +66,20 @@ public:
    PacketMillis calcMaxPacketMillis(uint8_t sf, float bw, uint8_t cr, uint8_t preambleSymbols);
    virtual int16_t performChannelScan();
  
@@ -217,4 +462,9 @@ index 02ce8343..83611952 100644
 +  bool isReceivingNow() { return isReceivingPacket(); }
    void triggerNoiseFloorCalibrate(int threshold) override;
    void setCADEnabled(bool enable) override { _cad_enabled = enable; }
++  bool getCADEnabled() const { return _cad_enabled; }
++  // One hardware CAD scan with the receiver restarted afterwards; the raw RadioLib result.
++  int16_t probeChannelScan();
    void resetAGC() override;
+ 
+   void loop() override;

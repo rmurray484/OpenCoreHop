@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import cherrypy
 
-from repeater import kiss_flash
+from repeater import kiss_cad, kiss_flash
 from repeater.config import resolve_storage_dir
 
 logger = logging.getLogger("KissModem")
@@ -256,6 +256,8 @@ def read_vitals(radio, clock: Callable[[], float] = time.time) -> Optional[dict]
         "received": None,
         "sent": None,
         "receive_errors": None,
+        # {"enabled", "held_back"} when the modem can listen before sending, else None.
+        "cad": None,
     }
     applied = getattr(radio, "applied_hardware_config", None)
     applied = applied if isinstance(applied, dict) else {}
@@ -277,6 +279,7 @@ def read_vitals(radio, clock: Callable[[], float] = time.time) -> Optional[dict]
         vitals["tx_power_dbm"] = _asked(radio, "get_tx_power")
         vitals["noise_floor_dbm"] = _asked(radio, "get_noise_floor")
         vitals["complete"] = True
+        vitals["cad"] = kiss_cad.read_cad(radio, timeout=VITALS_TIMEOUT)
         # Last, and optional: a board without a battery input answers with an
         # error, which the library reports the same way as no answer at all.
         reader = getattr(radio, "get_battery", None)
@@ -355,7 +358,14 @@ class VitalsRecorder:
             return False
         if not vitals or not vitals.get("complete"):
             return False
-        point = [round(self._clock()), vitals.get("temperature_c"), vitals.get("receive_errors"), vitals.get("received")]
+        cad = vitals.get("cad") or {}
+        point = [
+            round(self._clock()),
+            vitals.get("temperature_c"),
+            vitals.get("receive_errors"),
+            vitals.get("received"),
+            cad.get("held_back"),
+        ]
         with self._lock:
             self._points.append(point)
             del self._points[: -self.KEEP]
@@ -510,6 +520,46 @@ class KissModemAPIEndpoints:
         if _flash_state.snapshot()["state"] != "idle":
             return {"success": True, "modem": None, "reason": "The modem is being flashed."}
         return {"success": True, "modem": _vitals.get(self._radio())}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def cad(self, **kwargs):
+        """GET: can the modem listen before sending, and does it. POST {"enabled": bool}: set it and keep it."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        radio = self._radio()
+        if cherrypy.request.method == "GET":
+            return {
+                "success": True,
+                "supported": kiss_cad.has_cad(radio),
+                "wanted": kiss_cad.wanted(self.config),
+                "state": kiss_cad.read_cad(radio),
+            }
+        if cherrypy.request.method != "POST":
+            raise cherrypy.HTTPError(405, "Method Not Allowed")
+        body = getattr(cherrypy.request, "json", None)
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            cherrypy.response.status = 400
+            return {"success": False, "error": 'Send {"enabled": true} or {"enabled": false}.'}
+        if not kiss_cad.has_cad(radio):
+            cherrypy.response.status = 409
+            return {"success": False, "error": "This modem's firmware cannot listen before sending (it needs OpenCoreHop build 2 or later)."}
+        state = kiss_cad.set_cad(radio, body["enabled"])
+        if state is None:
+            cherrypy.response.status = 409
+            return {"success": False, "error": "The modem did not take the change (it may be sending). Try again."}
+        # Kept, so that the modem is put back in this state at the next start.
+        self.config.setdefault("kiss", {})["cad"] = state["enabled"]
+        saved = False
+        saver = getattr(self.config_manager, "save_to_file", None)
+        if callable(saver):
+            try:
+                saved = bool(saver())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("CAD setting not saved: %s", exc)
+        _vitals.forget()
+        return {"success": True, "state": state, "saved": saved}
 
     @cherrypy.expose
     @cherrypy.tools.json_out()

@@ -464,6 +464,17 @@ class RepeaterDaemon:
                 else:
                     logger.warning("Radio does not support CAD configuration")
 
+                # OpenCoreHop: a KISS modem with our firmware (build 2 and up) listens
+                # before sending when kiss.cad is on. Never in the way of starting.
+                try:
+                    from repeater import kiss_cad
+
+                    for r in physicals:
+                        if hasattr(r, "_send_command"):
+                            kiss_cad.apply_from_config(r, self.config)
+                except Exception as e:
+                    logger.warning(f"Modem CAD not applied: {e}")
+
                 if hasattr(self.radio, "get_frequency"):
                     logger.info(f"Radio config - Freq: {self.radio.get_frequency():.1f}MHz")
                 if hasattr(self.radio, "get_spreading_factor"):
