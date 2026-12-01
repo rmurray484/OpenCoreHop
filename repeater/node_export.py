@@ -30,6 +30,11 @@ import time
 from typing import Dict, Optional
 
 MAGIC = b"OPENCOREHOP-NODE-1\n"
+# Format 2: sealed with a padlock. The node keeps a public key (the padlock) and can close
+# exports on its own, every night; only the passphrase, which is stored nowhere, rebuilds
+# the private key that opens them. A stolen node, exports included, gives nothing away.
+MAGIC_PADLOCK = b"OPENCOREHOP-NODE-2\n"
+SEALED_KEY_BYTES = 80  # a 32-byte key in a NaCl sealed box
 SALT_BYTES = 16
 NONCE_BYTES = 12
 SCRYPT_N = 2**15
@@ -60,6 +65,57 @@ def check_passphrase(passphrase) -> str:
     return passphrase
 
 
+def make_padlock(passphrase: str) -> dict:
+    """The padlock for a passphrase: a salt and a public key, safe to store on the node."""
+    from nacl.public import PrivateKey
+
+    check_passphrase(passphrase)
+    salt = os.urandom(SALT_BYTES)
+    public = PrivateKey(_key(passphrase, salt)).public_key
+    return {"salt": salt.hex(), "public_key": bytes(public).hex()}
+
+
+def check_padlock(padlock) -> tuple:
+    """(salt, public key) of a stored padlock, or ExportError."""
+    try:
+        salt = bytes.fromhex(padlock["salt"])
+        public = bytes.fromhex(padlock["public_key"])
+    except (TypeError, KeyError, ValueError):
+        raise ExportError("No padlock is set for automatic exports.") from None
+    if len(salt) != SALT_BYTES or len(public) != 32:
+        raise ExportError("The stored padlock is damaged; set it again.")
+    return salt, public
+
+
+def encrypt_with_padlock(plain: bytes, padlock: dict) -> bytes:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from nacl.public import PublicKey, SealedBox
+
+    salt, public = check_padlock(padlock)
+    key, nonce = os.urandom(32), os.urandom(NONCE_BYTES)
+    sealed_key = SealedBox(PublicKey(public)).encrypt(key)
+    return MAGIC_PADLOCK + salt + sealed_key + nonce + AESGCM(key).encrypt(nonce, plain, MAGIC_PADLOCK)
+
+
+def _decrypt_padlock(sealed: bytes, passphrase: str) -> bytes:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from nacl.exceptions import CryptoError
+    from nacl.public import PrivateKey, SealedBox
+
+    body = sealed[len(MAGIC_PADLOCK) :]
+    if len(body) < SALT_BYTES + SEALED_KEY_BYTES + NONCE_BYTES + 16:
+        raise ExportError("This export is cut short.")
+    salt = body[:SALT_BYTES]
+    sealed_key = body[SALT_BYTES : SALT_BYTES + SEALED_KEY_BYTES]
+    rest = body[SALT_BYTES + SEALED_KEY_BYTES :]
+    try:
+        key = SealedBox(PrivateKey(_key(passphrase, salt))).decrypt(sealed_key)
+        return AESGCM(key).decrypt(rest[:NONCE_BYTES], rest[NONCE_BYTES:], MAGIC_PADLOCK)
+    except (CryptoError, InvalidTag):
+        raise ExportError("Wrong passphrase, or the file was damaged.") from None
+
+
 def encrypt(plain: bytes, passphrase: str) -> bytes:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -71,6 +127,8 @@ def decrypt(sealed: bytes, passphrase: str) -> bytes:
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+    if sealed.startswith(MAGIC_PADLOCK):
+        return _decrypt_padlock(sealed, passphrase)
     if not sealed.startswith(MAGIC):
         raise ExportError("This file is not an OpenCoreHop node export.")
     body = sealed[len(MAGIC) :]
@@ -182,6 +240,25 @@ def export_node(config_path: str, storage_dir: str, passphrase: str, node_name: 
     if len(sealed) > MAX_ARCHIVE_BYTES:
         raise ExportError("The export is larger than expected; nothing was written.")
     return sealed
+
+
+def export_node_with_padlock(config_path: str, storage_dir: str, padlock: dict, node_name: str = "", version: str = "") -> bytes:
+    """An export closed with the node's padlock: no passphrase needed, none stored."""
+    sealed = encrypt_with_padlock(build_archive(collect(config_path, storage_dir), node_name, version), padlock)
+    if len(sealed) > MAX_ARCHIVE_BYTES:
+        raise ExportError("The export is larger than expected; nothing was written.")
+    return sealed
+
+
+def describe(sealed: bytes, passphrase: str) -> dict:
+    """Open an export and say what it holds, without restoring anything."""
+    manifest, files = open_archive(decrypt(sealed, passphrase))
+    return {
+        "node_name": manifest.get("node_name"),
+        "created": manifest.get("created"),
+        "version": manifest.get("version"),
+        "files": [{"name": name, "size": len(data)} for name, data in sorted(files.items())],
+    }
 
 
 def write_private(path: str, data: bytes, mode: int = 0o600) -> None:

@@ -146,3 +146,106 @@ def test_the_file_name_is_safe_whatever_the_node_is_called():
     name = nee.export_file_name("YYY-OBS/../MECHINS 01🔒", when=0)
     assert "/" not in name and ".." not in name and name.endswith(nee.SUFFIX)
     assert nee.export_file_name("", when=0).startswith("node-")
+
+
+# --- the padlock: the node closes exports alone, only the passphrase opens them ---
+
+
+def test_a_padlock_closes_what_only_the_passphrase_opens(tmp_path):
+    config, storage = _node(tmp_path)
+    padlock = ne.make_padlock(PASSPHRASE)
+    assert set(padlock) == {"salt", "public_key"}  # nothing in it can open an export
+    sealed = ne.export_node_with_padlock(config, storage, padlock, "Essai")
+    assert sealed.startswith(ne.MAGIC_PADLOCK)
+    for secret in (b"cle-privee", b"node_name", b"Essai"):
+        assert secret not in sealed
+    assert ne.describe(sealed, PASSPHRASE)["node_name"] == "Essai"
+    with pytest.raises(ne.ExportError, match="Wrong passphrase"):
+        ne.describe(sealed, "une autre phrase longue")
+    target = tmp_path / "neuf"
+    done = ne.restore_node(sealed, PASSPHRASE, str(target / "config.yaml"), str(target / "var"))
+    assert "storage/repeater.db" in done["restored"]
+
+
+def test_two_padlocks_of_one_passphrase_differ_and_both_work(tmp_path):
+    config, storage = _node(tmp_path)
+    first, second = ne.make_padlock(PASSPHRASE), ne.make_padlock(PASSPHRASE)
+    assert first != second
+    for padlock in (first, second):
+        assert ne.describe(ne.export_node_with_padlock(config, storage, padlock), PASSPHRASE)["files"]
+
+
+def test_a_damaged_padlock_or_export_is_refused(tmp_path):
+    config, storage = _node(tmp_path)
+    for bad in (None, {}, {"salt": "zz", "public_key": "00"}, {"salt": "00" * 16, "public_key": "00" * 5}):
+        with pytest.raises(ne.ExportError):
+            ne.export_node_with_padlock(config, storage, bad)
+    sealed = bytearray(ne.export_node_with_padlock(config, storage, ne.make_padlock(PASSPHRASE)))
+    sealed[30] ^= 1  # inside the sealed key
+    with pytest.raises(ne.ExportError):
+        ne.describe(bytes(sealed), PASSPHRASE)
+    with pytest.raises(ne.ExportError, match="cut short"):
+        ne.decrypt(ne.MAGIC_PADLOCK + b"court", PASSPHRASE)
+    with pytest.raises(ne.ExportError, match="at least"):
+        ne.make_padlock("court")
+
+
+def test_the_nightly_export_is_due_once_a_day_from_its_hour():
+    import time as _time
+
+    day = _time.mktime((2026, 12, 1, 0, 0, 0, 0, 0, -1))
+    at = lambda h, m=0: day + h * 3600 + m * 60  # noqa: E731
+    assert nee.automatic_due(at(2, 59), 3, None) is False
+    assert nee.automatic_due(at(3, 0), 3, None) is True
+    assert nee.automatic_due(at(9), 3, at(3, 5)) is False  # already done today
+    assert nee.automatic_due(at(9), 3, at(3, 5) - 86400) is True  # yesterday's does not count
+    assert nee.automatic_due(at(1), 3, at(3, 5) - 86400) is False  # not yet today's hour
+    for off in (None, "3", True, 24, -1):
+        assert nee.automatic_due(at(12), off, None) is False
+
+
+def _endpoints(tmp_path, settings):
+    from types import SimpleNamespace
+
+    config_path, storage = _node(tmp_path, "auto")
+    api = SimpleNamespace(
+        config={"repeater": {"node_name": "Essai"}, "storage": {"storage_dir": storage}, "node_export": settings},
+        config_manager=SimpleNamespace(config_path=config_path, save_to_file=lambda: True),
+    )
+    return nee.NodeExportAPIEndpoints(api, start_scheduler=False), storage
+
+
+def test_the_automatic_export_writes_once_then_waits_for_tomorrow(tmp_path):
+    import time as _time
+
+    out = tmp_path / "partage"
+    out.mkdir()
+    ep, storage = _endpoints(tmp_path, {"directory": str(out), "padlock": ne.make_padlock(PASSPHRASE), "hour": 0})
+    now = _time.time()
+    name = ep.run_automatic(now)
+    assert name and (out / name).exists()
+    assert ne.describe((out / name).read_bytes(), PASSPHRASE)["node_name"] == "Essai"
+    assert ep.run_automatic(now + 60) is None
+    state = nee.read_state(storage)
+    assert state["last_name"] == name and state["last_error"] is None
+
+
+def test_a_share_that_is_down_is_noted_and_does_not_stop_anything(tmp_path):
+    import time as _time
+
+    ep, storage = _endpoints(tmp_path, {"directory": str(tmp_path / "absent"), "padlock": ne.make_padlock(PASSPHRASE), "hour": 0})
+    now = _time.time()
+    assert ep.run_automatic(now) is None
+    assert "does not exist" in nee.read_state(storage)["last_error"]
+    assert ep.run_automatic(now + 600) is None  # not hammered: one try an hour
+    assert nee.read_state(storage)["last_try"] == now
+
+
+def test_nothing_automatic_without_a_padlock_or_an_hour(tmp_path):
+    out = tmp_path / "partage"
+    out.mkdir()
+    ep, _storage = _endpoints(tmp_path, {"directory": str(out), "hour": 0})
+    assert ep.run_automatic() is None
+    ep, _storage = _endpoints(tmp_path / "b", {"directory": str(out), "padlock": ne.make_padlock(PASSPHRASE)})
+    assert ep.run_automatic() is None
+    assert list(out.iterdir()) == []
