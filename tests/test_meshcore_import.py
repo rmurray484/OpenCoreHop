@@ -43,6 +43,10 @@ class FakeNode:
         chunk, self._out = self._out[:size], self._out[size:]
         return chunk
 
+    def boot(self, banner):
+        self._out = banner.encode()
+        return self
+
     def close(self):
         self.closed = True
 
@@ -191,3 +195,21 @@ def test_the_repeater_takes_the_node_identity_and_the_old_key_is_set_aside(monke
     (backup,) = list((tmp_path / "identity-backups").iterdir())
     assert backup.read_text().strip() == (b"\x01" * 32).hex()
     assert oct(backup.stat().st_mode)[-3:] == "600"
+
+
+def test_older_firmware_without_get_role_is_told_apart_by_its_start_banner():
+    public, private = _keys()
+    fake = _room(public, private, **{"get role": "Unknown command"}).boot("ESP-ROM\r\nRoom ID: 6EB4AC9E\r\n")
+    assert _read(fake)["role"] == "room_server"
+    fake = _room(public, private, **{"get role": "Unknown command"}).boot("Repeater ID: 0ABCAFFB\r\n")
+    assert _read(fake)["role"] == "repeater"
+
+
+def test_without_role_or_banner_the_operator_chooses():
+    public, private = _keys()
+    fake = _room(public, private, **{"get role": "Unknown command"})
+    with pytest.raises(ValueError, match="Choose its kind"):
+        _read(fake)
+    fake = _room(public, private, **{"get role": "Unknown command"})
+    node = mi.read_node("/dev/ttyUSB9", open_port=lambda path: fake, boot_wait=0, role_hint="repeater")
+    assert node["role"] == "repeater"

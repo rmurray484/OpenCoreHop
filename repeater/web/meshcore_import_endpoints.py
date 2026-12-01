@@ -99,7 +99,36 @@ def _number(value: Optional[str]) -> Optional[float]:
         return None
 
 
-def read_node(port_path: str, open_port: Optional[Callable] = None, boot_wait: float = BOOT_WAIT_S) -> dict:
+def role_from_banner(banner: str) -> Optional[str]:
+    """What a node prints when it starts tells its kind: "Room ID: ..." or "Repeater ID: ..."."""
+    if "Room ID:" in banner:
+        return "room_server"
+    if "Repeater ID:" in banner:
+        return "repeater"
+    return None
+
+
+def read_banner(port, seconds: float) -> str:
+    """What the node prints while it starts (opening the port restarts most boards)."""
+    deadline = time.monotonic() + seconds
+    received = b""
+    while True:
+        chunk = port.read(512)
+        if chunk:
+            received += chunk
+        if time.monotonic() >= deadline and not chunk:
+            break
+        if len(received) > 65536:
+            break
+    return received.decode("utf-8", "replace")
+
+
+def read_node(
+    port_path: str,
+    open_port: Optional[Callable] = None,
+    boot_wait: float = BOOT_WAIT_S,
+    role_hint: Optional[str] = None,
+) -> dict:
     """Ask a plugged-in MeshCore node for its identity and settings.
 
     Returns what was read, private key included under ``_private_key`` (hex).
@@ -116,7 +145,7 @@ def read_node(port_path: str, open_port: Optional[Callable] = None, boot_wait: f
     except Exception as exc:  # noqa: BLE001 - told to the operator
         raise ValueError(f"The port could not be opened: {exc}") from None
     try:
-        time.sleep(boot_wait)
+        banner = read_banner(port, boot_wait)
         role = None
         for _attempt in range(3):
             role = ask(port, "get role")
@@ -128,6 +157,14 @@ def read_node(port_path: str, open_port: Optional[Callable] = None, boot_wait: f
                 "Nothing answered on this port. Only a MeshCore repeater or room server "
                 "has this console; a companion or a KISS modem does not."
             )
+        if role.lower().startswith("unknown"):
+            # Older firmware has no "get role": what it printed at start tells, or the operator does.
+            role = role_from_banner(banner) or role_hint
+            if role not in ROLES:
+                raise ValueError(
+                    "This node does not say whether it is a repeater or a room server. "
+                    "Choose its kind and read it again."
+                )
         if role not in ROLES:
             raise ValueError(f"This is a MeshCore '{role[:30]}': only a repeater or a room server can be taken over.")
         private_key = ask(port, "get prv.key") or ""
@@ -268,8 +305,11 @@ class MeshcoreImportAPIEndpoints:
         known = [port["device"] for port in self._candidate_ports()]
         if wanted not in known:
             return self._err("Choose one of the listed USB ports.", 400)
+        hint = body.get("role")
+        if hint is not None and hint not in ROLES:
+            return self._err("role must be repeater or room_server", 400)
         try:
-            node = read_node(wanted)
+            node = read_node(wanted, role_hint=hint)
         except ValueError as exc:
             return self._err(str(exc), 422)
         except Exception as exc:  # noqa: BLE001 - never the key, only the kind of failure

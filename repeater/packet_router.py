@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 import time
 
@@ -63,6 +64,42 @@ def _is_direct_intermediate_hop(packet) -> bool:
     return route in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT) and not _is_direct_final_hop(
         packet
     )
+
+
+def _as_delivered_by_our_own_relay(packet, local_hash_bytes):
+    """A copy of a direct packet as its destination would hear it after our relay, or None.
+
+    OpenCoreHop. A direct packet whose only remaining hop is this repeater would
+    normally be re-sent on the air with an empty path, for its destination to hear.
+    A companion or a room hosted on this very node never hears that transmission:
+    it lives in this process. Such an identity is therefore offered the packet as
+    it would arrive, path consumed. A sender has such a path when it learnt it while
+    this repeater's identity ran on a separate device.
+    """
+    if not local_hash_bytes:
+        return None
+    route = getattr(packet, "header", 0) & PH_ROUTE_MASK
+    if route not in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT):
+        return None
+    path = getattr(packet, "path", None)
+    try:
+        hash_size = packet.get_path_hash_size()
+    except Exception:
+        return None
+    if not path or hash_size < 1 or len(path) != hash_size:
+        return None  # no hop left (plain local delivery) or more than one relay to go
+    if bytes(path) != bytes(local_hash_bytes[:hash_size]):
+        return None
+    try:
+        from openhop_core.protocol.packet_utils import PathUtils
+
+        arrived = copy.copy(packet)
+        arrived.path = bytearray()
+        arrived.path_len = PathUtils.encode_path_len(hash_size, 0)
+        return arrived
+    except Exception as e:
+        logger.debug("Could not build the last-relay copy: %s", e)
+        return None
 
 
 def _unwrap_multipart_ack(packet):
@@ -377,6 +414,18 @@ class PacketRouter:
         helper_handlers = getattr(helper, "handlers", {}) if helper else {}
         has_companion = dest_hash is not None and dest_hash in companion_bridges
         has_local_identity = dest_hash is not None and dest_hash in helper_handlers
+
+        # OpenCoreHop: when this repeater is the packet's last relay and the
+        # destination is hosted here, hand it over as it would arrive after the
+        # relay. Decryption still decides: a remote node that merely shares the
+        # one-byte hash does not authenticate, and the packet is relayed as usual.
+        if has_companion or has_local_identity:
+            engine = getattr(self.daemon, "repeater_handler", None)
+            arrived = _as_delivered_by_our_own_relay(
+                packet, getattr(engine, "local_hash_bytes", None)
+            )
+            if arrived is not None:
+                packet = arrived
 
         consumed = False
         if has_companion:
