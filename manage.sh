@@ -814,6 +814,8 @@ install_repeater() {
     echo "65"; echo "# Setting permissions..."
     # Venv stays root-owned (pip runs as root); service user only needs read+execute
     chown -R "$SERVICE_USER:$SERVICE_USER" "$CONFIG_DIR" "$LOG_DIR" "$DATA_DIR"
+    # OpenCoreHop: config.yaml holds private keys and passwords; no access for other accounts.
+    chmod o-rwx "$CONFIG_DIR/config.yaml" "$CONFIG_DIR/config.yaml.backup" 2>/dev/null || true
     chmod 750 "$CONFIG_DIR" "$LOG_DIR" "$DATA_DIR"
     # Ensure manage.sh and support files in INSTALL_DIR are accessible
     chown root:root "$INSTALL_DIR"
@@ -1388,6 +1390,8 @@ upgrade_repeater() {
 
     echo "[7/9] Fixing permissions and helper files..."
     chown -R "$SERVICE_USER:$SERVICE_USER" "$CONFIG_DIR" "$LOG_DIR" "$DATA_DIR" 2>/dev/null || true
+    # OpenCoreHop: config.yaml holds private keys and passwords; no access for other accounts.
+    chmod o-rwx "$CONFIG_DIR/config.yaml" "$CONFIG_DIR/config.yaml.backup" 2>/dev/null || true
     chown root:root "$INSTALL_DIR" 2>/dev/null || true
     chmod 755 "$INSTALL_DIR" 2>/dev/null || true
     chmod 750 "$CONFIG_DIR" "$LOG_DIR" 2>/dev/null || true

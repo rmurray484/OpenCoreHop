@@ -206,6 +206,19 @@ sys.exit(1)
             logger.info("Plugin-manager unit installed or refreshed")
         else:
             logger.info("Plugin-manager unit already matches packaged version")
+            # OpenCoreHop: nothing to provision when the unit is current and
+            # enabled; systemd starts it at boot. Asked without sudo, so a
+            # service account with no sudo rights is not reported to root at
+            # every start ("a password is required").
+            if sudo_cmd:
+                enabled = subprocess.run(  # nosec B603
+                    ["/bin/systemctl", "is-enabled", "--quiet", "openhop-plugin-manager"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if enabled.returncode == 0:
+                    return True, "Plugin-manager service is installed and enabled"
 
         subprocess.run(  # nosec B603
             sudo_cmd + enable_cmd,

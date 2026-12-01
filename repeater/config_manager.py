@@ -577,6 +577,8 @@ class ConfigManager:
 
     def _persist_config(self, config: dict, *, normalize_modem: bool = True) -> bool:
         """Write a private candidate; the atomic replace is the commit point."""
+        from repeater.config import config_for_disk, private_config_mode
+
         temporary_path = None
         try:
             if normalize_modem:
@@ -594,7 +596,7 @@ class ConfigManager:
             ) as f:
                 temporary_path = f.name
                 yaml.safe_dump(
-                    config,
+                    config_for_disk(config),
                     f,
                     default_flow_style=False,
                     indent=2,
@@ -624,7 +626,7 @@ class ConfigManager:
                     current = os.fstat(f.fileno())
                     if (current.st_uid, current.st_gid) != (previous.st_uid, previous.st_gid):
                         os.fchown(f.fileno(), previous.st_uid, previous.st_gid)
-                    os.fchmod(f.fileno(), stat.S_IMODE(previous.st_mode))
+                    os.fchmod(f.fileno(), private_config_mode(stat.S_IMODE(previous.st_mode)))
                     # Ownership and chmod can clear ACL masks/security attributes.
                     # Apply original xattrs last, before fsync and the commit point;
                     # any unreadable/unwritable attribute aborts the replacement.
