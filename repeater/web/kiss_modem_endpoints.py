@@ -196,6 +196,127 @@ def modem_summary(radio, facts_cache: _ModemFactsCache = _modem_facts) -> Option
     }
 
 
+# -- how the modem is doing ------------------------------------------------------
+#
+# A handful of one-millisecond questions (temperature of the chip, supply
+# voltage, counters, power), asked at most once every VITALS_TTL seconds however
+# many screens are open, each with a short wait. The first one left unanswered
+# ends the round: a modem that is busy or restarting is not asked five more things.
+
+VITALS_TTL = 10.0
+VITALS_TIMEOUT = 1.0
+_HW_GET_MCU_TEMP = 0x14
+_HW_RESP_MCU_TEMP = 0x94
+_HW_RESP_ERROR = 0xF1
+# What a lithium cell or a USB-fed battery input can plausibly read; outside
+# this the pin is floating (no battery fitted) and the figure means nothing.
+_SUPPLY_MV_RANGE = (2500, 6000)
+
+
+class _Unanswered(Exception):
+    """The modem did not answer; stop asking for this round."""
+
+
+def _mcu_temperature(radio) -> Optional[float]:
+    sender = getattr(radio, "_send_command", None)
+    if not callable(sender):
+        return None
+    resp = sender(_HW_GET_MCU_TEMP, timeout=VITALS_TIMEOUT)
+    if not resp:
+        raise _Unanswered()
+    if resp[0] == _HW_RESP_MCU_TEMP and len(resp[1]) >= 2:
+        tenths = int.from_bytes(bytes(resp[1][:2]), "little", signed=True)
+        # ESP32 reports nonsense until its sensor has settled.
+        return tenths / 10.0 if -40 <= tenths / 10.0 <= 125 else None
+    return None  # an error reply: this board has no such sensor
+
+
+def _asked(radio, name: str):
+    reader = getattr(radio, name, None)
+    if not callable(reader):
+        return None
+    value = reader(timeout=VITALS_TIMEOUT)
+    if value is None:
+        raise _Unanswered()
+    return value
+
+
+def read_vitals(radio, clock: Callable[[], float] = time.time) -> Optional[dict]:
+    """What the running KISS modem says about itself; None when there is none."""
+    if radio is None or not callable(getattr(radio, "get_device_name", None)):
+        return None
+    vitals: Dict[str, Any] = {
+        "connected": bool(getattr(radio, "is_connected", False)),
+        "read_at": clock(),
+        "complete": False,
+        "temperature_c": None,
+        "supply_mv": None,
+        "tx_power_dbm": None,
+        "noise_floor_dbm": None,
+        "received": None,
+        "sent": None,
+        "receive_errors": None,
+    }
+    applied = getattr(radio, "applied_hardware_config", None)
+    applied = applied if isinstance(applied, dict) else {}
+    vitals["settings"] = {
+        "rx_boosted_gain": applied.get("rx_boosted_gain"),
+        "fem_rx_gain": applied.get("fem_rx_gain"),
+        "fem_tx_gain": applied.get("fem_tx_gain"),
+        "agc_reset_interval_seconds": applied.get("agc_reset_interval_seconds"),
+    }
+    if not vitals["connected"]:
+        return vitals
+    try:
+        stats = _asked(radio, "get_modem_stats")
+        if isinstance(stats, dict):
+            vitals["received"] = stats.get("rx")
+            vitals["sent"] = stats.get("tx")
+            vitals["receive_errors"] = stats.get("errors")
+        vitals["temperature_c"] = _mcu_temperature(radio)
+        vitals["tx_power_dbm"] = _asked(radio, "get_tx_power")
+        vitals["noise_floor_dbm"] = _asked(radio, "get_noise_floor")
+        vitals["complete"] = True
+        # Last, and optional: a board without a battery input answers with an
+        # error, which the library reports the same way as no answer at all.
+        reader = getattr(radio, "get_battery", None)
+        supply = reader(timeout=VITALS_TIMEOUT) if callable(reader) else None
+        if isinstance(supply, int) and _SUPPLY_MV_RANGE[0] <= supply <= _SUPPLY_MV_RANGE[1]:
+            vitals["supply_mv"] = supply
+    except _Unanswered:
+        logger.debug("Modem left a question unanswered; vitals round ended early")
+    except Exception as exc:  # noqa: BLE001 - a modem being restarted or flashed
+        logger.debug("Modem vitals unavailable: %s", exc)
+    return vitals
+
+
+class _VitalsCache:
+    def __init__(self, ttl: float = VITALS_TTL, clock: Callable[[], float] = time.monotonic):
+        self._ttl = ttl
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._at = None
+        self._key = None
+        self._value: Optional[dict] = None
+
+    def get(self, radio, reader: Callable[[Any], Optional[dict]] = read_vitals) -> Optional[dict]:
+        # One reader at a time: screens that ask together share one round.
+        with self._lock:
+            now = self._clock()
+            if self._key == id(radio) and self._at is not None and now - self._at < self._ttl:
+                return self._value
+            self._value = reader(radio)
+            self._key = id(radio)
+            self._at = self._clock()
+            return self._value
+
+    def forget(self) -> None:
+        with self._lock:
+            self._at = None
+
+
+_vitals = _VitalsCache()
+
 _flash_state = kiss_flash.FlashState()
 
 
@@ -310,6 +431,18 @@ class KissModemAPIEndpoints:
         if cherrypy.request.method != "GET":
             raise cherrypy.HTTPError(405, "Method Not Allowed")
         return {"success": True, **self.build_status()}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def vitals(self, **kwargs):
+        """Temperature, supply, counters and settings of the running modem."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        if cherrypy.request.method != "GET":
+            raise cherrypy.HTTPError(405, "Method Not Allowed")
+        if _flash_state.snapshot()["state"] != "idle":
+            return {"success": True, "modem": None, "reason": "The modem is being flashed."}
+        return {"success": True, "modem": _vitals.get(self._radio())}
 
     @cherrypy.expose
     @cherrypy.tools.json_out()

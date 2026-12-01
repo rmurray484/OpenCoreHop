@@ -160,3 +160,119 @@ def test_vendor_build_unknown_on_short_or_wrong_reply():
         raise RuntimeError("serial gone")
 
     assert km.read_vendor_build(SimpleNamespace(_send_command=broken)) is None
+
+
+# -- vitals: what the modem says about itself -----------------------------------
+
+
+class _VitalsRadio:
+    is_connected = True
+
+    def __init__(self, answers=None, silent_after=None):
+        self.answers = {"stats": {"rx": 12, "tx": 7, "errors": 1}, "battery": 4130, "tx_power": 22,
+                        "noise_floor": -119, "temp": (0x94, (412).to_bytes(2, "little", signed=True))}
+        self.answers.update(answers or {})
+        self.silent_after = silent_after
+        self.asked = []
+        self.applied_hardware_config = {"rx_boosted_gain": True, "agc_reset_interval_seconds": 32}
+
+    def _answer(self, name, timeout):
+        self.asked.append((name, timeout))
+        if self.silent_after is not None and len(self.asked) > self.silent_after:
+            return None
+        return self.answers[name]
+
+    def get_device_name(self):
+        return "Heltec V3"
+
+    def get_modem_stats(self, timeout=None):
+        return self._answer("stats", timeout)
+
+    def get_battery(self, timeout=None):
+        return self._answer("battery", timeout)
+
+    def get_tx_power(self, timeout=None):
+        return self._answer("tx_power", timeout)
+
+    def get_noise_floor(self, timeout=None):
+        return self._answer("noise_floor", timeout)
+
+    def _send_command(self, sub_cmd, data=b"", timeout=5.0):
+        assert sub_cmd == 0x14
+        return self._answer("temp", timeout)
+
+
+def test_vitals_reads_everything_with_short_waits():
+    from repeater.web.kiss_modem_endpoints import VITALS_TIMEOUT, read_vitals
+
+    radio = _VitalsRadio()
+    v = read_vitals(radio, clock=lambda: 1000.0)
+    assert v["complete"] is True and v["connected"] is True and v["read_at"] == 1000.0
+    assert (v["received"], v["sent"], v["receive_errors"]) == (12, 7, 1)
+    assert v["temperature_c"] == 41.2 and v["supply_mv"] == 4130
+    assert v["tx_power_dbm"] == 22 and v["noise_floor_dbm"] == -119
+    assert v["settings"]["rx_boosted_gain"] is True and v["settings"]["fem_rx_gain"] is None
+    assert len(radio.asked) == 5 and all(t == VITALS_TIMEOUT for _, t in radio.asked)
+
+
+def test_vitals_stops_at_the_first_unanswered_question():
+    from repeater.web.kiss_modem_endpoints import read_vitals
+
+    radio = _VitalsRadio(silent_after=1)
+    v = read_vitals(radio)
+    assert v["complete"] is False
+    assert v["received"] == 12 and v["temperature_c"] is None and v["tx_power_dbm"] is None
+    assert len(radio.asked) == 2  # the one that went unanswered was the last
+
+
+def test_vitals_without_a_battery_input_are_still_complete():
+    from repeater.web.kiss_modem_endpoints import read_vitals
+
+    v = read_vitals(_VitalsRadio({"battery": None}))
+    assert v["complete"] is True and v["supply_mv"] is None and v["noise_floor_dbm"] == -119
+
+
+def test_vitals_drops_figures_that_mean_nothing():
+    from repeater.web.kiss_modem_endpoints import read_vitals
+
+    floating = read_vitals(_VitalsRadio({"battery": 310}))
+    assert floating["supply_mv"] is None and floating["complete"] is True
+    no_sensor = read_vitals(_VitalsRadio({"temp": (0xF1, bytes([3]))}))
+    assert no_sensor["temperature_c"] is None and no_sensor["complete"] is True
+    absurd = read_vitals(_VitalsRadio({"temp": (0x94, (9000).to_bytes(2, "little", signed=True))}))
+    assert absurd["temperature_c"] is None
+
+
+def test_vitals_of_a_disconnected_or_absent_modem_asks_nothing():
+    from repeater.web.kiss_modem_endpoints import read_vitals
+
+    assert read_vitals(None) is None
+    assert read_vitals(object()) is None
+    radio = _VitalsRadio()
+    radio.is_connected = False
+    v = read_vitals(radio)
+    assert v["connected"] is False and radio.asked == []
+
+
+def test_vitals_are_shared_between_screens_for_a_few_seconds():
+    from repeater.web.kiss_modem_endpoints import _VitalsCache
+
+    now = [0.0]
+    rounds = []
+
+    def reader(radio):
+        rounds.append(radio)
+        return {"n": len(rounds)}
+
+    cache = _VitalsCache(ttl=10.0, clock=lambda: now[0])
+    radio = object()
+    assert cache.get(radio, reader) == {"n": 1}
+    now[0] = 9.0
+    assert cache.get(radio, reader) == {"n": 1}
+    now[0] = 10.5
+    assert cache.get(radio, reader) == {"n": 2}
+    assert cache.get(object(), reader) == {"n": 3}  # another modem is never served the old one's figures
+    cache.forget()
+    assert cache.get(radio, reader) == {"n": 4}
+    cache.forget()
+    assert cache.get(radio, reader) == {"n": 5}
