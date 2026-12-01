@@ -445,6 +445,17 @@ class ConfigManager:
                     else:
                         return False
 
+            # A radio that can change its preamble while running gets the new one
+            # now; the others take it at the next start.
+            preamble = (self.config.get("radio") or {}).get("preamble_length")
+            if (
+                preamble is not None
+                and hasattr(radio, "set_preamble_length")
+                and getattr(radio, "preamble_length", None) != preamble
+                and radio.set_preamble_length(int(preamble)) is False
+            ):
+                return False
+
             self._sync_repeater_handler_radio_config(radio_cfg)
             self._refresh_airtime_radio_params(default_radio_applied=True)
             logger.info("Applied live radio configuration to running daemon")

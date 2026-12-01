@@ -5121,7 +5121,8 @@ class APIEndpoints:
 
             # Update frequency (in Hz)
             if "frequency" in data:
-                freq = float(data["frequency"])
+                # Whole hertz: a browser's MHz times 1e6 is not always one.
+                freq = int(round(float(data["frequency"])))
                 if freq < 100_000_000 or freq > 1_000_000_000:
                     return self._error("Frequency must be 100-1000 MHz")
                 _set_radio_param("frequency", freq)
@@ -5153,6 +5154,17 @@ class APIEndpoints:
                     return self._error("Coding rate must be 5-8 (for 4/5 to 4/8)")
                 _set_radio_param("coding_rate", cr)
                 applied.append(f"cr=4/{cr}")
+
+            # Update preamble length (symbols)
+            if "preamble_length" in data:
+                try:
+                    preamble = int(data["preamble_length"])
+                except (TypeError, ValueError):
+                    return self._error("Preamble length must be 1-255 symbols")
+                if preamble < 1 or preamble > 255:
+                    return self._error("Preamble length must be 1-255 symbols")
+                _set_radio_param("preamble_length", preamble)
+                applied.append(f"preamble={preamble}")
 
             # Update TX delay factor
             if "tx_delay_factor" in data:
@@ -8310,18 +8322,28 @@ class APIEndpoints:
         # Find by name first
         if room_name:
             identities = identity_manager.get_identities_by_type("room_server")
-            for name, identity, config in identities:
-                if name == room_name:
-                    hash_byte = identity.get_public_key()[0]
-                    room_server = text_helper.room_servers.get(hash_byte)
-                    if room_server:
-                        return {
-                            "room_server": room_server,
-                            "name": name,
-                            "hash": hash_byte,
-                            "identity": identity,
-                            "config": config,
-                        }
+            # By identity name first, then by the name the room shows on the mesh
+            # (settings.node_name), which is the one people know it by.
+            def _shown_name(config):
+                settings = config.get("settings") if isinstance(config, dict) else None
+                return settings.get("node_name") if isinstance(settings, dict) else None
+
+            for matches in (
+                lambda name, config: name == room_name,
+                lambda name, config: _shown_name(config) == room_name,
+            ):
+                for name, identity, config in identities:
+                    if matches(name, config):
+                        hash_byte = identity.get_public_key()[0]
+                        room_server = text_helper.room_servers.get(hash_byte)
+                        if room_server:
+                            return {
+                                "room_server": room_server,
+                                "name": name,
+                                "hash": hash_byte,
+                                "identity": identity,
+                                "config": config,
+                            }
             raise Exception(f"Room '{room_name}' not found")
 
         # Find by hash

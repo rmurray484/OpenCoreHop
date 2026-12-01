@@ -1,0 +1,1 @@
+import{t as e}from"./dataService-BwLHNSAQ.js";export{e as useDataService};
