@@ -47,6 +47,7 @@ from .companion_endpoints import CompanionAPIEndpoints
 from .plugin_endpoints import PluginAPIEndpoints
 from .update_endpoints import UpdateAPIEndpoints
 from .kiss_modem_endpoints import KissModemAPIEndpoints
+from .meshcore_import_endpoints import MeshcoreImportAPIEndpoints
 from .ntp_endpoints import NtpAPIEndpoints
 from .os_update_endpoints import OsUpdateAPIEndpoints
 
@@ -282,6 +283,8 @@ class APIEndpoints:
         self.os_update = OsUpdateAPIEndpoints()
         # OpenCoreHop: nested object for /api/ntp/* routes (NTP servers of the machine)
         self.ntp = NtpAPIEndpoints()
+        # OpenCoreHop: nested object for /api/meshcore_import/* (take over a MeshCore node by USB)
+        self.meshcore_import = MeshcoreImportAPIEndpoints(self)
 
         # OpenCoreHop: nested object for /api/kiss_modem/* routes (modem inventory)
         self.kiss_modem = KissModemAPIEndpoints(self.config_manager, self.config)
