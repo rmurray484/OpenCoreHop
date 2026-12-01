@@ -133,3 +133,45 @@ def test_endpoint_returns_samples_noise_floor_and_survives_a_bad_since():
     assert body["samples"] and body["running"] is True
     newest = body["samples"][-1][0]
     assert all(t > newest for t, _ in endpoints.live(since=str(newest))["samples"])
+
+
+def test_live_answers_carry_two_minutes_at_most_and_the_hour_is_kept():
+    now = [10_000.0]
+    monitor = SignalMonitor(lambda: None, rate=5, clock=lambda: now[0])
+    for i in range(3000):  # ten minutes of readings, 5 a second
+        monitor._samples.append((round(9_400.0 + i * 0.2, 3), -119))
+    live = monitor.since()
+    assert len(live) == 599 and live[0][0] == 9880.2  # only what is newer than 120 s
+    assert monitor.since(9_999.5) == [[9999.6, -119], [9999.8, -119]]
+    assert monitor.hour()["readings"] == 3000
+
+
+def test_the_hour_keeps_the_strongest_reading_of_each_second_and_counts_levels():
+    now = [7_200.0 + 59 * 60 + 30]  # minute 59 of the window is the current one
+    monitor = SignalMonitor(lambda: None, rate=5, clock=lambda: now[0])
+    base = (int(now[0] // 60)) * 60
+    monitor._samples.extend([(base + 3.0, -119), (base + 3.2, -64), (base + 3.4, -118), (base + 10.0, -120)])
+    monitor._samples.append((base - 60 * 5 + 1.0, -100))  # five minutes earlier
+    monitor._samples.appendleft((base - 3600 * 2, -50))  # older than the hour: ignored
+    hour = monitor.hour()
+    assert len(hour["minutes"]) == 60 and all(len(row) == 60 for row in hour["minutes"])
+    assert hour["minutes"][59][3] == -64 and hour["minutes"][59][10] == -120
+    assert hour["minutes"][59][4] is None
+    assert hour["minutes"][54][1] == -100
+    assert hour["first_minute"] == base - 59 * 60
+    assert hour["levels"] == [[-120, 1], [-119, 1], [-118, 1], [-100, 1], [-64, 1]]
+    assert hour["readings"] == 5 and hour["watched_seconds"] == 1
+
+
+def test_asking_for_the_hour_does_not_start_the_sampler():
+    radio = FakeRadio([-110])
+
+    class Api:
+        config_manager = type("M", (), {"default_physical_radio": staticmethod(lambda: radio)})()
+        daemon_instance = None
+
+    endpoints = SignalAPIEndpoints(Api(), SignalMonitor(lambda: radio, rate=20))
+    body = endpoints.hour()
+    assert body["supported"] is True and body["readings"] == 0
+    time.sleep(0.15)
+    assert radio.calls == 0 and endpoints.monitor.state()["running"] is False

@@ -317,6 +317,72 @@ class _VitalsCache:
 
 _vitals = _VitalsCache()
 
+
+class VitalsRecorder:
+    """Keeps a day of the modem's temperature and damaged-packet count, in memory.
+
+    One vitals round every RECORD_EVERY seconds, whether or not a screen is
+    open, so that the picture of the day exists when someone looks. Nothing is
+    written to disk; a restart starts the day again.
+    """
+
+    RECORD_EVERY = 300.0
+    KEEP = 288  # a day at one point every five minutes
+
+    def __init__(
+        self,
+        radio_getter: Callable[[], Any],
+        cache: _VitalsCache = _vitals,
+        busy: Optional[Callable[[], bool]] = None,
+        clock: Callable[[], float] = time.time,
+    ):
+        self._radio_getter = radio_getter
+        self._cache = cache
+        self._busy = busy or (lambda: _flash_state.snapshot()["state"] != "idle")
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._points: List[list] = []
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def record_once(self) -> bool:
+        if self._busy():
+            return False
+        try:
+            vitals = self._cache.get(self._radio_getter())
+        except Exception as exc:  # noqa: BLE001 - no radio yet, or one being restarted
+            logger.debug("Vitals not recorded: %s", exc)
+            return False
+        if not vitals or not vitals.get("complete"):
+            return False
+        point = [round(self._clock()), vitals.get("temperature_c"), vitals.get("receive_errors"), vitals.get("received")]
+        with self._lock:
+            self._points.append(point)
+            del self._points[: -self.KEEP]
+        return True
+
+    def history(self) -> List[list]:
+        with self._lock:
+            return [list(p) for p in self._points]
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, name="modem-vitals", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _run(self) -> None:
+        # Let the radio finish starting before the first round.
+        if self._stop.wait(45.0):
+            return
+        while not self._stop.is_set():
+            self.record_once()
+            self._stop.wait(self.RECORD_EVERY)
+
+
 _flash_state = kiss_flash.FlashState()
 
 
@@ -343,6 +409,7 @@ class KissModemAPIEndpoints:
         self.config_manager = config_manager
         self.config = config if isinstance(config, dict) else {}
         self._flashing_modem: Optional[dict] = None
+        self.recorder = VitalsRecorder(self._radio)
 
     def _radio(self):
         reader = getattr(self.config_manager, "default_physical_radio", None)
@@ -443,6 +510,18 @@ class KissModemAPIEndpoints:
         if _flash_state.snapshot()["state"] != "idle":
             return {"success": True, "modem": None, "reason": "The modem is being flashed."}
         return {"success": True, "modem": _vitals.get(self._radio())}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def vitals_history(self, **kwargs):
+        """A day of [time, chip temperature, damaged packets so far, received so far]."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        return {
+            "success": True,
+            "every_seconds": VitalsRecorder.RECORD_EVERY,
+            "points": self.recorder.history(),
+        }
 
     @cherrypy.expose
     @cherrypy.tools.json_out()

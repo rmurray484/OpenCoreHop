@@ -297,6 +297,8 @@ class APIEndpoints:
 
         # OpenCoreHop: nested object for /api/kiss_modem/* routes (modem inventory)
         self.kiss_modem = KissModemAPIEndpoints(self.config_manager, self.config)
+        # A day of the modem's temperature and damaged packets, kept in memory.
+        self.kiss_modem.recorder.start()
 
         # Create nested plugins object for /api/plugins/* routes
         self.plugins = PluginAPIEndpoints(self.config, self._config_path)

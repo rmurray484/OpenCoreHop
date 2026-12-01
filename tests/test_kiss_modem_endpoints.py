@@ -276,3 +276,47 @@ def test_vitals_are_shared_between_screens_for_a_few_seconds():
     assert cache.get(radio, reader) == {"n": 4}
     cache.forget()
     assert cache.get(radio, reader) == {"n": 5}
+
+
+def test_recorder_keeps_complete_rounds_only_and_a_day_at_most():
+    from repeater.web.kiss_modem_endpoints import VitalsRecorder, _VitalsCache
+
+    now = [1000.0]
+    answers = [{"complete": True, "temperature_c": 40.5, "receive_errors": 2, "received": 30},
+               {"complete": False, "temperature_c": None},
+               None]
+
+    class Cache:
+        def get(self, radio):
+            return answers.pop(0) if answers else {"complete": True, "temperature_c": 41.0, "receive_errors": 3, "received": 31}
+
+    recorder = VitalsRecorder(lambda: object(), cache=Cache(), busy=lambda: False, clock=lambda: now[0])
+    assert recorder.record_once() is True
+    assert recorder.record_once() is False and recorder.record_once() is False
+    assert recorder.history() == [[1000, 40.5, 2, 30]]
+    for i in range(400):
+        now[0] += 300
+        recorder.record_once()
+    history = recorder.history()
+    assert len(history) == VitalsRecorder.KEEP and history[-1] == [round(now[0]), 41.0, 3, 31]
+    history[0][1] = "changed"
+    assert recorder.history()[0][1] != "changed"
+
+
+def test_recorder_asks_nothing_while_the_modem_is_being_flashed_or_absent():
+    from repeater.web.kiss_modem_endpoints import VitalsRecorder
+
+    asked = []
+
+    class Cache:
+        def get(self, radio):
+            asked.append(radio)
+            return {"complete": True}
+
+    assert VitalsRecorder(lambda: object(), cache=Cache(), busy=lambda: True).record_once() is False
+    assert asked == []
+
+    def no_radio():
+        raise RuntimeError("not started")
+
+    assert VitalsRecorder(no_radio, cache=Cache(), busy=lambda: False).record_once() is False

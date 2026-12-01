@@ -1,6 +1,8 @@
 """The signal on the channel, as it is right now (OpenCoreHop).
 
     GET /api/signal/live?since=<unix seconds>   the samples taken after `since`
+    GET /api/signal/hour                        the last hour, second by second, and how
+                                                long the channel spent at each level
 
 A KISS modem answers "what is the signal level at this instant" in a
 millisecond. Asked a few times a second, the answers draw the channel like an
@@ -24,7 +26,10 @@ import cherrypy
 logger = logging.getLogger("SignalMonitor")
 
 SAMPLES_PER_SECOND = 5.0
-KEEP_SECONDS = 120.0
+KEEP_SECONDS = 3600.0
+# What one `live` answer may carry: a screen that just opened draws its minute,
+# it does not download the hour.
+LIVE_WINDOW_SECONDS = 120.0
 IDLE_STOP_SECONDS = 12.0
 READ_TIMEOUT_SECONDS = 0.4
 BACKOFF_SECONDS = 3.0
@@ -78,7 +83,46 @@ class SignalMonitor:
 
     def since(self, after: float = 0.0) -> list:
         with self._lock:
-            return [[t, v] for t, v in self._samples if t > after]
+            floor = max(after, self._clock() - LIVE_WINDOW_SECONDS)
+            out = []
+            for t, v in reversed(self._samples):
+                if t <= floor:
+                    break
+                out.append([t, v])
+            out.reverse()
+            return out
+
+    def hour(self) -> dict:
+        """The kept hour, for a picture rather than a trace.
+
+        `minutes`: one row a minute, oldest first, each 60 levels (the strongest
+        reading of each second, so a short packet is not averaged away; None
+        where nothing was read, because nobody was watching).
+        `levels`: how many readings fell on each dBm value.
+        """
+        with self._lock:
+            samples = list(self._samples)
+            now = self._clock()
+        first_minute = int(now // 60) - 59
+        rows = [[None] * 60 for _ in range(60)]
+        levels: dict = {}
+        used = 0
+        for t, v in samples:
+            row = int(t // 60) - first_minute
+            if not 0 <= row < 60:
+                continue
+            second = int(t) % 60
+            if rows[row][second] is None or v > rows[row][second]:
+                rows[row][second] = v
+            levels[v] = levels.get(v, 0) + 1
+            used += 1
+        return {
+            "first_minute": first_minute * 60,
+            "minutes": rows,
+            "levels": [[level, levels[level]] for level in sorted(levels)],
+            "readings": used,
+            "watched_seconds": round(used * self.period),
+        }
 
     def state(self) -> dict:
         with self._lock:
@@ -189,4 +233,19 @@ class SignalAPIEndpoints:
             "samples": self.monitor.since(after),
             "noise_floor_dbm": self._noise_floor(),
             **self.monitor.state(),
+        }
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def hour(self, **kwargs):
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        if not self.monitor.supported():
+            return {"success": True, "supported": False}
+        # Reading the hour does not start the sampler: only the live trace does.
+        return {
+            "success": True,
+            "supported": True,
+            "noise_floor_dbm": self._noise_floor(),
+            **self.monitor.hour(),
         }
