@@ -84,3 +84,51 @@ def test_command_uses_sudo_only_when_not_root(monkeypatch):
     assert osu._command("check") == [osu.SUDO, "-n", osu.HELPER, "check"]
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     assert osu._command("check") == [osu.HELPER, "check"]
+
+
+APT_LIST = """Listing...
+libc6/stable 2.41-12+deb13u5 arm64 [upgradable from: 2.41-12+deb13u4]
+rpi-eeprom/stable 28.39-1 all [upgradable from: 28.38-1]
+N: There is 1 additional version. Please use the '-a' switch to see it
+"""
+
+
+def test_the_lists_on_disk_are_read_without_the_helper():
+    assert osu.parse_apt_list(APT_LIST) == [
+        {"name": "libc6", "installed": "2.41-12+deb13u4", "candidate": "2.41-12+deb13u5"},
+        {"name": "rpi-eeprom", "installed": "28.38-1", "candidate": "28.39-1"},
+    ]
+    assert osu.parse_apt_list("Listing...\n") == []
+
+
+def test_a_peek_fills_the_summary_and_is_not_repeated_too_soon():
+    state = osu._OsUpdateState()
+    assert state.summary()["known"] is False
+    now = time.time()
+    assert state.peek_due(now) is True
+    assert state.peek_due(now) is False  # one at a time
+    state.peeked([{"name": "libc6", "installed": "1", "candidate": "2"}], True)
+    summary = state.summary()
+    assert (summary["pending"], summary["reboot_required"], summary["known"]) == (1, True, True)
+    assert state.peek_due(now + 60) is False
+    assert state.peek_due(now + osu.PEEK_INTERVAL_S + 60) is True
+
+
+def test_a_peek_that_failed_keeps_what_was_known_and_is_tried_again():
+    state = osu._OsUpdateState()
+    state.peek_due(time.time())
+    state.peeked([{"name": "a", "installed": "1", "candidate": "2"}], False)
+    state.last_peek -= osu.PEEK_INTERVAL_S + 1
+    assert state.peek_due(time.time()) is True
+    state.peeked(None, False)
+    assert state.summary()["pending"] == 1
+    assert state.peeking is False
+
+
+def test_a_peek_never_overwrites_a_running_check_or_install():
+    state = osu._OsUpdateState()
+    state.peek_due(time.time())
+    assert state.begin("installing") is True
+    state.peeked([{"name": "old", "installed": "1", "candidate": "2"}], False)
+    assert state.packages == []
+    assert state.peek_due(time.time()) is False  # not while the helper works

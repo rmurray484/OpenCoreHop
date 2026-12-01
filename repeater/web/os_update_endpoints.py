@@ -29,6 +29,11 @@ SUDO = "/usr/bin/sudo"
 MAX_LOG_LINES = 400
 CHECK_TIMEOUT_S = 300
 INSTALL_TIMEOUT_S = 3600
+# What is pending is read from the package lists already on disk, without root
+# and without the network, so the menu can show it before anyone asks for a check.
+PEEK_INTERVAL_S = 6 * 3600
+PEEK_TIMEOUT_S = 120
+REBOOT_FLAGS = ("/run/reboot-required", "/run/opencorehop-reboot-suggested")
 
 
 class _OsUpdateState:
@@ -39,8 +44,40 @@ class _OsUpdateState:
         self.reboot_required = False
         self.last_check: Optional[float] = None
         self.last_install: Optional[float] = None
+        self.last_peek: Optional[float] = None
+        self.peeking = False
         self.error: Optional[str] = None
         self.log: List[str] = []
+
+    def summary(self) -> dict:
+        with self._lock:
+            return {
+                "available": helper_available(),
+                "state": self.state,
+                "pending": len(self.packages),
+                "reboot_required": self.reboot_required,
+                "known": self.last_peek is not None or self.last_check is not None,
+            }
+
+    def peek_due(self, now: float) -> bool:
+        """Claim the next look at the lists on disk, when one is due."""
+        with self._lock:
+            if self.peeking or self.state != "idle":
+                return False
+            latest = max(self.last_peek or 0, self.last_check or 0)
+            if latest and now - latest < PEEK_INTERVAL_S:
+                return False
+            self.peeking = True
+            return True
+
+    def peeked(self, packages: Optional[List[dict]], reboot: bool) -> None:
+        with self._lock:
+            self.peeking = False
+            # A check or an install started meanwhile knows better.
+            if self.state == "idle" and packages is not None:
+                self.packages = packages
+                self.reboot_required = reboot
+                self.last_peek = time.time()
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -53,6 +90,7 @@ class _OsUpdateState:
                 "reboot_required": self.reboot_required,
                 "last_check": self.last_check,
                 "last_install": self.last_install,
+                "last_peek": self.last_peek,
                 "error": self.error,
                 "log": list(self.log[-80:]),
             }
@@ -178,6 +216,50 @@ def _run(action: str, timeout: int) -> None:
         _state.append(f"[OpenCoreHop] {error}")
 
 
+def parse_apt_list(text: str) -> List[dict]:
+    """Read ``apt list --upgradable``: "name/suite version arch [upgradable from: old]"."""
+    packages: List[dict] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or "/" not in parts[0] or "upgradable from:" not in line:
+            continue
+        packages.append(
+            {
+                "name": parts[0].split("/", 1)[0],
+                "installed": parts[-1].rstrip("]"),
+                "candidate": parts[1],
+            }
+        )
+    return packages
+
+
+def _peek() -> None:
+    packages: Optional[List[dict]] = None
+    try:
+        result = subprocess.run(  # nosec B603 - fixed command, no shell
+            ["/usr/bin/apt", "list", "--upgradable"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=PEEK_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
+            check=False,
+        )
+        if result.returncode == 0:
+            packages = parse_apt_list(result.stdout)
+    except Exception as exc:  # noqa: BLE001 - the menu simply shows nothing
+        logger.debug("[OsUpdate] could not read the package lists: %s", exc)
+    _state.peeked(packages, any(os.path.exists(flag) for flag in REBOOT_FLAGS))
+
+
+def peek_if_due() -> None:
+    """Look at the package lists on disk in the background, a few times a day at most."""
+    if not helper_available() or not _state.peek_due(time.time()):
+        return
+    threading.Thread(target=_peek, daemon=True, name="os-update-peek").start()
+
+
 def _start(action: str, state: str, timeout: int) -> bool:
     if not _state.begin(state):
         return False
@@ -208,7 +290,17 @@ class OsUpdateAPIEndpoints:
     def status(self, **kwargs):
         if cherrypy.request.method == "OPTIONS":
             return ""
+        peek_if_due()
         return self._ok(_state.snapshot())
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def summary(self, **kwargs):
+        """GET /api/os_update/summary — how many upgrades wait, for the menu badge."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        peek_if_due()
+        return self._ok(_state.summary())
 
     @cherrypy.expose
     @cherrypy.tools.json_out()

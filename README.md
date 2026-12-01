@@ -34,7 +34,7 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - Packets delivered to a local identity are no longer counted as drops; routine events are no longer logged as faults.
 - Offline map tiles and a neighbour radar in the web console.
 - The built-in updater reads this repository, so an update never replaces OpenCoreHop with another build.
-- Operating system updates from the web console (System Stats page): check, install, reboot when needed. Optional.
+- Operating system updates from the web console (System & Updates page, first card): check, install, reboot when needed. The menu shows how many upgrades wait, read from the package lists already on disk (no network, no root). Optional.
 - The installer can run unattended (`manage.sh install --yes`).
 - Nothing is loaded from the Internet by the web console: fonts, map markers, the GPS globe and the API documentation page ship with it.
 - A node still using the published default admin password (`admin123`) refuses admin logins over the radio until you set your own.
