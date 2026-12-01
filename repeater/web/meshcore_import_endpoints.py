@@ -252,6 +252,14 @@ class MeshcoreImportAPIEndpoints:
         cherrypy.response.status = status
         return {"success": False, "error": str(msg)}
 
+    def _refused(self, step: str, msg: str, status: int = 400) -> dict:
+        """A refusal the operator may ask about afterwards: said in the journal too.
+
+        The messages are written for the screen and carry no key and no password.
+        """
+        logger.warning("[MeshcoreImport] %s refused: %s", step, msg)
+        return self._err(msg, status)
+
     def _in_service_port(self) -> Optional[str]:
         daemon = getattr(self._api, "daemon_instance", None)
         try:
@@ -304,14 +312,14 @@ class MeshcoreImportAPIEndpoints:
         wanted = body.get("port")
         known = [port["device"] for port in self._candidate_ports()]
         if wanted not in known:
-            return self._err("Choose one of the listed USB ports.", 400)
+            return self._refused("read", "Choose one of the listed USB ports.", 400)
         hint = body.get("role")
         if hint is not None and hint not in ROLES:
             return self._err("role must be repeater or room_server", 400)
         try:
             node = read_node(wanted, role_hint=hint)
         except ValueError as exc:
-            return self._err(str(exc), 422)
+            return self._refused("read", str(exc), 422)
         except Exception as exc:  # noqa: BLE001 - never the key, only the kind of failure
             logger.error("[MeshcoreImport] read failed: %s", type(exc).__name__)
             return self._err("The node could not be read.", 500)
@@ -345,12 +353,16 @@ class MeshcoreImportAPIEndpoints:
         body = getattr(cherrypy.request, "json", None) or {}
         node = _take_pending()
         if node is None:
-            return self._err("No node was read, or it was read too long ago. Read it again.", 409)
+            return self._refused(
+                "take-over", "No node was read, or it was read too long ago. Read it again.", 409
+            )
         if body.get("confirm") is not True:
-            return self._err('Send {"confirm": true} to take the node over.', 400)
+            return self._refused("take-over", 'Send {"confirm": true} to take the node over.', 400)
         if self._plugged(node["port"]):
-            return self._err(
-                "Unplug the node first: the same identity must never transmit from two radios.", 409
+            return self._refused(
+                "take-over",
+                "Unplug the node first: the same identity must never transmit from two radios.",
+                409,
             )
         target = body.get("as") or node["role"]
         if target == "room_server":
@@ -359,6 +371,8 @@ class MeshcoreImportAPIEndpoints:
             result = self._apply_repeater(node)
         else:
             return self._err("as must be room_server or repeater", 400)
+        if not result.get("success"):
+            logger.warning("[MeshcoreImport] take-over refused: %s", result.get("error"))
         if result.get("success"):
             _forget()
             logger.warning(

@@ -213,3 +213,15 @@ def test_without_role_or_banner_the_operator_chooses():
     fake = _room(public, private, **{"get role": "Unknown command"})
     node = mi.read_node("/dev/ttyUSB9", open_port=lambda path: fake, boot_wait=0, role_hint="repeater")
     assert node["role"] == "repeater"
+
+
+def test_a_refusal_is_written_to_the_journal_without_any_secret(monkeypatch, tmp_path, caplog):
+    public, private = _keys()
+    ep, _api, _saved = _endpoints(monkeypatch, tmp_path, _read(_room(public, private)), {"yes": True})
+    cherrypy.request.json = {"confirm": True, "admin_password": "motdepasse-secret"}
+    with caplog.at_level("WARNING", logger="MeshcoreImport"):
+        answer = ep.apply()
+    assert answer["success"] is False
+    text = caplog.text
+    assert "take-over refused" in text and "Unplug the node first" in text
+    assert private not in text and "motdepasse-secret" not in text and "invite" not in text

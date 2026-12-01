@@ -328,8 +328,10 @@ class RoomServer:
 
             if msg_id:
                 logger.info(
+                    # OpenCoreHop: who and how long, never what: the journal is not
+                    # the place for what people write to each other.
                     f"Room '{self.room_name}': New post #{msg_id} from "
-                    f"{client_pubkey[:4].hex()}: {message_text[:50]}"
+                    f"{client_pubkey[:4].hex()} ({len(message_text)} characters)"
                 )
 
                 # Log authenticated clients count for debugging distribution
