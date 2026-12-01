@@ -35,7 +35,8 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - Offline map tiles and a neighbour radar in the web console.
 - The built-in updater reads this repository, so an update never replaces OpenCoreHop with another build.
 - Operating system updates from the web console (System & Updates page, first card): check, install, reboot when needed. The menu shows how many upgrades wait, read from the package lists already on disk (no network, no root). Optional.
-- The installer can run unattended (`manage.sh install --yes`).
+- NTP servers from the web console (System & Updates page): leave empty for the system's own public servers, or name your own (a router or a server on your network keeps the clock right without Internet). Works with chrony and systemd-timesyncd. Optional (`OPENCOREHOP_TIME_SETTINGS=0`).
+- The installer can run unattended (`manage.sh install --yes`). Unattended, it never edits the boot configuration and never reboots the machine: SPI is left as it is, since a USB or serial modem does not need it.
 - Nothing is loaded from the Internet by the web console: fonts, map markers, the GPS globe and the API documentation page ship with it.
 - A node still using the published default admin password (`admin123`) refuses admin logins over the radio until you set your own.
 - The default MQTT region is `XXX` (not set) instead of the special `Test` region.

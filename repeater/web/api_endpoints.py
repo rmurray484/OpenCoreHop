@@ -47,6 +47,7 @@ from .companion_endpoints import CompanionAPIEndpoints
 from .plugin_endpoints import PluginAPIEndpoints
 from .update_endpoints import UpdateAPIEndpoints
 from .kiss_modem_endpoints import KissModemAPIEndpoints
+from .ntp_endpoints import NtpAPIEndpoints
 from .os_update_endpoints import OsUpdateAPIEndpoints
 
 logger = logging.getLogger("HTTPServer")
@@ -279,6 +280,8 @@ class APIEndpoints:
 
         # OpenCoreHop: nested object for /api/os_update/* routes (operating system updates)
         self.os_update = OsUpdateAPIEndpoints()
+        # OpenCoreHop: nested object for /api/ntp/* routes (NTP servers of the machine)
+        self.ntp = NtpAPIEndpoints()
 
         # OpenCoreHop: nested object for /api/kiss_modem/* routes (modem inventory)
         self.kiss_modem = KissModemAPIEndpoints(self.config_manager, self.config)

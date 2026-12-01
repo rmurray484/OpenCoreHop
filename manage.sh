@@ -416,6 +416,38 @@ install_os_update_helper() {
     mv "${rule}.tmp" "$rule"
 }
 
+# OpenCoreHop: NTP servers of the machine, chosen from the web console (System & Updates page).
+# Same pattern as the operating system updates: a root-owned helper with one fixed action and a
+# sudoers rule limited to it. Set OPENCOREHOP_TIME_SETTINGS=0 to leave it out.
+install_time_helper() {
+    local helper=/usr/local/bin/opencorehop-time
+    local rule=/etc/sudoers.d/opencorehop-time
+    local source="${SCRIPT_DIR}/scripts/opencorehop-time"
+
+    if [ "${OPENCOREHOP_TIME_SETTINGS:-1}" = "0" ]; then
+        rm -f "$rule"
+        echo "    NTP servers from the web console: left out (OPENCOREHOP_TIME_SETTINGS=0)"
+        return 0
+    fi
+    command -v systemctl >/dev/null 2>&1 || return 0
+    if [ ! -f "$source" ]; then
+        echo "    Warning: scripts/opencorehop-time not found; NTP servers from the console not set up"
+        return 0
+    fi
+    install -o root -g root -m 0755 "$source" "$helper"
+    {
+        echo "# OpenCoreHop: let the repeater service apply the NTP servers chosen in the web console."
+        echo "${SERVICE_USER} ALL=(root) NOPASSWD: ${helper} apply"
+    } > "${rule}.tmp"
+    chmod 0440 "${rule}.tmp"
+    if command -v visudo >/dev/null 2>&1 && ! visudo -cf "${rule}.tmp" >/dev/null 2>&1; then
+        rm -f "${rule}.tmp"
+        echo "    Warning: sudoers rule for NTP servers was not valid; not installed"
+        return 0
+    fi
+    mv "${rule}.tmp" "$rule"
+}
+
 # OpenCoreHop: the tool the KISS Modem page uses to flash a modem (esptool).
 # Best effort: a platform where it cannot be built still gets a working repeater,
 # and the page then says the tool is missing. Kept on the 4.x series, the one the flash
@@ -693,7 +725,14 @@ install_repeater() {
             CONFIG_FILE="/boot/config.txt"
         fi
 
-        if [ -n "$CONFIG_FILE" ]; then
+        if [ "$ASSUME_YES" -eq 1 ]; then
+            # OpenCoreHop: an unattended install never edits the boot configuration and never
+            # reboots the machine. SPI only matters for a radio wired to the SPI bus; a USB or
+            # serial modem (KISS, modem_usb) does not use it.
+            echo "[note] SPI is not enabled (/dev/spidev* not found). Left as it is: a USB or serial"
+            echo "       modem does not need it. For an SPI radio, enable SPI and reboot."
+            SPI_MISSING=1
+        elif [ -n "$CONFIG_FILE" ]; then
             # Raspberry Pi detected - offer to enable SPI
             if ask_yes_no "SPI Not Enabled" "\nSPI interface is required but not detected (/dev/spidev* not found)!\n\nWould you like to enable it now?\n(This will require a reboot)"; then
                 echo "dtparam=spi=on" >> "$CONFIG_FILE"
@@ -868,6 +907,7 @@ repeater ALL=(root) NOPASSWD: /usr/bin/systemd-run --quiet --collect --unit=open
 EOF
     chmod 0440 /etc/sudoers.d/openhop-repeater
     install_os_update_helper
+    install_time_helper
 
     echo ">>> Installing OTA upgrade wrapper..."
     cat > /usr/local/bin/pymc-do-upgrade <<'UPGRADEEOF'
@@ -1436,6 +1476,7 @@ repeater ALL=(root) NOPASSWD: /usr/bin/systemd-run --quiet --collect --unit=open
 EOF
     chmod 0440 /etc/sudoers.d/openhop-repeater
     install_os_update_helper
+    install_time_helper
 
     cat > /usr/local/bin/pymc-do-upgrade <<'UPGRADEEOF'
 #!/bin/bash -p

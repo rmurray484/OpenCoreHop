@@ -1,0 +1,84 @@
+#!/bin/bash
+# OpenCoreHop: which NTP servers the machine keeps its clock from, set from the web console.
+#
+#   opencorehop-time apply    read /etc/openhop_repeater/ntp-servers (one server per line,
+#                             written by the repeater service) and make it the machine's choice.
+#                             An empty or missing file goes back to the system's own servers.
+#
+# Installed root-owned in /usr/local/bin with a sudoers rule limited to this one file and this
+# one action (/etc/sudoers.d/opencorehop-time). Delete that sudoers file to turn the feature off.
+# Every line of the list is checked here: this script never trusts what the service wrote.
+# Output lines meant for the service are tab separated: DAEMON, SERVER, DONE, ERROR.
+set -uo pipefail
+
+[[ "$EUID" -eq 0 ]] || { printf 'ERROR\troot is required\n'; exit 1; }
+[[ "$#" -eq 1 && "$1" == "apply" ]] || { printf 'ERROR\tone action is expected: apply\n'; exit 2; }
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C LANG=C
+unset PYTHONPATH PYTHONHOME BASH_ENV ENV
+
+# Outside the service's capability limit, as opencorehop-os-update does.
+if [[ -z "${OPENCOREHOP_TIME_UNIT:-}" ]] && command -v systemd-run >/dev/null 2>&1 \
+    && [[ -d /run/systemd/system ]]; then
+    exec systemd-run --quiet --collect --wait --pipe \
+        --unit=opencorehop-time-apply --description="OpenCoreHop NTP servers" \
+        --setenv=OPENCOREHOP_TIME_UNIT=1 "$0" apply
+fi
+
+LIST=/etc/openhop_repeater/ntp-servers
+MAX_SERVERS=4
+TIMESYNCD_DROPIN=/etc/systemd/timesyncd.conf.d/50-opencorehop.conf
+CHRONY_SOURCES=/etc/chrony/sources.d/opencorehop.sources
+
+servers=()
+if [[ -f "$LIST" && ! -L "$LIST" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "$line" ]] && continue
+        # A host name, an IPv4 or an IPv6 address: letters, digits, dots, hyphens, colons.
+        if [[ ${#line} -gt 253 || ! "$line" =~ ^[A-Za-z0-9]([A-Za-z0-9.:-]*[A-Za-z0-9])?$ ]]; then
+            printf 'ERROR\tnot a server name or address: refused\n'; exit 3
+        fi
+        servers+=("$line")
+        [[ ${#servers[@]} -le $MAX_SERVERS ]] || { printf 'ERROR\tat most %s servers\n' "$MAX_SERVERS"; exit 3; }
+    done < "$LIST"
+fi
+
+if systemctl is-active --quiet chrony 2>/dev/null || systemctl is-active --quiet chronyd 2>/dev/null; then
+    printf 'DAEMON\tchrony\n'
+    if [[ ${#servers[@]} -eq 0 ]]; then
+        rm -f "$CHRONY_SOURCES"
+    else
+        mkdir -p "$(dirname "$CHRONY_SOURCES")"
+        {
+            echo "# Written by OpenCoreHop (web console, NTP servers). Do not edit: it is replaced."
+            for s in "${servers[@]}"; do echo "server $s iburst prefer"; done
+        } > "${CHRONY_SOURCES}.tmp"
+        chmod 0644 "${CHRONY_SOURCES}.tmp"
+        mv "${CHRONY_SOURCES}.tmp" "$CHRONY_SOURCES"
+    fi
+    chronyc reload sources >/dev/null 2>&1 || systemctl restart chrony >/dev/null 2>&1 \
+        || { printf 'ERROR\tchrony did not take the new servers\n'; exit 4; }
+elif systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
+    printf 'DAEMON\tsystemd-timesyncd\n'
+    if [[ ${#servers[@]} -eq 0 ]]; then
+        rm -f "$TIMESYNCD_DROPIN"
+    else
+        mkdir -p "$(dirname "$TIMESYNCD_DROPIN")"
+        {
+            echo "# Written by OpenCoreHop (web console, NTP servers). Do not edit: it is replaced."
+            echo "[Time]"
+            echo "NTP=${servers[*]}"
+        } > "${TIMESYNCD_DROPIN}.tmp"
+        chmod 0644 "${TIMESYNCD_DROPIN}.tmp"
+        mv "${TIMESYNCD_DROPIN}.tmp" "$TIMESYNCD_DROPIN"
+    fi
+    systemctl restart systemd-timesyncd >/dev/null 2>&1 \
+        || { printf 'ERROR\tsystemd-timesyncd did not restart\n'; exit 4; }
+else
+    printf 'ERROR\tno time service was found (chrony or systemd-timesyncd)\n'; exit 5
+fi
+
+for s in "${servers[@]}"; do printf 'SERVER\t%s\n' "$s"; done
+printf 'DONE\tapply\n'
