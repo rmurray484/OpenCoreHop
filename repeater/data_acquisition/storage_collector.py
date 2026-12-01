@@ -92,7 +92,16 @@ class StorageCollector:
         # Radio count is fixed at boot (build_radio_stack opens the hardware),
         # so this is resolved once rather than per packet. Air settings can
         # still change at runtime; those are re-read when status is published.
-        self._multi_radio = len(build_radio_profiles(config)) > 1
+        _profiles = build_radio_profiles(config)
+        self._multi_radio = len(_profiles) > 1
+        # OpenCoreHop: on a node with one radio nothing names the radio a packet
+        # came in on, and the statistics took a relayed packet without that name
+        # for one this node had originated: heard and relayed, it was counted as
+        # sent only. Every packet that was heard is now stored with its radio.
+        self._single_radio_id = None
+        if not self._multi_radio:
+            first = _profiles[0] if _profiles and isinstance(_profiles[0], dict) else {}
+            self._single_radio_id = str(first.get("radio_id") or "radio0")
 
         self.storage_dir = resolve_storage_dir(config)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
@@ -100,6 +109,8 @@ class StorageCollector:
         self.write_batch_seconds = read_write_batch_seconds(config)
         self.sqlite_handler = SQLiteHandler(self.storage_dir)
         self.sqlite_handler.noise_batch_seconds = self.write_batch_seconds
+        if self._single_radio_id is not None:
+            self.sqlite_handler.name_ingress_radio_of_heard_packets(self._single_radio_id)
         self.network_usage = NetworkUsageCollector(
             self.sqlite_handler, flush_interval=self.write_batch_seconds
         )
@@ -391,7 +402,7 @@ class StorageCollector:
         self, packet_record: dict, skip_mqtt: bool, tx_egress: Optional[list] = None
     ):
         """Store, update metrics, and publish one packet (writer thread)."""
-        packet_id = self.sqlite_handler.store_packet(packet_record)
+        packet_id = self.sqlite_handler.store_packet(self._with_ingress_radio(packet_record))
         if packet_id is not None:
             packet_record["id"] = packet_id
             if tx_egress:
@@ -403,6 +414,23 @@ class StorageCollector:
             self.rrd_handler.update_packet_metrics(packet_record)
 
         self._publish_packet_sync(packet_record, skip_mqtt)
+
+    def _with_ingress_radio(self, packet_record: dict) -> dict:
+        """The record as stored: a heard packet names the radio it came in on.
+
+        Only the stored copy changes; what is published (Glass, WebSocket, MQTT)
+        stays as it was. A packet this node originated has no signal level and
+        keeps no ingress radio, which is how the statistics tell the two apart.
+        """
+        single = getattr(self, "_single_radio_id", None)
+        if single is None or packet_record.get("rx_radio_id"):
+            return packet_record
+        if packet_record.get("local_transmission"):
+            return packet_record
+        rssi = packet_record.get("rssi")
+        if not isinstance(rssi, (int, float)) or isinstance(rssi, bool) or not rssi < 0:
+            return packet_record
+        return {**packet_record, "rx_radio_id": single}
 
     def _publish_packet_sync(self, packet_record: dict, skip_mqtt: bool):
         """Publish a single packet (glass, per-packet WebSocket event, MQTT).

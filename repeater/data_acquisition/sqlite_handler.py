@@ -2126,6 +2126,28 @@ class SQLiteHandler:
             row["tx_radio_ids"] = decoded if isinstance(decoded, list) else None
         return row
 
+    def name_ingress_radio_of_heard_packets(self, radio_id: str) -> int:
+        """One radio only: give the packets already stored their ingress radio.
+
+        Rows written before the collector named it carry NULL. For a relayed
+        packet (transmitted, with a signal level, so it was heard) that NULL made
+        the statistics count a transmission and no reception. Run at every start;
+        after the first time it finds nothing to change.
+        """
+        try:
+            with self._connect() as conn:
+                changed = conn.execute(
+                    "UPDATE packets SET rx_radio_id = ? "
+                    "WHERE rx_radio_id IS NULL AND transmitted = 1 AND rssi IS NOT NULL AND rssi < 0",
+                    (str(radio_id),),
+                ).rowcount
+            if changed:
+                logger.info("Relayed packets given their ingress radio: %d", changed)
+            return int(changed or 0)
+        except Exception as e:
+            logger.warning(f"Ingress radio of stored packets not set: {e}")
+            return 0
+
     def store_packet(self, record: dict):
         try:
             with self._connect() as conn:
