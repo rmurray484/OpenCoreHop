@@ -2,7 +2,8 @@
 # OpenCoreHop: operating system updates, run as root through sudo by the repeater service.
 #
 #   opencorehop-os-update check     refresh the package lists and report what can be upgraded
-#   opencorehop-os-update install   install the pending upgrades (apt-get upgrade: nothing is removed)
+#   opencorehop-os-update install   install the pending upgrades, with the new packages they need
+#                                   (apt-get upgrade --with-new-pkgs: nothing is ever removed)
 #   opencorehop-os-update reboot    reboot the machine in 3 seconds
 #
 # Installed root-owned in /usr/local/bin with a sudoers rule limited to this one file
@@ -52,10 +53,12 @@ case "$1" in
         # Packages whose upgrade only takes effect after a reboot. Noted before, said after:
         # an upgrade that failed changed nothing and asks for no reboot.
         needs_reboot=no
-        if apt-get "${APT_OPTS[@]}" -s upgrade 2>/dev/null | grep -Eq '^Inst (linux-image|raspberrypi-kernel|raspi-firmware|raspberrypi-bootloader|libc6|systemd|dbus|firmware-)'; then
+        if apt-get "${APT_OPTS[@]}" -s --with-new-pkgs upgrade 2>/dev/null | grep -Eq '^Inst (linux-image|raspberrypi-kernel|raspi-firmware|raspberrypi-bootloader|libc6|systemd|dbus|firmware-)'; then
             needs_reboot=yes
         fi
-        apt-get "${APT_OPTS[@]}" -y upgrade 2>&1
+        # --with-new-pkgs: a kernel upgrade arrives as a new package the old one depends on.
+        # Without it apt keeps those upgrades back for ever. Nothing is removed either way.
+        apt-get "${APT_OPTS[@]}" -y --with-new-pkgs upgrade 2>&1
         rc=$?
         [[ "$rc" -eq 0 && "$needs_reboot" == yes ]] && touch "$FLAG"
         report

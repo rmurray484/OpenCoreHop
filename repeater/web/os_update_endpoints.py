@@ -169,6 +169,15 @@ def parse_helper_line(line: str, packages: List[dict]) -> Optional[tuple]:
     return None
 
 
+# Lines that worry for nothing. sudo, started from a service with few capabilities,
+# cannot write to the kernel audit log and says so, then does its work all the same.
+NOISE = ("sudo: unable to send audit message",)
+
+
+def is_noise(line: str) -> bool:
+    return line.strip().startswith(NOISE)
+
+
 def _run(action: str, timeout: int) -> None:
     packages: List[dict] = []
     reboot: Optional[bool] = None
@@ -191,7 +200,7 @@ def _run(action: str, timeout: int) -> None:
                 reboot = found[1]
             elif found and found[0] == "error":
                 error = found[1]
-            elif not line.startswith(("PKG\t", "DONE\t")):
+            elif not line.startswith(("PKG\t", "DONE\t")) and not is_noise(line):
                 _state.append(line.rstrip("\n"))
             if time.monotonic() > deadline:
                 proc.kill()

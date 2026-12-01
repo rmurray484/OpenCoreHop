@@ -132,3 +132,21 @@ def test_a_peek_never_overwrites_a_running_check_or_install():
     state.peeked([{"name": "old", "installed": "1", "candidate": "2"}], False)
     assert state.packages == []
     assert state.peek_due(time.time()) is False  # not while the helper works
+
+
+def test_the_sudo_audit_remark_is_not_shown_to_the_operator(tmp_path, monkeypatch):
+    helper = _fake_helper(
+        tmp_path,
+        'echo "sudo: unable to send audit message: Operation not permitted"\n'
+        'echo "Reading package lists..."\n'
+        'printf "REBOOT\\tno\\nDONE\\tcheck\\n"\n',
+    )
+    monkeypatch.setattr(osu, "_command", lambda action: [helper, action])
+    monkeypatch.setattr(osu, "_state", osu._OsUpdateState())
+    assert osu._start("check", "checking", 30)
+    _wait_idle(osu._state)
+    log = osu._state.snapshot()["log"]
+    assert "Reading package lists..." in log
+    assert not any("audit message" in line for line in log)
+    assert osu.is_noise("sudo: unable to send audit message: Operation not permitted\n")
+    assert not osu.is_noise("E: Unable to fetch some archives\n")
