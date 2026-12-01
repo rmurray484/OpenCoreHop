@@ -99,6 +99,23 @@ def _number(value: Optional[str]) -> Optional[float]:
         return None
 
 
+def advert_hours(flood_reply: Optional[str], local_reply: Optional[str]) -> dict:
+    """A node's advert intervals as OpenCoreHop counts them, in hours (0 = never).
+
+    MeshCore keeps the flood interval in hours and the local (zero-hop) one in minutes.
+    A reply that is not a number is left out: the caller then keeps its own default.
+    """
+    found = {}
+    flood = _number(flood_reply)
+    if flood is not None and 0 <= flood <= 168:
+        found["flood_advert_interval_hours"] = int(round(flood))
+    local = _number(local_reply)
+    if local is not None and 0 <= local <= 240 * 60:
+        # Rounded up: a node that adverts every 90 minutes must not become "never".
+        found["direct_advert_interval_hours"] = 0 if local == 0 else max(1, int(-(-local // 60)))
+    return found
+
+
 def role_from_banner(banner: str) -> Optional[str]:
     """What a node prints when it starts tells its kind: "Room ID: ..." or "Repeater ID: ..."."""
     if "Room ID:" in banner:
@@ -180,6 +197,9 @@ def read_node(
             "guest_password": ask(port, "get guest.password") or "",
             "allow_read_only": (ask(port, "get allow.read.only") or "").lower() == "on",
             "radio": ask(port, "get radio") or "",
+            "adverts": advert_hours(
+                ask(port, "get flood.advert.interval"), ask(port, "get advert.interval")
+            ),
             "_private_key": private_key.lower(),
         }
     finally:
@@ -217,6 +237,7 @@ def public_view(node: dict, plugged: bool) -> dict:
         "has_guest_password": bool(node["guest_password"]),
         "allow_read_only": node["allow_read_only"],
         "radio": node["radio"],
+        "adverts": node.get("adverts") or {},
         "port": node["port"],
         "read_at": node["read_at"],
         "still_plugged": plugged,
@@ -395,6 +416,8 @@ class MeshcoreImportAPIEndpoints:
         if node["latitude"] is not None and node["longitude"] is not None:
             settings["latitude"] = node["latitude"]
             settings["longitude"] = node["longitude"]
+        # Without these a room never adverts and slowly disappears from maps and contact lists.
+        settings.update(node.get("adverts") or {})
         if admin_password:
             settings["admin_password"] = admin_password
         if guest_password:

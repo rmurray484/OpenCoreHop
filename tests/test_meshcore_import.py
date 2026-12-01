@@ -64,6 +64,8 @@ def _room(public, private, **changes):
         "get guest.password": "> invite",
         "get allow.read.only": "> on",
         "get radio": "> 910.525,62.5,7,5",
+        "get flood.advert.interval": "> 47",
+        "get advert.interval": "> 240",
     }
     answers.update(changes)
     return FakeNode({k: v for k, v in answers.items() if v is not None})
@@ -225,3 +227,23 @@ def test_a_refusal_is_written_to_the_journal_without_any_secret(monkeypatch, tmp
     text = caplog.text
     assert "take-over refused" in text and "Unplug the node first" in text
     assert private not in text and "motdepasse-secret" not in text and "invite" not in text
+
+
+def test_the_advert_intervals_follow_the_node_in_hours():
+    assert mi.advert_hours("47", "240") == {"flood_advert_interval_hours": 47, "direct_advert_interval_hours": 4}
+    assert mi.advert_hours("0", "0") == {"flood_advert_interval_hours": 0, "direct_advert_interval_hours": 0}
+    # Rounded up, never down to "never"; a reply that is not a number is left to the default.
+    assert mi.advert_hours("12", "90") == {"flood_advert_interval_hours": 12, "direct_advert_interval_hours": 2}
+    assert mi.advert_hours("12", "2")["direct_advert_interval_hours"] == 1
+    assert mi.advert_hours("Unknown command", None) == {}
+
+
+def test_a_room_taken_over_keeps_adverting(monkeypatch, tmp_path):
+    public, private = _keys()
+    node = _read(_room(public, private))
+    assert node["adverts"] == {"flood_advert_interval_hours": 47, "direct_advert_interval_hours": 4}
+    ep, api, _saved = _endpoints(monkeypatch, tmp_path, node, {"yes": False})
+    cherrypy.request.json = {"confirm": True, "admin_password": "secret"}
+    assert ep.apply()["success"] is True
+    settings = api.created[0]["settings"]
+    assert (settings["flood_advert_interval_hours"], settings["direct_advert_interval_hours"]) == (47, 4)
