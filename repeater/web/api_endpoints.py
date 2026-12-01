@@ -48,6 +48,7 @@ from .plugin_endpoints import PluginAPIEndpoints
 from .update_endpoints import UpdateAPIEndpoints
 from .kiss_modem_endpoints import KissModemAPIEndpoints
 from .meshcore_import_endpoints import MeshcoreImportAPIEndpoints
+from .node_export_endpoints import NodeExportAPIEndpoints
 from .ntp_endpoints import NtpAPIEndpoints
 from .os_update_endpoints import OsUpdateAPIEndpoints
 
@@ -283,6 +284,8 @@ class APIEndpoints:
         self.os_update = OsUpdateAPIEndpoints()
         # OpenCoreHop: nested object for /api/ntp/* routes (NTP servers of the machine)
         self.ntp = NtpAPIEndpoints()
+        # OpenCoreHop: nested object for /api/node_export/* (whole node, one encrypted file)
+        self.node_export = NodeExportAPIEndpoints(self)
         # OpenCoreHop: nested object for /api/meshcore_import/* (take over a MeshCore node by USB)
         self.meshcore_import = MeshcoreImportAPIEndpoints(self)
 
