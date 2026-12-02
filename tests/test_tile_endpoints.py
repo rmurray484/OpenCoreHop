@@ -1,4 +1,4 @@
-"""GoKit: offline map tiles served from GeoPackage files."""
+"""OpenCoreHop: offline map tiles served from GeoPackage files."""
 
 import sqlite3
 

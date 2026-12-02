@@ -290,7 +290,7 @@ class RepeaterHandler(BaseHandler):
         self.noise_floor_interval = NOISE_FLOOR_INTERVAL  # 30 seconds
         self._background_task = None
         self._cached_noise_floor = None
-        self._noise_floor_diag_tick = 0  # GoKit: modem noise floor diagnostics every 10 samples
+        self._noise_floor_diag_tick = 0  # OpenCoreHop: modem noise floor diagnostics every 10 samples
         # Last sample per radio id, on a fabric only. /stats reports the default
         # radio's figure as it always has; this carries the others so a bridge's
         # sidebar curves all advance on the same beat.
@@ -2791,7 +2791,7 @@ class RepeaterHandler(BaseHandler):
             self._background_task = asyncio.create_task(self._background_timer_loop())
 
     def _log_modem_noise_diag(self):
-        """GoKit: log the noise floor diagnostics our KISS modem firmware appends to GET_STATS."""
+        """OpenCoreHop: log the noise floor diagnostics our KISS modem firmware appends to GET_STATS."""
         try:
             import struct
 

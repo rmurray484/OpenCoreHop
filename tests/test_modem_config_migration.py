@@ -103,7 +103,10 @@ def test_load_config_normalizes_in_memory_without_rewriting_file(tmp_path):
         "radio_type": "pymc_usb",
         "pymc_usb": {"port": "/dev/ttyACM0"},
         "storage": {"storage_dir": str(tmp_path / "data")},
-        "repeater": {"security": {}},
+        # OpenCoreHop: the identity stays in the test's own folder. Without this the
+        # loader looks in /etc/openhop_repeater, which a node in service closes to
+        # other accounts, and otherwise writes a key into the home of whoever runs the test.
+        "repeater": {"security": {}, "identity_file": str(tmp_path / "identity.key")},
     }
     path.write_text(yaml.safe_dump(persisted), encoding="utf-8")
     before = path.read_text(encoding="utf-8")

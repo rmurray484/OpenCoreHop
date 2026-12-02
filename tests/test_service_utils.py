@@ -156,6 +156,10 @@ def test_ensure_plugin_manager_service_runs_sudo_bootstrap(monkeypatch):
     monkeypatch.setattr(
         su.shutil, "which", lambda name: "/usr/bin/sudo" if name == "sudo" else None
     )
+    # OpenCoreHop: the unit is not installed yet, which is the case this test is about.
+    # Left to the real machine, a node in service (where the unit exists) takes the
+    # "compare with the packaged unit" path instead.
+    monkeypatch.setattr(su.os.path, "exists", lambda p: False)
 
     calls = []
 

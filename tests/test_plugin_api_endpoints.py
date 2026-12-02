@@ -179,7 +179,7 @@ def test_ui_serving_index_assets_spa_and_disabled(tmp_path):
         app._serve_plugin_ui(plugin_id, ("..", "..", "etc", "passwd"))
 
 
-# GoKit: plugins turned off on purpose are not reported as a broken manager.
+# OpenCoreHop: plugins turned off on purpose are not reported as a broken manager.
 def test_list_is_empty_and_calm_when_plugins_are_turned_off(tmp_path, cherrypy_request):
     cfg = {"storage": {"storage_dir": str(tmp_path)}, "plugins": {"enabled": False}}
     api = PluginAPIEndpoints(cfg)

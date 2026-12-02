@@ -306,7 +306,7 @@ class APIEndpoints:
         # Create nested plugins object for /api/plugins/* routes
         self.plugins = PluginAPIEndpoints(self.config, self._config_path)
 
-        # GoKit: offline map tiles served by the repeater (/api/tiles/*)
+        # OpenCoreHop: offline map tiles served by the repeater (/api/tiles/*)
         from .tile_endpoints import TileAPIEndpoints
 
         self.tiles = TileAPIEndpoints(self.config)
@@ -6917,7 +6917,7 @@ class APIEndpoints:
             # Hot reload - register identity immediately
             registration_success = False
             companion_activation_error = None
-            # GoKit: a room with no password is not registered for logins; giving it one
+            # OpenCoreHop: a room with no password is not registered for logins; giving it one
             # later is a live reload (see update_identity), so no restart is needed.
             new_settings = new_identity.get("settings") or {}
             room_waits_for_password = identity_type == "room_server" and not (

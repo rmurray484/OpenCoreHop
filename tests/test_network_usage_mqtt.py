@@ -119,7 +119,10 @@ def test_glass_mqtt_payload_also_uses_local_acceptance(tmp_path):
     collector = NetworkUsageCollector(SQLiteHandler(tmp_path), clock=lambda: 120)
     storage = SimpleNamespace(network_usage=collector)
     glass = GlassHandler(
-        {}, daemon_instance=SimpleNamespace(repeater_handler=SimpleNamespace(storage=storage))
+        # OpenCoreHop: its own folder, not /etc/openhop_repeater/glass, which a node in
+        # service closes to other accounts.
+        {"glass": {"cert_store_dir": str(tmp_path / "glass")}},
+        daemon_instance=SimpleNamespace(repeater_handler=SimpleNamespace(storage=storage)),
     )
     glass.enabled = glass.mqtt_enabled = glass._mqtt_ready = True
     glass._mqtt_client = Mock()

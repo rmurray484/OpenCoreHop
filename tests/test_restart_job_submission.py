@@ -105,15 +105,17 @@ def test_non_root_denied_schedule_legacy_interrupted_is_likely_success(monkeypat
 def test_installer_authorizes_only_fixed_restart_timer_command():
     script = (Path(__file__).resolve().parents[1] / "manage.sh").read_text()
     rules = [line for line in script.splitlines() if "NOPASSWD:" in line]
-    # OpenCoreHop adds one rule, in its own sudoers file: the operating system update helper,
-    # with its three fixed actions and nothing else.
-    os_update = [line for line in rules if "${helper}" in line]
-    assert len(os_update) == 1
-    assert os_update[0].strip() == (
+    # OpenCoreHop adds two rules, each in its own sudoers file and each for one helper with
+    # fixed actions and nothing else: the operating system updates (check, install, reboot)
+    # and the NTP servers chosen in the web console (apply).
+    helpers = [line.strip() for line in rules if "${helper}" in line]
+    assert helpers == [
         'echo "${SERVICE_USER} ALL=(root) NOPASSWD: ${helper} check, ${helper} install, '
-        '${helper} reboot"'
-    )
-    rules = [line for line in rules if line not in os_update]
+        '${helper} reboot"',
+        'echo "${SERVICE_USER} ALL=(root) NOPASSWD: ${helper} apply"',
+    ]
+    assert not any("*" in line for line in helpers)
+    rules = [line for line in rules if "${helper}" not in line]
     assert len(rules) == 2
     command = (
         "/usr/bin/systemd-run --quiet --collect --unit=openhop-repeater-restart "

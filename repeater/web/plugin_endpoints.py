@@ -43,7 +43,7 @@ class PluginAPIEndpoints:
         return resolve_plugin_socket_path(self.config, storage_dir=storage_dir)
 
     def _plugins_disabled(self) -> bool:
-        """GoKit: True when the operator turned plugins off (plugins.enabled: false).
+        """OpenCoreHop: True when the operator turned plugins off (plugins.enabled: false).
 
         Read from the config file when there is one, as the plugin-manager unit's
         ExecCondition does, so a change saved elsewhere is seen at once.

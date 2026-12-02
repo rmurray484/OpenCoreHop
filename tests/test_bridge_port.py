@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import socket
 
 from repeater import bridge_port
 from repeater.bridge_port import BridgePort, FrameReader, fletcher16, frame
@@ -20,10 +21,17 @@ def key(raw):
     return hashlib.sha256(raw[1:]).hexdigest() if len(raw) > 1 else None
 
 
+def a_free_port():
+    # Never the default port: on a node in service, the real bridge port holds it.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 def make(config=None, clock=None):
     got = []
     port = BridgePort(
-        config if config is not None else {"bridge_port": {"enabled": True, "port": 0}},
+        config if config is not None else {"bridge_port": {"enabled": True, "port": a_free_port()}},
         deliver=got.append,
         packet_hash=key,
         **({"clock": clock} if clock else {}),

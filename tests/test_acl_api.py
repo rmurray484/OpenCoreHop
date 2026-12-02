@@ -881,7 +881,7 @@ def test_acl_clients_names_a_client_from_its_advert_or_a_companion_contact(db, r
     assert clients[unknown.hex()]["client_name"] is None
 
 
-# GoKit: ask for a restart only when the repeater actually needs one.
+# OpenCoreHop: ask for a restart only when the repeater actually needs one.
 def test_a_room_created_without_password_needs_no_restart(db, request_ctx):
     daemon = _LiveDaemon(db, "room-a", "11" * 32)
     api = _api(daemon, daemon.config)

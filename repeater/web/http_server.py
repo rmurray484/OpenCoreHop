@@ -88,6 +88,39 @@ def _install_cheroot_bad_fd_unraisable_filter() -> None:
     _CHEROOT_UNRAISABLE_HOOK_INSTALLED = True
 
 
+class _ClientWentAwayFilter(logging.Filter):
+    """A client that drops its connection is not an error of this node (OpenCoreHop).
+
+    cheroot reports it as "Unhandled error while processing an incoming connection",
+    with some fifty lines of traceback, each time a browser, a kiosk or a monitoring
+    probe closes its HTTPS connection without a goodbye. On a node in service that
+    was the only "error" in the journal, and it hid the real ones. Anything else the
+    web server reports is left alone.
+    """
+
+    _WHAT = "Unhandled error while processing an incoming connection"
+    _GONE = (
+        "SSLEOFError",
+        "UNEXPECTED_EOF_WHILE_READING",
+        "EOF occurred in violation of protocol",
+        "Bad file descriptor",
+        "BrokenPipeError",
+        "ConnectionResetError",
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            text = record.getMessage()
+        except Exception:
+            return True
+        return not (self._WHAT in text and any(gone in text for gone in self._GONE))
+
+
+def _quiet_clients_that_went_away(error_log: logging.Logger) -> None:
+    if not any(isinstance(f, _ClientWentAwayFilter) for f in error_log.filters):
+        error_log.addFilter(_ClientWentAwayFilter())
+
+
 # In-memory log buffer
 class LogBuffer(logging.Handler):
     _SECRET_PATTERNS = (
@@ -763,7 +796,7 @@ class HTTPStatsServer:
                 "/api/config_import": {
                     "tools.require_auth.on": False,
                 },
-                # GoKit: offline base map tiles are public like any base map
+                # OpenCoreHop: offline base map tiles are public like any base map
                 "/api/tiles": {
                     "tools.require_auth.on": False,
                 },
@@ -904,6 +937,7 @@ class HTTPStatsServer:
             # Completely disable access logging
             cherrypy.log.access_log.propagate = False
             cherrypy.log.error_log.setLevel(logging.ERROR)
+            _quiet_clients_that_went_away(cherrypy.log.error_log)
 
             https_port = self._start_https(thread_pool, thread_pool_max, socket_timeout, socket_queue_size)
 

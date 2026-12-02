@@ -1,4 +1,4 @@
-"""Offline map tiles served by the repeater itself (GoKit).
+"""Offline map tiles served by the repeater itself (OpenCoreHop).
 
 Every GeoPackage (.gpkg) raster tile set found in the tiles directory becomes a
 layer, named after its file. Only Web Mercator (EPSG:3857) tile sets on the

@@ -76,7 +76,7 @@ def _as_delivered_by_our_own_relay(packet, local_hash_bytes):
     it would arrive, path consumed. A sender has such a path when it learnt it while
     this repeater's identity ran on a separate device.
     """
-    if not local_hash_bytes:
+    if not isinstance(local_hash_bytes, (bytes, bytearray)) or not local_hash_bytes:
         return None
     route = getattr(packet, "header", 0) & PH_ROUTE_MASK
     if route not in (ROUTE_TYPE_DIRECT, ROUTE_TYPE_TRANSPORT_DIRECT):
@@ -86,7 +86,7 @@ def _as_delivered_by_our_own_relay(packet, local_hash_bytes):
         hash_size = packet.get_path_hash_size()
     except Exception:
         return None
-    if not path or hash_size < 1 or len(path) != hash_size:
+    if not isinstance(hash_size, int) or not path or hash_size < 1 or len(path) != hash_size:
         return None  # no hop left (plain local delivery) or more than one relay to go
     if bytes(path) != bytes(local_hash_bytes[:hash_size]):
         return None
@@ -446,6 +446,51 @@ class PacketRouter:
                 consumed = True
         return consumed
 
+    async def _offer_as_last_relay(self, packet, metadata: dict, payload_type) -> bool:
+        """True when an identity hosted here authenticated a packet this repeater is the last relay of.
+
+        OpenCoreHop. A direct packet with one hop left is normally left to the
+        forwarding engine, which re-sends it with an empty path for its destination
+        to hear. A companion or a room hosted on this node never hears that: it
+        lives in this process. So when the only hop left is this repeater and the
+        destination hash is one of ours, the packet is offered as it would arrive
+        after the relay. Decryption decides: a remote node that merely shares the
+        one-byte hash does not authenticate, and the packet is then relayed as usual.
+
+        This holds for a packet heard on a radio and for one sent by another
+        identity hosted here, whose own transmission is left as it is.
+        """
+        helpers = {
+            TextMessageHandler.payload_type(): ("text_helper", "process_text_packet"),
+            LoginServerHandler.payload_type(): ("login_helper", "process_login_packet"),
+            ProtocolRequestHandler.payload_type(): (
+                "protocol_request_helper",
+                "process_request_packet",
+            ),
+        }
+        chosen = helpers.get(payload_type)
+        if chosen is None:
+            return False
+        engine = getattr(self.daemon, "repeater_handler", None)
+        if (
+            _as_delivered_by_our_own_relay(packet, getattr(engine, "local_hash_bytes", None))
+            is None
+        ):
+            return False
+        dest_hash = packet.payload[0] if packet.payload else None
+        if dest_hash is None:
+            return False
+        helper = getattr(self.daemon, chosen[0], None)
+        helper_handlers = getattr(helper, "handlers", {}) if helper else {}
+        if (
+            dest_hash not in self._companion_bridges_for_packet(packet, metadata)
+            and dest_hash not in helper_handlers
+        ):
+            return False  # nobody here answers to that hash: the engine relays it
+        return await self._consume_via_local_candidates(
+            packet, metadata, dest_hash, helper, chosen[1]
+        )
+
     def _record_for_ui(self, packet, metadata: dict) -> None:
         """Record an injection-only packet for the web UI (storage + recent_packets)."""
         handler = getattr(self.daemon, "repeater_handler", None)
@@ -708,6 +753,11 @@ class PacketRouter:
                     # Engine forwarding is unaffected.
                     companion_bridges = self._companion_bridges_for_packet(packet, metadata)
                     await self._fan_out_to_bridges(packet, companion_bridges, context="ACK")
+            elif await self._offer_as_last_relay(packet, metadata, payload_type):
+                # OpenCoreHop: this repeater was the last relay and an identity hosted
+                # here authenticated the packet. It has arrived; nothing is left to relay.
+                processed_by_injection = True
+                self._record_for_ui(packet, metadata)
 
         # Route to specific handlers for parsing only
         elif payload_type == TraceHandler.payload_type():
