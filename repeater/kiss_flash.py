@@ -77,6 +77,8 @@ def load_catalogue(directory: Path = CATALOGUE_DIR) -> List[dict]:
                 "build": build,
                 "kiss_version": entry.get("kiss_version"),
                 "meshcore_commit": entry.get("meshcore_commit"),
+                # What this build adds, in a sentence, for whoever decides to flash it.
+                "changes": entry.get("changes") if isinstance(entry.get("changes"), str) else None,
                 "offset": offset,
                 "sha256": str(entry["sha256"]).lower(),
                 "size": path.stat().st_size,

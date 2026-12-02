@@ -12,7 +12,8 @@
       "offset": "0x10000",
       "size": 586896,
       "sha256": "0f51471890126129f284da58e0bb558f05eb7c43fc93dd2185d3257e58388d16",
-      "tested": "2026-11-30, Heltec V3 over CP2102: identity key kept, first answer 0.3 s after reset"
+      "tested": "2026-11-30, Heltec V3 over CP2102: identity key kept, first answer 0.3 s after reset",
+      "changes": "A noise floor that is never reported as 0, noise floor diagnostics, a modem ready in under a second, and this build number"
     },
     {
       "board": "Heltec V3",
