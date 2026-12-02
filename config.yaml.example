@@ -780,6 +780,18 @@ duty_cycle:
   # shared_budget: true
 
 # Storage Configuration
+# OpenCoreHop: a wired bridge between repeaters, besides the radios.
+# MeshCore repeaters can be joined by a wire: the firmware's bridge hands every
+# packet the repeater sends to the other end, and treats what comes up the wire
+# as heard. This is the same bridge, with a local TCP socket as the wire and the
+# firmware's RS232 bridge frames (0xC0 0x3E, length, packet, Fletcher-16). It
+# does not use up a radio: a node with one antenna or several has it besides.
+# Never the same packet twice, never back what came from the wire. Off by default.
+# bridge_port:
+#   enabled: true
+#   host: 127.0.0.1               # loopback: the other end runs on this machine
+#   port: 5058
+
 # OpenCoreHop: how the links to the neighbouring repeaters hold up over time.
 # On a schedule, one zero-hop discovery request is sent; each repeater in range
 # answers, and both directions of the link are kept (how well it heard this

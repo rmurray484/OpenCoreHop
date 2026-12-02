@@ -114,6 +114,7 @@ class RepeaterDaemon:
         self.neighbor_scope_helper = None
         self.neighbors_publisher = None
         self.link_watch = None
+        self.bridge_port = None
         self.login_helper = None
         self.text_helper = None
         self.path_helper = None
@@ -827,6 +828,21 @@ class RepeaterDaemon:
             )
             self.neighbors_publisher.start()
             logger.info("Neighbors publisher initialized")
+
+            # OpenCoreHop: the wired bridge port, besides the radios.
+            try:
+                from repeater.bridge_port import BridgePort
+
+                self.bridge_port = BridgePort(
+                    self.config,
+                    deliver=self._bridge_port_deliver,
+                    packet_hash=self._bridge_port_hash,
+                )
+                self.dispatcher.set_packet_sent_callback(self.bridge_port.on_packet_sent)
+                self.dispatcher.add_raw_packet_subscriber(self.bridge_port.on_packet_heard)
+                await self.bridge_port.start()
+            except Exception as e:
+                logger.warning(f"Bridge port not started: {e}")
 
             # OpenCoreHop: the links to the neighbouring repeaters, measured on a schedule.
             try:
@@ -1622,6 +1638,30 @@ class RepeaterDaemon:
 
         return stats
 
+    @staticmethod
+    def _bridge_port_hash(raw: bytes):
+        """The hash a repeater knows a packet by, or None when the bytes are not a packet."""
+        from openhop_core.protocol import Packet
+
+        try:
+            packet = Packet()
+            if not packet.read_from(raw):
+                return None
+            return packet.calculate_packet_hash().hex()
+        except Exception:
+            return None
+
+    def _bridge_port_deliver(self, raw: bytes) -> None:
+        """Treat a packet that came up the bridge as heard, as the firmware's bridge does."""
+        from repeater.bridge_port import INGRESS_ID, WIRE_RSSI, WIRE_SNR
+
+        dispatcher = self.dispatcher
+        if dispatcher is None or not getattr(dispatcher, "_rx_enabled", True):
+            return
+        asyncio.get_running_loop().create_task(
+            dispatcher._process_received_packet(raw, WIRE_RSSI, WIRE_SNR, rx_radio_id=INGRESS_ID)
+        )
+
     def _companion_storage_dir(self) -> "str | None":
         """Filesystem path companion clients should see storage figures for."""
         try:
@@ -2209,6 +2249,12 @@ class RepeaterDaemon:
             await self._shutdown_step(
                 "http server", asyncio.to_thread(self.http_server.stop), timeout=3
             )
+
+        if self.bridge_port:
+            try:
+                await self.bridge_port.stop()
+            except Exception as e:
+                logger.warning(f"Error stopping bridge port: {e}")
 
         if self.link_watch:
             try:
