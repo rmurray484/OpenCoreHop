@@ -113,6 +113,7 @@ class RepeaterDaemon:
         self.discovery_helper = None
         self.neighbor_scope_helper = None
         self.neighbors_publisher = None
+        self.link_watch = None
         self.login_helper = None
         self.text_helper = None
         self.path_helper = None
@@ -826,6 +827,20 @@ class RepeaterDaemon:
             )
             self.neighbors_publisher.start()
             logger.info("Neighbors publisher initialized")
+
+            # OpenCoreHop: the links to the neighbouring repeaters, measured on a schedule.
+            try:
+                from repeater.link_watch import LinkWatch
+
+                self.link_watch = LinkWatch(
+                    self.config,
+                    self.discovery_helper,
+                    resolve_storage_dir(self.config, config_path=getattr(self, "config_path", None)),
+                    local_pubkey=lambda: self.local_identity.get_public_key().hex(),
+                )
+                self.link_watch.start()
+            except Exception as e:
+                logger.warning(f"Link watch not started: {e}")
 
             # Optional pyMC_Glass integration loop (inform/control plane)
             self.glass_handler = GlassHandler(
@@ -2194,6 +2209,12 @@ class RepeaterDaemon:
             await self._shutdown_step(
                 "http server", asyncio.to_thread(self.http_server.stop), timeout=3
             )
+
+        if self.link_watch:
+            try:
+                await self.link_watch.stop()
+            except Exception as e:
+                logger.warning(f"Error stopping link watch: {e}")
 
         # Stop the neighbours publication loop.
         if self.neighbors_publisher:

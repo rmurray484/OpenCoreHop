@@ -780,6 +780,15 @@ duty_cycle:
   # shared_budget: true
 
 # Storage Configuration
+# OpenCoreHop: how the links to the neighbouring repeaters hold up over time.
+# On a schedule, one zero-hop discovery request is sent; each repeater in range
+# answers, and both directions of the link are kept (how well it heard this
+# node, how well this node heard it). Shown on the Neighbors page. Off by
+# default, because it transmits: one short packet per measurement.
+# link_watch:
+#   enabled: true
+#   interval_minutes: 60          # 10 to 1440
+
 storage:
   # Directory for persistent storage files (SQLite, RRD).
   # Use a writable path for local/dev (e.g. "./var/openhop_repeater" or "~/var/openhop_repeater").
