@@ -104,19 +104,16 @@ def test_a_message_for_a_node_that_looks_away_is_kept_and_written(tmp_path):
     assert (tmp_path / "mailbox.json").stat().st_mode & 0o777 == 0o600
 
 
-def test_a_destination_that_was_around_is_left_to_the_sender(tmp_path):
+def test_a_node_heard_a_moment_before_and_silent_since_has_just_gone_away(tmp_path):
     clock = Clock()
     box = make(tmp_path, clock=clock)
     box.observe(heard("B2"))
-    clock.now += 300
+    clock.now += 60
     box.observe(message())
     settle(box, clock)
-    assert held(box) == []
-    # Heard only long before: it counts as away.
-    clock.now += 3600
-    box.observe(message(raw="aa02"))
-    settle(box, clock)
     assert held(box) == [("A1", "B2", "waiting", 0)]
+    # Having been heard before the message does not send it out again.
+    assert step(box) == 0
 
 
 def test_a_sign_of_delivery_within_the_window_means_nothing_is_kept(tmp_path):

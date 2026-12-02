@@ -13,8 +13,10 @@ exactly as it would have the first time.
 What it can know without reading:
 
 * who it is for and who it is from, as one-byte hashes at the head of the packet;
-* that the destination looked away: nothing was heard from it shortly before
-  or after the message, and no acknowledgement or returned path went by;
+* that the destination looked away: in the minutes after the message nothing
+  was heard from it, and no acknowledgement or returned path went by. Having
+  heard it a moment before proves nothing: a node that has just been switched
+  off is exactly the case this is for;
 * that the destination is back: a packet from it is heard.
 
 What is never kept: a message to or from a repeater, a room server or a sensor
@@ -53,8 +55,6 @@ MAX_ATTEMPTS = 6
 
 # After a message, how long a sign of delivery is waited for before it is kept.
 SETTLE_SECONDS = 180.0
-# A destination heard this shortly before the message is taken to be in range.
-PRESENT_BEFORE_SECONDS = 900.0
 # Two messages of the same length between the same nodes this close together
 # are one message and its retries: only the last is kept.
 RETRY_GAP_SECONDS = 120.0
@@ -354,9 +354,6 @@ class Mailbox:
             if now - row["t"] < SETTLE_SECONDS:
                 still.append(row)
                 continue
-            last = self._heard.get(row["dst"])
-            if last is not None and row["t"] - PRESENT_BEFORE_SECONDS <= last:
-                continue  # the destination was around: the sender's own retries deal with it
             for_same = [held for held in self._held if held["dst"] == row["dst"]]
             if len(self._held) >= MAX_HELD or len(for_same) >= MAX_HELD_PER_DESTINATION:
                 logger.warning("Message from %s to %s not kept: the box is full", row["src"], row["dst"])
