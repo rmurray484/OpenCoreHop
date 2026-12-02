@@ -32,6 +32,7 @@ class Sender:
 @pytest.fixture(autouse=True)
 def no_spacing(monkeypatch):
     monkeypatch.setattr(mailbox, "SPACING_SECONDS", 0)
+    monkeypatch.setattr(mailbox, "STAGGER_SECONDS", 0)
 
 
 def make(tmp_path, clock=None, sender=None, config=None, infrastructure=(), local=("0A",)):
@@ -236,6 +237,47 @@ def test_it_gives_up_after_too_many_tries_or_too_many_days(tmp_path):
     clock2.now += 2 * 86400 + 1
     step(box2)
     assert held(box2) == [] and box2.status()["expired"] == 1
+
+
+def test_two_repeaters_that_keep_the_same_message_do_not_both_send_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(mailbox, "STAGGER_SECONDS", 10)
+    monkeypatch.setattr(mailbox.random, "uniform", lambda low, high: high)
+    clock, sender = Clock(), Sender()
+    box = make(tmp_path, clock=clock, sender=sender)
+    box.observe(message())
+    settle(box, clock)
+    box.observe(heard("B2"))
+    # It waits its random moment before sending.
+    assert step(box) == 0 and sender.sent == []
+    # Meanwhile the other repeater sends the very same message: this one stands back.
+    clock.now += 4
+    box.observe(message(raw="aa01ee", packet_hash="haa01"))
+    assert held(box) == [("A1", "B2", "sent", 0)]
+    clock.now += 10
+    assert step(box) == 0 and sender.sent == []
+    # The destination answers the sender: delivered, without this repeater having sent anything.
+    box.observe(heard("B2", PATH, dst="A1"))
+    assert held(box) == [] and box.status()["delivered"] == 1 and sender.sent == []
+
+
+def test_when_the_other_repeater_gets_no_answer_this_one_takes_its_turn(tmp_path, monkeypatch):
+    monkeypatch.setattr(mailbox, "STAGGER_SECONDS", 10)
+    monkeypatch.setattr(mailbox.random, "uniform", lambda low, high: high)
+    clock, sender = Clock(), Sender()
+    box = make(tmp_path, clock=clock, sender=sender)
+    box.observe(message())
+    settle(box, clock)
+    box.observe(heard("B2"))
+    step(box)
+    box.observe(message(raw="aa01ee", packet_hash="haa01"))
+    clock.now += mailbox.ACK_WAIT_SECONDS + 1
+    step(box)
+    assert held(box) == [("A1", "B2", "waiting", 0)]
+    clock.now += mailbox.RETRY_AFTER_SECONDS
+    box.observe(heard("B2"))
+    step(box)
+    clock.now += 11
+    assert step(box) == 1 and sender.sent == ["haa01"]
 
 
 def test_a_send_that_fails_counts_as_a_try_and_the_message_stays(tmp_path):

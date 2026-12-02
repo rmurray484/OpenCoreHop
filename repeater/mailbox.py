@@ -28,6 +28,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import time
 from pathlib import Path
 from typing import Awaitable, Callable, Iterable, Optional
@@ -63,6 +64,10 @@ ACK_WAIT_SECONDS = 45.0
 RETRY_AFTER_SECONDS = 600.0
 # Between two kept messages sent in a row.
 SPACING_SECONDS = 6.0
+# Several repeaters may keep the same message. Each waits a random moment before
+# sending it again, so that the first to send is heard by the others, which then
+# stand back and wait for the acknowledgement with it.
+STAGGER_SECONDS = 15.0
 TICK_SECONDS = 5.0
 
 STATE_WAITING = "waiting"
@@ -287,7 +292,21 @@ class Mailbox:
             return
         packet_hash = record.get("packet_hash") or raw
         if packet_hash in self._known:
-            return  # a message this box keeps or kept, on its way out again
+            # A message this box keeps or kept, on the air again. Heard from
+            # another repeater that keeps it too: that one has just sent it, so
+            # this box does not, and waits for the acknowledgement with it.
+            if received:
+                for row in self._held:
+                    if row.get("hash") == packet_hash and row["state"] == STATE_WAITING:
+                        row["state"] = STATE_SENT
+                        row["last_try"] = now
+                        row.pop("go_at", None)
+                        logger.info(
+                            "Kept message from %s to %s sent again by another repeater: standing back",
+                            row["src"],
+                            row["dst"],
+                        )
+            return
         length = record.get("length") or len(raw) // 2
         # A retry of the message before: it replaces it.
         self._pending = [
@@ -357,6 +376,7 @@ class Mailbox:
         for row in self._held:
             if row["state"] == STATE_SENT and now - row["last_try"] > ACK_WAIT_SECONDS:
                 row["state"] = STATE_WAITING  # no acknowledgement: it waits for the next occasion
+                row.pop("go_at", None)
             if now - row["t"] > limit or row["attempts"] >= MAX_ATTEMPTS:
                 self.expired_count += 1
                 self._dirty = True
@@ -375,6 +395,11 @@ class Mailbox:
             if last is None or last <= row["t"] or last <= row["last_try"]:
                 continue  # not heard since the message, or since the last try
             if row["last_try"] and now - row["last_try"] < RETRY_AFTER_SECONDS:
+                continue
+            # Not at once: a random moment first, in case another repeater sends it.
+            if "go_at" not in row:
+                row["go_at"] = now + random.uniform(0.0, STAGGER_SECONDS)
+            if now < row["go_at"]:
                 continue
             out.append(row)
         return sorted(out, key=lambda row: row["t"])
@@ -398,6 +423,7 @@ class Mailbox:
             except Exception as exc:  # noqa: BLE001 - a radio that is being restarted
                 logger.warning("Kept message not sent again: %s", exc)
             row["attempts"] += 1
+            row.pop("go_at", None)
             row["last_try"] = self._clock()
             self._dirty = True
             if ok:
