@@ -843,6 +843,9 @@ class RepeaterDaemon:
                 storage = getattr(self.repeater_handler, "storage", None)
                 if storage is not None:
                     storage.packet_observer = self.mailbox.observe
+                from repeater.companion.bridge import RepeaterCompanionBridge as _Bridge
+
+                _Bridge.sent_observer = self.mailbox.note_sent
                 self.mailbox.start()
             except Exception as e:
                 logger.warning(f"Mailbox not started: {e}")

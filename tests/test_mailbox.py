@@ -277,6 +277,63 @@ def test_when_the_other_repeater_gets_no_answer_this_one_takes_its_turn(tmp_path
     assert step(box) == 1 and sender.sent == ["haa01"]
 
 
+def ack_of(code):
+    return {"type": ACK, "rssi": -40, "transmitted": False, "payload": code + "00c9"}
+
+
+def test_a_message_written_on_this_node_is_done_only_by_its_own_acknowledgement(tmp_path):
+    clock, sender = Clock(), Sender()
+    box = make(tmp_path, clock=clock, sender=sender, local=("0A", "BF"))
+    # The expected acknowledgement 0xD5A889ED travels on the air as ed 89 a8 d5.
+    box.note_sent(bytes.fromhex("bfd1"), bytes.fromhex("8e01"), 0xD5A889ED)
+    box.observe(message(src="BF", dst="8E", received=False))
+    # Somebody else's acknowledgement goes by: it is not taken for this message's.
+    clock.now += 5
+    box.observe(ack_of("11223344"))
+    settle(box, clock)
+    assert held(box) == [("BF", "8E", "waiting", 0)]
+
+    box.observe(heard("8E"))
+    step(box)
+    assert held(box) == [("BF", "8E", "sent", 1)]
+    clock.now += 2
+    box.observe(ack_of("11223344"))
+    assert held(box) == [("BF", "8E", "sent", 1)]
+    box.observe(ack_of("ed89a8d5"))
+    assert held(box) == [] and box.status()["delivered"] == 1
+
+
+def test_the_note_and_the_packet_pair_up_in_either_order_and_survive_a_restart(tmp_path):
+    clock = Clock()
+    box = make(tmp_path, clock=clock, local=("0A", "BF"))
+    box.observe(message(src="BF", dst="8E", received=False))
+    clock.now += 1
+    box.note_sent(bytes.fromhex("bf"), bytes.fromhex("8e"), bytes.fromhex("ed89a8d5"))
+    # A note for another pair, or a late one, changes nothing; bad values are ignored.
+    box.note_sent(bytes.fromhex("bf"), bytes.fromhex("77"), 5)
+    box.note_sent(None, None, None)
+    box.note_sent(bytes.fromhex("bf"), bytes.fromhex("8e"), 0)
+    settle(box, clock)
+    asyncio.run(box.stop())
+    again = make(tmp_path, clock=clock, local=("0A", "BF"))
+    # Its own acknowledgement settles it even though this box has not sent it again yet.
+    again.observe(ack_of("ed89a8d5"))
+    assert held(again) == [] and again.status()["delivered"] == 1
+
+
+def test_a_relayed_message_never_takes_the_acknowledgement_of_a_local_one(tmp_path):
+    clock = Clock()
+    box = make(tmp_path, clock=clock, local=("0A", "BF"))
+    box.note_sent(bytes.fromhex("bf"), bytes.fromhex("8e"), 0xD5A889ED)
+    # Relayed, between the same two hashes by coincidence: no acknowledgement is known for it.
+    box.observe(message(src="BF", dst="8E", received=True))
+    settle(box, clock)
+    again = json.loads(json.dumps(box.status()))
+    assert [r["state"] for r in again["held"]] == ["waiting"]
+    box.save()
+    assert json.loads((tmp_path / "mailbox.json").read_text())["held"][0]["ack"] is None
+
+
 def test_a_send_that_fails_counts_as_a_try_and_the_message_stays(tmp_path):
     clock, sender = Clock(), Sender(ok=False)
     box = make(tmp_path, clock=clock, sender=sender)

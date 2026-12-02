@@ -66,6 +66,10 @@ def _to_json_safe(value: Any) -> Any:
 class RepeaterCompanionBridge(CompanionBridge):
     """CompanionBridge that persists and loads prefs (full NodePrefs) via SQLite JSON blob."""
 
+    # OpenCoreHop: told of each private message a companion sends, with the
+    # acknowledgement it expects (the box of kept messages). One for all bridges.
+    sent_observer: Optional[Callable[..., None]] = None
+
     def __init__(
         self,
         identity,
@@ -176,6 +180,12 @@ class RepeaterCompanionBridge(CompanionBridge):
             "expected_ack": event.expected_ack,
         }
         self._queue_history(msg)
+        observer = type(self).sent_observer
+        if observer is not None and event.channel_idx is None and event.expected_ack and event.recipient_key:
+            try:
+                observer(self.get_public_key(), event.recipient_key, event.expected_ack)
+            except Exception as e:  # noqa: BLE001 - history goes on whatever an observer does
+                logger.debug("Sent-message observer failed: %s", e)
 
     def _record_ack(self, crc, trip_ms=0, *_args, **_kwargs) -> None:
         """Queue the ACK of a sent message behind the row it confirms.

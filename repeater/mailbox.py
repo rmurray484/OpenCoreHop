@@ -64,6 +64,9 @@ ACK_WAIT_SECONDS = 45.0
 RETRY_AFTER_SECONDS = 600.0
 # Between two kept messages sent in a row.
 SPACING_SECONDS = 6.0
+# A message written on this node and the packet that carries it are told to the
+# box separately, a moment apart: they are paired when this close together.
+PAIRING_SECONDS = 10.0
 # Several repeaters may keep the same message. Each waits a random moment before
 # sending it again, so that the first to send is heard by the others, which then
 # stand back and wait for the acknowledgement with it.
@@ -145,6 +148,8 @@ class Mailbox:
         self._next_id = 1
         # Packet hashes this box has kept: the same packet heard or sent again is not a new message.
         self._known: dict = {}
+        # Messages written on this node: (src, dst) -> (when, the acknowledgement it expects).
+        self._expected: dict = {}
         self._dirty = False
         self._task: Optional[asyncio.Task] = None
         self._running = False
@@ -186,7 +191,7 @@ class Mailbox:
         self._dirty = False
         return {
             "held": [
-                {k: row.get(k) for k in ("t", "src", "dst", "raw", "hash", "length", "received", "attempts", "last_try")}
+                {k: row.get(k) for k in ("t", "src", "dst", "raw", "hash", "ack", "length", "received", "attempts", "last_try")}
                 for row in self._held
             ],
             "delivered": self.delivered_count,
@@ -244,6 +249,32 @@ class Mailbox:
             return True
         return False
 
+    # -- messages written on this node ----------------------------------------
+
+    def note_sent(self, sender_key, recipient_key, expected_ack) -> None:
+        """A companion of this node sent a private message: here is the acknowledgement it expects.
+
+        For these messages delivery is then known exactly, instead of guessed
+        from an acknowledgement that names nobody. Never raises.
+        """
+        try:
+            src = _hash(bytes(sender_key)[:1].hex())
+            dst = _hash(bytes(recipient_key)[:1].hex())
+            if isinstance(expected_ack, (bytes, bytearray)):
+                ack = bytes(expected_ack)[:4].hex()
+            else:
+                ack = (int(expected_ack) & 0xFFFFFFFF).to_bytes(4, "little").hex()
+        except (TypeError, ValueError):
+            return
+        if not src or not dst or ack == "00000000":
+            return
+        now = self._clock()
+        self._expected = {k: v for k, v in self._expected.items() if now - v[0] <= PAIRING_SECONDS}
+        self._expected[(src, dst)] = (now, ack)
+        for row in self._pending:
+            if row["src"] == src and row["dst"] == dst and not row["received"] and now - row["t"] <= PAIRING_SECONDS:
+                row["ack"] = ack
+
     # -- every packet the repeater records passes here ------------------------
 
     def observe(self, record: dict) -> None:
@@ -270,13 +301,23 @@ class Mailbox:
             # The destination returning its path to the sender: it got the message.
             self._delivered(lambda row: row["dst"] == src and row["src"] == dst, "its path came back")
         elif kind == PAYLOAD_ACK and received:
-            # An acknowledgement names nobody: it is credited to what was just sent.
-            self._delivered(
-                lambda row: now - row.get("last_try", row["t"]) <= ACK_WAIT_SECONDS
-                if row.get("state") == STATE_SENT
-                else now - row["t"] <= ACK_WAIT_SECONDS,
-                "an acknowledgement went by",
-            )
+            code = str(record.get("payload") or "")[:8].lower()
+            exact = len(code) == 8 and any(row.get("ack") == code for row in self._pending + self._held)
+            if exact:
+                # The acknowledgement of a message written on this node: known for certain.
+                self._delivered(lambda row: row.get("ack") == code, "its own acknowledgement came back", sure=True)
+            else:
+                # An acknowledgement names nobody: it is credited to what was just sent,
+                # but never to a message whose own acknowledgement is known.
+                self._delivered(
+                    lambda row: not row.get("ack")
+                    and (
+                        now - row.get("last_try", row["t"]) <= ACK_WAIT_SECONDS
+                        if row.get("state") == STATE_SENT
+                        else now - row["t"] <= ACK_WAIT_SECONDS
+                    ),
+                    "an acknowledgement went by",
+                )
         elif kind == PAYLOAD_TXT_MSG:
             self._message(record, now, src, dst, received)
 
@@ -319,19 +360,21 @@ class Mailbox:
                 and now - row["t"] <= RETRY_GAP_SECONDS
             )
         ]
-        self._pending.append(
-            {"t": now, "src": src, "dst": dst, "raw": raw, "hash": packet_hash, "length": length, "received": received}
-        )
+        row = {"t": now, "src": src, "dst": dst, "raw": raw, "hash": packet_hash, "length": length, "received": received}
+        noted = self._expected.get((src, dst))
+        if not received and noted and now - noted[0] <= PAIRING_SECONDS:
+            row["ack"] = noted[1]
+        self._pending.append(row)
 
     def _back(self, who: str) -> None:
         """A packet from `who` was heard: what waits for it may go, and nothing new is kept for it."""
         self._pending = [row for row in self._pending if row["dst"] != who]
 
-    def _delivered(self, matches: Callable[[dict], bool], why: str) -> None:
+    def _delivered(self, matches: Callable[[dict], bool], why: str, sure: bool = False) -> None:
         self._pending = [row for row in self._pending if not matches(row)]
         kept = []
         for row in self._held:
-            if row["state"] == STATE_SENT and matches(row):
+            if (sure or row["state"] == STATE_SENT) and matches(row):
                 self.delivered_count += 1
                 self._dirty = True
                 logger.info(
