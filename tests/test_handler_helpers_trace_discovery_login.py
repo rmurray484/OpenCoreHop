@@ -297,6 +297,27 @@ def test_discovery_request_filter_match_and_mismatch():
     helper._send_discovery_response.assert_called_once_with(2, 2, 2.3, True)
 
 
+def test_discovery_request_of_our_own_session_is_not_answered():
+    """A node hears nothing while it sends: answering its own request would cover the neighbours' answers."""
+    helper = DiscoveryHelper(
+        local_identity=FakeIdentity(0x42), packet_injector=AsyncMock(), node_type=2
+    )
+    helper._send_discovery_response = MagicMock()
+    session = helper.create_session(timeout=5, filter_mask=0x04)
+
+    helper._on_discovery_request(
+        {"tag": session["tag"], "filter": 0x04, "prefix_only": False, "snr": 0.0, "rssi": 0}
+    )
+    helper._send_discovery_response.assert_not_called()
+
+    # Somebody else's request, with another tag, is still answered.
+    other = (session["tag"] + 1) & 0xFFFFFFFF
+    helper._on_discovery_request(
+        {"tag": other, "filter": 0x04, "prefix_only": False, "snr": 3.0, "rssi": -90}
+    )
+    helper._send_discovery_response.assert_called_once_with(other, 2, 3.0, False)
+
+
 def test_discovery_request_without_identity_does_not_send():
     helper = DiscoveryHelper(local_identity=None, packet_injector=AsyncMock(), node_type=2)
     helper._send_discovery_response = MagicMock()

@@ -442,6 +442,13 @@ class DiscoveryHelper:
                 f"SNR={snr:+.1f}dB, RSSI={rssi}dBm"
             )
 
+            # OpenCoreHop: a request this node sent comes back to its own handler.
+            # Answering it put a packet on the air at the very moment the
+            # neighbours answer, and this node hears nothing while it sends.
+            if self._is_own_request(tag):
+                logger.debug("Own discovery request, not answered")
+                return
+
             # Check if filter matches our node type (repeater = 2, filter_mask = 0x04)
             filter_mask = 1 << self.node_type  # 1 << 2 = 0x04
             if (filter_byte & filter_mask) == 0:
@@ -457,6 +464,11 @@ class DiscoveryHelper:
 
         except Exception as e:
             logger.error(f"Error handling request: {e}")
+
+    def _is_own_request(self, tag) -> bool:
+        """True when `tag` is the tag of a discovery session this node started."""
+        with self._sessions_lock:
+            return any(session.get("tag") == tag for session in self._sessions.values())
 
     def _send_discovery_response(
         self,
