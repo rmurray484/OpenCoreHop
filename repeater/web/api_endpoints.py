@@ -52,6 +52,7 @@ from .node_export_endpoints import NodeExportAPIEndpoints
 from .ntp_endpoints import NtpAPIEndpoints
 from .tls_endpoints import TlsAPIEndpoints
 from .link_watch_endpoints import LinkWatchAPIEndpoints
+from .mailbox_endpoints import MailboxAPIEndpoints
 from .signal_endpoints import SignalAPIEndpoints
 from .os_update_endpoints import OsUpdateAPIEndpoints
 
@@ -293,6 +294,8 @@ class APIEndpoints:
         self.signal = SignalAPIEndpoints(self)
         # OpenCoreHop: nested object for /api/link_watch/* (links to the neighbours, over time)
         self.link_watch = LinkWatchAPIEndpoints(self)
+        # OpenCoreHop: nested object for /api/mailbox/* (private messages kept for a node that is away)
+        self.mailbox = MailboxAPIEndpoints(self)
         # OpenCoreHop: nested object for /api/node_export/* (whole node, one encrypted file)
         self.node_export = NodeExportAPIEndpoints(self)
         # OpenCoreHop: nested object for /api/meshcore_import/* (take over a MeshCore node by USB)

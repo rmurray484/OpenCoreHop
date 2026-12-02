@@ -1,0 +1,1 @@
+import{t as e}from"./dataService-Cxw3kpIS.js";export{e as useDataService};

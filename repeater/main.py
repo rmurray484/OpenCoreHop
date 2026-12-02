@@ -114,6 +114,7 @@ class RepeaterDaemon:
         self.neighbor_scope_helper = None
         self.neighbors_publisher = None
         self.link_watch = None
+        self.mailbox = None
         self.login_helper = None
         self.text_helper = None
         self.path_helper = None
@@ -827,6 +828,24 @@ class RepeaterDaemon:
             )
             self.neighbors_publisher.start()
             logger.info("Neighbors publisher initialized")
+
+            # OpenCoreHop: private messages kept for a node that is away.
+            try:
+                from repeater.mailbox import Mailbox
+
+                self.mailbox = Mailbox(
+                    self.config,
+                    resolve_storage_dir(self.config, config_path=getattr(self, "config_path", None)),
+                    self._mailbox_send,
+                    infrastructure_hashes=self._mailbox_infrastructure_hashes,
+                    local_hashes=self._mailbox_local_hashes,
+                )
+                storage = getattr(self.repeater_handler, "storage", None)
+                if storage is not None:
+                    storage.packet_observer = self.mailbox.observe
+                self.mailbox.start()
+            except Exception as e:
+                logger.warning(f"Mailbox not started: {e}")
 
             # OpenCoreHop: the links to the neighbouring repeaters, measured on a schedule.
             try:
@@ -1622,6 +1641,51 @@ class RepeaterDaemon:
 
         return stats
 
+    async def _mailbox_send(self, row: dict) -> bool:
+        """Put a kept private message on the air again, as this node sent it the first time."""
+        from openhop_core.protocol import Packet
+        from openhop_core.protocol.packet_utils import PathUtils
+
+        from repeater.mailbox import prepare_for_replay
+
+        packet = Packet()
+        if not packet.read_from(bytes.fromhex(row["raw"])):
+            return False
+        if row.get("received") and not prepare_for_replay(
+            packet, self.local_hash_bytes, PathUtils.encode_path_len
+        ):
+            return False
+        if not self.router:
+            return False
+        return bool(await self.router.inject_packet(packet))
+
+    def _mailbox_infrastructure_hashes(self) -> list:
+        """Hashes of the known repeaters, room servers and sensors: their messages are administration."""
+        storage = getattr(self.repeater_handler, "storage", None)
+        reader = getattr(storage, "get_neighbors", None)
+        try:
+            table = reader() if callable(reader) else {}
+        except Exception:
+            table = {}
+        out = []
+        for key, info in (table or {}).items():
+            if not isinstance(info, dict):
+                continue
+            kind = str(info.get("contact_type") or "").lower()
+            if info.get("is_repeater") or (kind and "chat" not in kind and "companion" not in kind):
+                out.append(str(key)[:2])
+        return out
+
+    def _mailbox_local_hashes(self) -> list:
+        """Hashes of this node's own identities: what is for them has arrived."""
+        out = [f"{self.local_hash:02X}"] if isinstance(getattr(self, "local_hash", None), int) else []
+        try:
+            for entry in self.identity_manager.list_identities():
+                out.append(str(entry.get("hash", ""))[2:4])
+        except Exception:
+            pass
+        return out
+
     def _companion_storage_dir(self) -> "str | None":
         """Filesystem path companion clients should see storage figures for."""
         try:
@@ -2209,6 +2273,12 @@ class RepeaterDaemon:
             await self._shutdown_step(
                 "http server", asyncio.to_thread(self.http_server.stop), timeout=3
             )
+
+        if self.mailbox:
+            try:
+                await self.mailbox.stop()
+            except Exception as e:
+                logger.warning(f"Error stopping mailbox: {e}")
 
         if self.link_watch:
             try:
