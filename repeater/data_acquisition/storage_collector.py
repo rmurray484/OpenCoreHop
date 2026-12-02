@@ -167,8 +167,6 @@ class StorageCollector:
         # rate-limit stats dict the sidebar's advert tier reads.
         self.advert_stats_getter = None
         self.modem_status_getter: Callable[[], list[str]] | None = None
-        # OpenCoreHop: told of every packet record as it is made (the box of kept messages).
-        self.packet_observer: Callable[[dict], None] | None = None
         self._last_noise_floor_dbm: Optional[float] = None
         self._stats_broadcast_seq = 0
         self._ws_stats_broadcast_interval_sec: float = 5.0
@@ -380,12 +378,6 @@ class StorageCollector:
             f"Recording packet: type={packet_record.get('type')}, "
             f"transmitted={packet_record.get('transmitted')}"
         )
-        observer = getattr(self, "packet_observer", None)
-        if observer is not None:
-            try:
-                observer(packet_record)
-            except Exception as e:  # noqa: BLE001 - recording goes on whatever an observer does
-                logger.debug(f"Packet observer failed: {e}")
         self._submit_db(self._record_packet_blocking, packet_record, skip_mqtt, tx_egress)
 
     def _submit_db(self, fn, *args):

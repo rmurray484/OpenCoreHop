@@ -780,18 +780,6 @@ duty_cycle:
   # shared_budget: true
 
 # Storage Configuration
-# OpenCoreHop: private messages kept for a node that is away.
-# A private message this repeater sends or relays, whose destination shows no
-# sign of life (nothing heard from it, no acknowledgement, no returned path),
-# is kept and sent again, unchanged, when a packet from that destination is
-# heard. The repeater cannot read the messages: they stay encrypted end to end.
-# Never kept: messages to or from a repeater, a room server or a sensor (remote
-# administration), and messages for this node's own identities. Kept in
-# mailbox.json beside the database. Off by default, because it transmits.
-# mailbox:
-#   enabled: true
-#   keep_days: 7                  # 1 to 30; a message is given up after that, or after 6 tries
-
 # OpenCoreHop: how the links to the neighbouring repeaters hold up over time.
 # On a schedule, one zero-hop discovery request is sent; each repeater in range
 # answers, and both directions of the link are kept (how well it heard this
