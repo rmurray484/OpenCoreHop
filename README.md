@@ -30,6 +30,7 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - The service waits for the system clock at start, 30 s at most, so a repeater with no Internet still starts.
 - MQTT packets are kept while a broker is unreachable and sent on reconnect.
 - True values for the repeater's own transmissions and for zero-hop packets; a 0 dBm noise floor reading is treated as no reading.
+- What the node sends itself (its own adverts, the adverts and posts of its rooms, its companions' messages) is reported to the brokers as sent (`"direction": "tx"`, no signal level), never as a reception. On a node that hosts the repeater, the rooms and the companions nobody else can report them: without this they looked silent on any map fed by MQTT.
 - CPU usage on the System Stats page is the real system load, not the cost of the page's own request.
 - Packets delivered to a local identity are no longer counted as drops; routine events are no longer logged as faults.
 - Offline map tiles and a neighbour radar in the web console.

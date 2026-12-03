@@ -337,9 +337,11 @@ def test_stop_kills_term_ignoring_descendant_even_after_parent_exit(tmp_path, pa
         runtime.start("openhop.demo")
         proc = runtime._handles["openhop.demo"].process
         deadline = time.monotonic() + 5
-        while not marker.exists() and time.monotonic() < deadline:
+        # OpenCoreHop: the child creates the file, then writes its pid. On a busy machine
+        # the file can be seen empty in between: wait for the number, not for the file.
+        while not (marker.exists() and marker.read_text().strip()) and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert marker.exists()
+        assert marker.exists() and marker.read_text().strip()
         pid = int(marker.read_text())
         time.sleep(0.15)
         if parent_exits:

@@ -25,9 +25,11 @@ class PacketRecord:
     route: str
     payload_len: str
     raw: str
-    SNR: str
-    RSSI: str
-    score: str
+    # OpenCoreHop: None for a packet this node sent itself ("direction": "tx"). A send
+    # has no signal level, and the key is then left out rather than filled with a zero.
+    SNR: Optional[str]
+    RSSI: Optional[str]
+    score: Optional[str]
     duration: str
     hash: str
     # Multi-radio only: which interface carried this packet. A single-radio
@@ -86,12 +88,15 @@ class PacketRecord:
             rx_radio_id = packet_record.get("rx_radio_id") or None
             tx_radio_ids = cls._tx_radio_ids(packet_record)
 
+        # OpenCoreHop: what this node sent itself is reported as sent, never as heard.
+        own_send = cls.is_own_send(packet_record)
+
         return cls(
             origin=origin,
             origin_id=origin_id,
             timestamp=dt.isoformat(),
             type="PACKET",
-            direction="rx",
+            direction="tx" if own_send else "rx",
             time=dt.strftime("%H:%M:%S"),
             date=dt.strftime("%-d/%-m/%Y"),
             len=str(len(packet_record["raw_packet"]) // 2),
@@ -99,14 +104,31 @@ class PacketRecord:
             route=route,
             payload_len=str(packet_record.get("payload_length", 0)),
             raw=packet_record["raw_packet"],
-            SNR=str(packet_record.get("snr", 0)),
-            RSSI=str(packet_record.get("rssi", 0)),
-            score=str(int(packet_record.get("score", 0) * 1000)),
+            SNR=None if own_send else str(packet_record.get("snr", 0)),
+            RSSI=None if own_send else str(packet_record.get("rssi", 0)),
+            score=None if own_send else str(int((packet_record.get("score", 0) or 0) * 1000)),
             duration=str(int(round(airtime_ms))),
             hash=packet_record.get("packet_hash", ""),
             rx_radio_id=rx_radio_id,
             tx_radio_ids=tx_radio_ids,
         )
+
+    @staticmethod
+    def is_own_send(packet_record: dict) -> bool:
+        """True for a packet this node originated and really put on the air (OpenCoreHop).
+
+        Its own advert, a room's advert or post, a companion's message: the radio
+        never received these, so the record carries no signal level. Without them
+        an observer that also hosts the repeater, the rooms and the companions tells
+        the brokers nothing about any of them: nobody else hears them for it.
+        A relayed packet is not one of these: it was heard first, and is reported
+        as heard.
+        """
+        if not packet_record.get("transmitted"):
+            return False
+        if packet_record.get("rssi") is not None or packet_record.get("snr") is not None:
+            return False
+        return bool(packet_record.get("local_origin") or packet_record.get("local_transmission"))
 
     @staticmethod
     def _tx_radio_ids(packet_record: dict) -> Optional[List[str]]:

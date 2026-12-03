@@ -546,9 +546,11 @@ class StorageCollector:
             if packet_type is None:
                 logger.error("Cannot publish to mqtt: packet_record missing 'type' field")
                 return
-            if packet_record.get("rssi") is None or packet_record.get("snr") is None:
-                # Not a radio reception (sent or created on this node): an observer only
-                # reports what it receives.
+            if (
+                packet_record.get("rssi") is None or packet_record.get("snr") is None
+            ) and not PacketRecord.is_own_send(packet_record):
+                # Neither heard on a radio nor sent by this node (a copy handed to an
+                # identity hosted here, a send that never left): nothing to report.
                 return
 
             node_name = self.config.get("repeater", {}).get("node_name", "Unknown")

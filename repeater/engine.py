@@ -719,8 +719,8 @@ class RepeaterHandler(BaseHandler):
                     DropReason.PATH_TOO_LONG,
                 )
                 skip_mqtt = drop_reason in invalid_reasons if drop_reason else False
-                # An observer reports what it receives; its own sends are not receptions.
-                skip_mqtt = skip_mqtt or local_transmission
+                # OpenCoreHop: its own sends are published too, as sent ("direction": "tx",
+                # no signal level), never as receptions. See PacketRecord.is_own_send.
                 self.storage.record_packet(packet_record, skip_mqtt=skip_mqtt, tx_egress=tx_egress)
             except Exception as e:
                 logger.error(f"Failed to store packet record: {e}")

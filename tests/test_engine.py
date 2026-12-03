@@ -1658,8 +1658,10 @@ class TestNeighbourLinkObservation:
         assert handler.neighbour_link_tracker.snapshot() == []
 
     @pytest.mark.asyncio
-    async def test_local_transmission_has_no_rssi_snr_and_is_not_published(self, handler):
-        """A packet sent from here was never received: no RSSI/SNR, not an MQTT reception."""
+    async def test_local_transmission_that_never_left_has_no_signal_and_is_not_reported(self, handler):
+        """A packet sent from here was never received: no RSSI/SNR. Refused by no_tx, it is not reported."""
+        from repeater.data_acquisition.storage_utils import PacketRecord
+
         handler.config["repeater"]["mode"] = "no_tx"
         pkt = _make_hashed_flood_packet(["11", "22"], hash_size=1)
 
@@ -1668,7 +1670,30 @@ class TestNeighbourLinkObservation:
         record = handler.storage.record_packet.call_args.args[0]
         assert record["rssi"] is None and record["snr"] is None and record["score"] is None
         assert record["local_origin"] is True
-        assert handler.storage.record_packet.call_args.kwargs["skip_mqtt"] is True
+        assert not record["transmitted"]
+        assert PacketRecord.is_own_send(record) is False  # nothing went on the air
+
+    @pytest.mark.asyncio
+    async def test_local_transmission_that_went_on_the_air_is_reported_as_sent(self, handler):
+        """OpenCoreHop: its own sends reach the brokers as sent, never as receptions.
+
+        A node that hosts the repeater, the rooms and the companions is the only one
+        that can report them: nobody else hears them for it.
+        """
+        from repeater.data_acquisition.storage_utils import PacketRecord
+
+        handler.config["repeater"]["mode"] = "forward"
+        pkt = _make_hashed_flood_packet(["11", "22"], hash_size=1)
+
+        with patch("repeater.engine.asyncio.sleep", new_callable=AsyncMock):
+            await handler(pkt, {"rssi": 0, "snr": 0.0}, local_transmission=True)
+            await asyncio.sleep(0)
+
+        record = handler.storage.record_packet.call_args.args[0]
+        assert record["transmitted"] is True
+        assert record["rssi"] is None and record["snr"] is None and record["local_origin"] is True
+        assert handler.storage.record_packet.call_args.kwargs["skip_mqtt"] is False
+        assert PacketRecord.is_own_send(record) is True
 
     @pytest.mark.asyncio
     async def test_placeholder_zero_metadata_is_not_a_reception(self, handler):
