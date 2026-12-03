@@ -1674,11 +1674,11 @@ class TestNeighbourLinkObservation:
         assert PacketRecord.is_own_send(record) is False  # nothing went on the air
 
     @pytest.mark.asyncio
-    async def test_local_transmission_that_went_on_the_air_is_reported_as_sent(self, handler):
-        """OpenCoreHop: its own sends reach the brokers as sent, never as receptions.
+    async def test_local_transmission_that_went_on_the_air_is_left_to_the_collector(self, handler):
+        """OpenCoreHop: the engine no longer withholds its own sends; the collector decides.
 
-        A node that hosts the repeater, the rooms and the companions is the only one
-        that can report them: nobody else hears them for it.
+        It reports this node's adverts to its neighbours as sent and nothing else of
+        its own sends (PacketRecord.is_own_send): a text flood such as this one is not.
         """
         from repeater.data_acquisition.storage_utils import PacketRecord
 
@@ -1693,7 +1693,9 @@ class TestNeighbourLinkObservation:
         assert record["transmitted"] is True
         assert record["rssi"] is None and record["snr"] is None and record["local_origin"] is True
         assert handler.storage.record_packet.call_args.kwargs["skip_mqtt"] is False
-        assert PacketRecord.is_own_send(record) is True
+        assert PacketRecord.is_own_send(record) is False  # a flood, and not an advert
+        # The same record, had it been this node's advert to its neighbours:
+        assert PacketRecord.is_own_send({**record, "type": 4, "route": 2}) is True
 
     @pytest.mark.asyncio
     async def test_placeholder_zero_metadata_is_not_a_reception(self, handler):

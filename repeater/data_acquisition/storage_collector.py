@@ -549,8 +549,8 @@ class StorageCollector:
             if (
                 packet_record.get("rssi") is None or packet_record.get("snr") is None
             ) and not PacketRecord.is_own_send(packet_record):
-                # Neither heard on a radio nor sent by this node (a copy handed to an
-                # identity hosted here, a send that never left): nothing to report.
+                # Not heard on a radio, and not one of this node's own adverts to its
+                # neighbours (see PacketRecord.is_own_send): nothing to report.
                 return
 
             node_name = self.config.get("repeater", {}).get("node_name", "Unknown")
