@@ -721,7 +721,8 @@ class RepeaterHandler(BaseHandler):
                 skip_mqtt = drop_reason in invalid_reasons if drop_reason else False
                 # OpenCoreHop: its own sends are never published as receptions. The collector
                 # reports this node's adverts to its neighbours as sent ("direction": "tx",
-                # no signal level) and nothing else of them. See PacketRecord.is_own_send.
+                # at the level of a link with no radio) and nothing else of them. See
+                # PacketRecord.is_own_send.
                 self.storage.record_packet(packet_record, skip_mqtt=skip_mqtt, tx_egress=tx_egress)
             except Exception as e:
                 logger.error(f"Failed to store packet record: {e}")

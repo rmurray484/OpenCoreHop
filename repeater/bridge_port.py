@@ -55,6 +55,9 @@ SEEN_MAX = 4000
 # The label a packet from the bridge carries where a packet from a radio carries the radio's id.
 INGRESS_ID = "bridge"
 # A packet from the wire has no signal level. These stand for "heard well".
+# OpenCoreHop: one convention for every link that does not go through a radio, the
+# wire of this port and the inside of the node alike (an advert an identity hosted
+# here sends is reported to the brokers at this level, see PacketRecord).
 WIRE_RSSI = -60
 WIRE_SNR = 10.0
 

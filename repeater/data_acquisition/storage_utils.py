@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import List, Optional
 
+from repeater.bridge_port import WIRE_RSSI, WIRE_SNR
+
 
 @dataclass
 class PacketRecord:
@@ -25,8 +27,9 @@ class PacketRecord:
     route: str
     payload_len: str
     raw: str
-    # OpenCoreHop: None for a packet this node sent itself ("direction": "tx"). A send
-    # has no signal level, and the key is then left out rather than filled with a zero.
+    # OpenCoreHop: for a packet this node sent itself ("direction": "tx"), SNR and RSSI
+    # are the level of a link that does not go through a radio (bridge_port.WIRE_*);
+    # score is None, and the key is then left out rather than filled with a zero.
     SNR: Optional[str]
     RSSI: Optional[str]
     score: Optional[str]
@@ -89,7 +92,9 @@ class PacketRecord:
             tx_radio_ids = cls._tx_radio_ids(packet_record)
 
         # OpenCoreHop: an advert this node sent to its neighbours is reported as sent,
-        # never as heard.
+        # never as heard. No radio measured it: it carries the level every link that
+        # does not go through a radio is reported at (WIRE_RSSI, WIRE_SNR), as the
+        # bridge port does for a packet that came up the wire.
         own_send = cls.is_own_send(packet_record)
 
         return cls(
@@ -105,8 +110,8 @@ class PacketRecord:
             route=route,
             payload_len=str(packet_record.get("payload_length", 0)),
             raw=packet_record["raw_packet"],
-            SNR=None if own_send else str(packet_record.get("snr", 0)),
-            RSSI=None if own_send else str(packet_record.get("rssi", 0)),
+            SNR=str(WIRE_SNR) if own_send else str(packet_record.get("snr", 0)),
+            RSSI=str(WIRE_RSSI) if own_send else str(packet_record.get("rssi", 0)),
             score=None if own_send else str(int((packet_record.get("score", 0) or 0) * 1000)),
             duration=str(int(round(airtime_ms))),
             hash=packet_record.get("packet_hash", ""),
@@ -127,7 +132,8 @@ class PacketRecord:
         Without it an observer that also hosts the repeater, the rooms and the
         companions says nothing about any of them, and they look silent on a map
         fed by MQTT though they advertise every few hours. The radio never received
-        the packet: it is reported as sent, with no signal level.
+        the packet: it is reported as sent, at the level of a link that does not go
+        through a radio (see ``from_packet_record``).
 
         This is what MeshCore's own observer firmware reports of itself, and no more:
         - a flood this node originates is not reported as sent. A neighbour repeats

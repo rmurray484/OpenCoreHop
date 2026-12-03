@@ -45,6 +45,8 @@ class ProtocolRequestHelper:
         neighbor_tracker=None,
         config=None,
         sensor_manager=None,
+        modem_vitals=None,
+        room_counters=None,
     ):
 
         self.identity_manager = identity_manager
@@ -55,6 +57,12 @@ class ProtocolRequestHelper:
         self.neighbor_tracker = neighbor_tracker
         self.config = config or {}
         self.sensor_manager = sensor_manager
+        # OpenCoreHop: a callable handing back what the modem last said about itself
+        # (temperature_c, supply_mv), or None. It must not block: see last_vitals.
+        self.modem_vitals = modem_vitals
+        # OpenCoreHop: a callable taking a room's hash byte and handing back
+        # (posts stored, pushes sent) since the room started, or None.
+        self.room_counters = room_counters
 
         # Dictionary of core handlers keyed by dest_hash
         self.handlers = {}
@@ -74,7 +82,7 @@ class ProtocolRequestHelper:
 
         # Build request handlers dict
         request_handlers = {
-            REQ_TYPE_GET_STATUS: self._handle_get_status,
+            REQ_TYPE_GET_STATUS: self._make_handle_get_status(hash_byte, identity_type),
             REQ_TYPE_GET_TELEMETRY_DATA: self._handle_get_telemetry,
             REQ_TYPE_GET_ACCESS_LIST: self._make_handle_get_access_list(identity_acl),
             REQ_TYPE_GET_NEIGHBOURS: self._handle_get_neighbours,
@@ -171,8 +179,42 @@ class ProtocolRequestHelper:
             logger.error(f"Error processing protocol request: {e}", exc_info=True)
             return False
 
-    def _handle_get_status(self, client, timestamp: int, req_data: bytes):
-        """Build 56-byte RepeaterStats (firmware layout from MeshCore simple_repeater/MyMesh.h)."""
+    def _make_handle_get_status(self, hash_byte: int, identity_type: str):
+        """The status handler of one identity: a room answers as a room, not as a repeater."""
+        if identity_type != "room_server":
+            return self._handle_get_status
+
+        def _handler(client, timestamp: int, req_data: bytes):
+            return self._handle_get_status(client, timestamp, req_data, room_hash=hash_byte)
+
+        return _handler
+
+    def _room_counts(self, room_hash: int):
+        """(posts stored, pushes sent) of a room hosted here, each kept to a uint16."""
+        getter = self.room_counters
+        counts = None
+        if callable(getter):
+            try:
+                counts = getter(room_hash)
+            except Exception as exc:
+                logger.debug("Could not read room counters: %s", exc)
+        try:
+            posted, pushed = counts
+            return int(posted) & 0xFFFF, int(pushed) & 0xFFFF
+        except (TypeError, ValueError):
+            return 0, 0
+
+    def _handle_get_status(self, client, timestamp: int, req_data: bytes, room_hash=None):
+        """Build the status reply: 56-byte RepeaterStats, or 52-byte ServerStats for a room.
+
+        Firmware layouts, from MeshCore simple_repeater/MyMesh.h and
+        simple_room_server/MyMesh.cpp. The two are the same up to the duplicate
+        counters; a repeater then gives its receive airtime and receive errors,
+        a room the posts it stored and the pushes it sent. OpenCoreHop: a room
+        hosted here used to answer in the repeater's layout, so whoever read its
+        status as a room's found the node's receive airtime where the post
+        counters belong.
+        """
         # RepeaterStats: uint16 batt, uint16 curr_tx_queue_len, int16 noise_floor, int16 last_rssi,
         # uint32 n_packets_recv, n_packets_sent, total_air_time_secs, total_up_time_secs,
         # n_sent_flood, n_sent_direct, n_recv_flood, n_recv_direct,
@@ -181,7 +223,7 @@ class ProtocolRequestHelper:
 
         # Battery Readings: uses first configured sensor that reports bus/pack voltage.
         readings = self._get_sensor_readings()
-        batt = int(min(max(self._battery_voltage(readings) * 1000, 0), 0xFFFF))
+        batt = int(min(max(self._supply_voltage(readings) * 1000, 0), 0xFFFF))
 
         # Uptime: use engine start_time when available (fixes wrong "20521 days" from time.time())
         if self.engine and hasattr(self.engine, "start_time"):
@@ -258,9 +300,8 @@ class ProtocolRequestHelper:
         elif self.radio:
             n_recv_errors = int(getattr(self.radio, "crc_error_count", 0) or 0)
 
-        # Pack 56-byte RepeaterStats (layout matches firmware)
-        stats = struct.pack(
-            "<HHhhIIIIIIIIHhHHII",
+        # What a repeater and a room have in common (48 bytes, same layout in both).
+        common = (
             batt,  # battery in mV
             0,  # curr_tx_queue_len (TODO)
             noise_floor,
@@ -277,9 +318,15 @@ class ProtocolRequestHelper:
             last_snr,
             n_direct_dups,
             n_flood_dups,
-            total_rx_air_time_secs,
-            n_recv_errors,
         )
+        if room_hash is None:
+            # 56-byte RepeaterStats
+            stats = struct.pack(
+                "<HHhhIIIIIIIIHhHHII", *common, total_rx_air_time_secs, n_recv_errors
+            )
+        else:
+            # 52-byte ServerStats: uint16 n_posted, uint16 n_post_push
+            stats = struct.pack("<HHhhIIIIIIIIHhHHHH", *common, *self._room_counts(room_hash))
 
         logger.debug(
             "GET_STATUS: uptime=%ds, noise=%ddBm, rssi=%ddBm, snr=%.1fdB, rx=%s, tx=%s",
@@ -302,8 +349,11 @@ class ProtocolRequestHelper:
         voltage entry on TELEM_CHANNEL_SELF is always emitted. Environment
         sensors are appended only when the mask grants environment access.
 
-        The firmware's MCU-temperature append is intentionally not mirrored: only
-        configured sensors are reported.
+        OpenCoreHop: every identity a node hosts lives on the node's modem, so each
+        answers with that board's real figures, as the firmware does with its own
+        (``board.getBattMilliVolts()``, then ``board.getMCUTemperature()`` on
+        TELEM_CHANNEL_SELF after the sensors, whatever the permissions). With no
+        modem figures to hand, the answer is what it was: sensors only, 0.0 V floor.
         """
         # Inverse mask -> permission mask (firmware: perm_mask = ~payload[1]).
         inverse_mask = req_data[0] if len(req_data) >= 1 else 0
@@ -315,9 +365,9 @@ class ProtocolRequestHelper:
 
         readings = self._get_sensor_readings()
 
-        # Base voltage entry: configured UPS/battery voltage when available,
-        # else 0.0 V (voltage-only floor, mirroring the companion self-telemetry).
-        lpp = bytearray(encode_voltage(TELEM_CHANNEL_SELF, self._battery_voltage(readings)))
+        # Base voltage entry: configured UPS/battery voltage when available, else
+        # the modem board's own supply reading, else 0.0 V (voltage-only floor).
+        lpp = bytearray(encode_voltage(TELEM_CHANNEL_SELF, self._supply_voltage(readings)))
 
         # One channel per sensor reading (matches firmware channel assignment).
         if perm_mask & TELEM_PERM_ENVIRONMENT:
@@ -329,6 +379,11 @@ class ProtocolRequestHelper:
                 if entry:
                     lpp.extend(entry)
                     channel += 1
+
+        # The board's own temperature, last, as the firmware appends it.
+        temperature = self._modem_figure("temperature_c")
+        if temperature is not None:
+            lpp.extend(encode_temperature(TELEM_CHANNEL_SELF, temperature))
 
         logger.debug(
             "GET_TELEMETRY: perm_mask=0x%02X, %d LPP bytes",
@@ -347,6 +402,34 @@ class ProtocolRequestHelper:
         except Exception as exc:
             logger.debug("Could not read sensor summary: %s", exc)
             return []
+
+    def _modem_figure(self, key: str):
+        """A figure the modem last gave about itself, as a float, or None."""
+        getter = self.modem_vitals
+        if not callable(getter):
+            return None
+        try:
+            vitals = getter()
+        except Exception as exc:
+            logger.debug("Could not read modem vitals: %s", exc)
+            return None
+        value = vitals.get(key) if isinstance(vitals, dict) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
+
+    def _supply_voltage(self, readings) -> float:
+        """What this node runs on, in volts: a configured sensor first, else the modem board.
+
+        A UPS or battery sensor says more about the node than the board's own input,
+        so it wins when there is one. Without one, the modem's supply reading is the
+        figure a device running the firmware on that same board would report.
+        """
+        voltage = self._battery_voltage(readings)
+        if voltage > 0.0:
+            return voltage
+        millivolts = self._modem_figure("supply_mv")
+        return millivolts / 1000.0 if millivolts and millivolts > 0 else 0.0
 
     @staticmethod
     def _battery_voltage(readings) -> float:

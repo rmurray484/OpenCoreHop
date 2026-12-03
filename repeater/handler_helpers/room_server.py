@@ -226,6 +226,12 @@ class RoomServer:
         self.next_client_idx = 0
         self.next_push_time = 0
 
+        # OpenCoreHop: what a room tells whoever asks for its status, as the firmware's
+        # room server does (_num_posted, _num_post_pushes): posts stored and pushes
+        # sent since it started. Counts only, never what was written.
+        self.num_posted = 0
+        self.num_post_pushes = 0
+
         # Cleanup tracking
         self.last_cleanup_time = time.time()
         self.cleanup_interval = 600  # Cleanup every 10 minutes
@@ -327,6 +333,7 @@ class RoomServer:
             )
 
             if msg_id:
+                self.num_posted += 1
                 logger.info(
                     # OpenCoreHop: who and how long, never what: the journal is not
                     # the place for what people write to each other.
@@ -535,6 +542,9 @@ class RoomServer:
                     expected_crc=expected_ack_crc,
                     ack_timeout_s=ack_timeout,
                 )
+                # Counted once handed to the radio, acknowledged or not, as the
+                # firmware counts it in pushPostToClient.
+                self.num_post_pushes += 1
             finally:
                 # SAFETY: Release the transmission lock on every path (ACK,
                 # timeout, or exception during the send).

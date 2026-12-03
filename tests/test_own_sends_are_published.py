@@ -14,6 +14,7 @@ and 3 floods as "tx", and nothing else.
 from unittest.mock import MagicMock, patch
 
 from repeater.data_acquisition.storage_collector import StorageCollector
+from repeater.bridge_port import WIRE_RSSI, WIRE_SNR
 from repeater.data_acquisition.storage_utils import PacketRecord
 
 ADVERT, TEXT, CONTROL = 4, 2, 11
@@ -66,16 +67,18 @@ def published(collector) -> dict:
     return collector.mqtt_handler.publish_packet.call_args.args[0]
 
 
-def test_an_advert_sent_to_the_neighbours_is_published_as_sent_with_no_signal_level(tmp_path):
+def test_an_advert_sent_to_the_neighbours_is_published_as_sent_at_the_level_of_a_link_with_no_radio(tmp_path):
     collector = a_collector(tmp_path)
     collector._publish_packet_sync(sent(), skip_mqtt=False)
     message = published(collector)
     assert message["direction"] == "tx" and message["type"] == "PACKET" and message["route"] == "D"
     assert message["raw"] == bytes(range(40)).hex() and message["len"] == "40"
     assert message["duration"] == "123" and message["packet_type"] == str(ADVERT)
-    # A send has no signal level: the keys are left out, not filled with zeros.
-    assert set(message) | {"timestamp"} == RECEPTION_KEYS - {"SNR", "RSSI", "score"}
-    assert "SNR" not in message and "RSSI" not in message and "score" not in message
+    # No radio measured a send. It carries the one level every link that does not go
+    # through a radio is reported at, the bridge port's, never zeros and never a guess.
+    assert (message["SNR"], message["RSSI"]) == (str(WIRE_SNR), str(WIRE_RSSI)) == ("10.0", "-60")
+    assert set(message) | {"timestamp"} == RECEPTION_KEYS - {"score"}
+    assert "score" not in message
 
 
 def test_a_reception_is_published_exactly_as_before(tmp_path):

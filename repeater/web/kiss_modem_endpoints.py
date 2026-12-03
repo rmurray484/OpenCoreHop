@@ -317,8 +317,41 @@ class _VitalsCache:
         with self._lock:
             self._at = None
 
+    def peek(self) -> Optional[dict]:
+        """The last round kept, however old, without asking the modem anything."""
+        with self._lock:
+            return dict(self._value) if isinstance(self._value, dict) else None
+
 
 _vitals = _VitalsCache()
+
+# How old a round may be and still be told to the mesh as the modem's present state.
+# The recorder asks every RECORD_EVERY seconds; three missed rounds and it is history.
+LAST_VITALS_MAX_AGE = 900.0
+
+
+def last_vitals(
+    max_age: float = LAST_VITALS_MAX_AGE,
+    cache: Optional["_VitalsCache"] = None,
+    clock: Callable[[], float] = time.time,
+) -> Optional[dict]:
+    """What the modem last said about itself, for whoever must answer at once.
+
+    OpenCoreHop. The repeater, the rooms and the companions a node hosts all live
+    on this one board: asked for their telemetry over the mesh, they answer with
+    its real temperature and supply voltage, as a device running MeshCore's
+    firmware answers with its own. This never talks to the modem (a mesh request
+    is answered from the event loop, and a serial round trip there would hold up
+    every packet): it hands back the last round the recorder or a screen got,
+    or None when there is none, the modem is away, or the round is too old.
+    """
+    vitals = (cache if cache is not None else _vitals).peek()
+    if not vitals or not vitals.get("connected"):
+        return None
+    read_at = vitals.get("read_at")
+    if not isinstance(read_at, (int, float)) or not 0 <= clock() - read_at <= max_age:
+        return None
+    return vitals
 
 # The last band sweep, kept in memory for whoever opens the page next.
 SCAN_MIN_INTERVAL = 20.0

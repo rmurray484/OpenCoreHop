@@ -767,6 +767,8 @@ class RepeaterDaemon:
                 neighbor_tracker=self.advert_helper,
                 config=self.config,
                 sensor_manager=self.sensor_manager,
+                modem_vitals=self._last_modem_vitals,
+                room_counters=self._room_counters,
             )
             # Register repeater identity for protocol requests
             self.protocol_request_helper.register_identity(
@@ -1661,6 +1663,21 @@ class RepeaterDaemon:
         asyncio.get_running_loop().create_task(
             dispatcher._process_received_packet(raw, WIRE_RSSI, WIRE_SNR, rx_radio_id=INGRESS_ID)
         )
+
+    def _room_counters(self, room_hash: int):
+        """(posts stored, pushes sent) of the room with this hash byte, or None."""
+        rooms = getattr(self.text_helper, "room_servers", None) or {}
+        room = rooms.get(room_hash)
+        if room is None:
+            return None
+        return getattr(room, "num_posted", 0), getattr(room, "num_post_pushes", 0)
+
+    @staticmethod
+    def _last_modem_vitals():
+        """What the modem last said about itself (temperature, supply), without asking it."""
+        from repeater.web.kiss_modem_endpoints import last_vitals
+
+        return last_vitals()
 
     def _companion_storage_dir(self) -> "str | None":
         """Filesystem path companion clients should see storage figures for."""
