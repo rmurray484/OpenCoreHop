@@ -3599,8 +3599,17 @@ class APIEndpoints:
                     tx_power = as_int((radio or {}).get("tx_power"), "radio.tx_power")
                     if tx_power is None:
                         add_error("radio.tx_power", "TX power is required")
-                    elif tx_power < -9 or tx_power > 30:
-                        add_error("radio.tx_power", "TX power must be between -9 and +30 dBm")
+                    else:
+                        # OpenCoreHop: the limit of this node's radio, not of the protocol.
+                        from repeater import tx_power as _tx_power
+
+                        _top = _tx_power.limit_dbm(config_yaml)
+                        if tx_power < _tx_power.CHIP_MIN_DBM or tx_power > _top:
+                            add_error(
+                                "radio.tx_power",
+                                f"TX power must be between {_tx_power.CHIP_MIN_DBM} and +{_top} dBm "
+                                "for this radio (power of the chip, before any amplifier)",
+                            )
 
                     preamble_length = as_int(
                         (radio or {}).get("preamble_length"), "radio.preamble_length"

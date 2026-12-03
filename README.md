@@ -35,6 +35,8 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - Asked over the mesh, the repeater and the rooms a node hosts answer with the real figures of the board they live on: the modem's supply voltage in status and telemetry, and its processor's temperature in telemetry, as a device running MeshCore's firmware answers with its own. The figures come from the last round the modem answered; a request never waits on the serial port.
 - A room hosted by the node answers a status request in a room's layout, ending with the posts it stored and the pushes it sent (counts only), not in the repeater's.
 - A companion hosted by the node answers a contact that asks for its telemetry, when its owner allows it (denied, allowed to all, or to flagged contacts, as in MeshCore's companion firmware), with the same board figures. It used to stay silent whatever its settings.
+- A transmit power the radio would refuse is not stored, shown or sent. `radio.tx_power` is the power of the radio chip, before any amplifier: an SX126x takes -9 to 22 dBm, and so does a KISS modem unless `kiss.max_tx_power` says otherwise. `set tx 28` used to answer "OK" while the chip went on as before.
+- Help asked over the mesh comes back in one packet; a command-line reply too long for a packet is cut to fit instead of being lost.
 - CPU usage on the System Stats page is the real system load, not the cost of the page's own request.
 - Packets delivered to a local identity are no longer counted as drops; routine events are no longer logged as faults.
 - Offline map tiles and a neighbour radar in the web console.

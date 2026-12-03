@@ -208,7 +208,7 @@ class MeshCLI:
 
         # Help
         if command == "help" or command.startswith("help "):
-            return self._cmd_help(command)
+            return self._cmd_help(command, local=local)
 
         # System commands
         elif command == "reboot":
@@ -291,9 +291,48 @@ class MeshCLI:
 
     # ==================== Help Command ====================
 
-    def _cmd_help(self, command: str) -> str:
-        """Show available commands or detailed help for a specific command."""
+    # What one reply over the mesh can carry: the firmware's own reply buffer.
+    AIR_REPLY_BYTES = 160
+
+    # OpenCoreHop: asked over the mesh, the full help is 2 kB and no packet carries
+    # it (the request of 3 December 2026 got no answer at all). These fit one reply.
+    _AIR_HELP = (
+        "get <p>, set <p> <v>, advert, clock, ver, neighbors, discover.neighbors, "
+        "reboot. 'help get', 'help set' list the params. Full help: web console."
+    )
+    _AIR_HELP_TOPICS = {
+        "get": (
+            "get: name radio freq tx af repeat lat lon role owner.info advert.interval "
+            "flood.advert.interval flood.max path.hash.mode rxdelay txdelay multi.acks"
+        ),
+        "set": (
+            "set: name radio freq tx af repeat lat lon owner.info advert.interval "
+            "flood.advert.interval flood.max path.hash.mode rxdelay txdelay multi.acks"
+        ),
+    }
+
+    @classmethod
+    def fit_for_air(cls, text: str) -> str:
+        """A reply cut to what one packet carries, on a character boundary, never lost."""
+        raw = text.encode("utf-8")
+        if len(raw) <= cls.AIR_REPLY_BYTES:
+            return text
+        mark = "..."
+        cut = raw[: cls.AIR_REPLY_BYTES - len(mark)].decode("utf-8", errors="ignore")
+        return cut.rstrip() + mark
+
+    def _cmd_help(self, command: str, local: bool = True) -> str:
+        """Show available commands or detailed help for a specific command.
+
+        ``local`` is the operator's own console, which shows the whole of it. Over
+        the mesh the answer is the short one that fits a packet.
+        """
         parts = command.split(None, 1)
+        if not local:
+            if len(parts) == 2:
+                topic = parts[1].strip()
+                return self._AIR_HELP_TOPICS.get(topic) or self.fit_for_air(self._help_detail(topic))
+            return self._AIR_HELP
         if len(parts) == 2:
             return self._help_detail(parts[1])
 
@@ -768,7 +807,16 @@ class MeshCLI:
                 return "OK - restart repeater to apply"
 
             elif key == "tx":
-                self.config.setdefault("radio", {})["tx_power"] = int(value)
+                # OpenCoreHop: a power the radio would refuse is not stored. The chip
+                # would keep what it had while everything here said the new figure.
+                from repeater import tx_power
+
+                power = int(value)  # not a number: the general "invalid value" answer
+                refused = tx_power.refusal(power, self.config)
+                if refused:
+                    logger.warning("set tx %d refused: %s", power, refused)
+                    return f"Error: {refused}"
+                self.config.setdefault("radio", {})["tx_power"] = power
                 if not self._save_config_and_apply():
                     return "Error: Failed to save config"
                 return "OK - restart repeater to apply"

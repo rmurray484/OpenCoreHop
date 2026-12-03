@@ -884,6 +884,20 @@ def get_radio_for_board(board_config: dict):
             "tx_power": int(radio_cfg.get("tx_power", 14)),
             "preamble_length": int(radio_cfg.get("preamble_length", 32)),
         }
+        # OpenCoreHop: a KISS modem answers "OK" to a power its chip refuses and the
+        # chip keeps what it had. Hand it only what it takes, and say so.
+        from repeater import tx_power as _tx_power
+
+        _applied = _tx_power.applied_dbm(radio_config["tx_power"], board_config)
+        if _applied != radio_config["tx_power"]:
+            logger.warning(
+                "radio.tx_power is %d dBm but this radio takes %d to %d: %d dBm is applied",
+                radio_config["tx_power"],
+                _tx_power.CHIP_MIN_DBM,
+                _tx_power.limit_dbm(board_config),
+                _applied,
+            )
+            radio_config["tx_power"] = _applied
 
         # Optional KISS key-up / CSMA tuning, forwarded to the modem firmware (via
         # SetHardware) only when present so the wrapper keeps its own defaults otherwise.

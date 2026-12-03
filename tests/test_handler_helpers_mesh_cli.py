@@ -129,7 +129,10 @@ def test_handle_command_admin_and_prefix_behavior():
 def test_help_routing_and_basic_unknown_paths():
     cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr(), enable_regions=False)
 
-    assert "openHop CLI Commands" in cli._route_command("help")
+    # The whole help is the console's; over the mesh it is the one that fits a packet.
+    assert "openHop CLI Commands" in cli._route_command("help", local=True)
+    assert "No detailed help" in cli._route_command("help nope", local=True)
+    assert "openHop CLI Commands" not in cli._route_command("help")
     assert "No detailed help" in cli._route_command("help nope")
     assert cli._route_command("start ota").startswith("Error:")
     assert cli._route_command("sensor read").startswith("Error:")
@@ -1089,7 +1092,7 @@ def test_neighbor_remove_rejects_a_malformed_key(key):
 
 def test_neighbor_remove_help_lists_remove_all():
     cli, _ = _neighbor_cli()
-    assert "neighbor.remove all" in cli.handle_command(b"\x00" * 32, "help", True)
+    assert "neighbor.remove all" in cli.handle_command(b"\x00" * 32, "help", True, local=True)
 
 
 def test_neighbor_remove_all_reports_an_unreachable_store_instead_of_ok(tmp_path):

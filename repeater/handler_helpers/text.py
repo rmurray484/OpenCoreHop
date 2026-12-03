@@ -997,6 +997,18 @@ class TextHelper:
             TXT_TYPE_CLI_DATA = 0x01
             flags = TXT_TYPE_CLI_DATA << 2  # Upper 6 bits are txt_type
 
+            # OpenCoreHop: a reply too long for a packet used to raise and never
+            # leave. It is cut to what a packet carries, and the journal says so.
+            from .mesh_cli import MeshCLI
+
+            fitted = MeshCLI.fit_for_air(reply_text)
+            if fitted != reply_text:
+                logger.warning(
+                    "CLI reply of %d bytes cut to %d to fit a packet",
+                    len(reply_text.encode("utf-8")),
+                    len(fitted.encode("utf-8")),
+                )
+                reply_text = fitted
             reply_bytes = reply_text.encode("utf-8")
             plaintext = timestamp.to_bytes(4, "little") + bytes([flags]) + reply_bytes
 
