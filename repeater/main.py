@@ -1059,6 +1059,8 @@ class RepeaterDaemon:
                 # Share the dispatcher's served-region map so this bridge re-scopes
                 # its own flood replies to the region the request arrived under.
                 bridge.region_map = self._region_map
+                # Asked for its telemetry, the companion answers with the modem board's figures.
+                bridge.modem_vitals = self._last_modem_vitals
 
                 # Feed this bridge every pre-dedup copy of a flood reply so its
                 # return-path teacher can pick the best-received route rather than
@@ -1344,6 +1346,7 @@ class RepeaterDaemon:
         # Share the current served-region map (hot-reload path) so this bridge
         # re-scopes its flood replies to the region the request arrived under.
         bridge.region_map = self._region_map
+        bridge.modem_vitals = self._last_modem_vitals
 
         # Feed this bridge every pre-dedup copy of a flood reply so its
         # return-path teacher can pick the best-received route rather than

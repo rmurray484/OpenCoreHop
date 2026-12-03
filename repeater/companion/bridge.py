@@ -16,8 +16,25 @@ from enum import Enum
 from typing import Any, Callable, Optional
 
 from openhop_core.companion import CompanionBridge
-from openhop_core.companion.constants import TXT_TYPE_CLI_COMMAND, TXT_TYPE_CLI_DATA
+from openhop_core.companion.constants import (
+    TELEM_MODE_ALLOW_ALL,
+    TELEM_MODE_ALLOW_FLAGS,
+    TXT_TYPE_CLI_COMMAND,
+    TXT_TYPE_CLI_DATA,
+)
 from openhop_core.companion.models import MessageEvent
+from openhop_core.node.handlers.protocol_request import (
+    REQ_TYPE_GET_TELEMETRY_DATA,
+    SERVER_RESPONSE_DELAY_MS,
+    ProtocolRequestHandler,
+)
+from openhop_core.protocol.cayenne_lpp import TELEM_CHANNEL_SELF, encode_temperature, encode_voltage
+from openhop_core.protocol.constants import (
+    PAYLOAD_TYPE_REQ,
+    TELEM_PERM_BASE,
+    TELEM_PERM_ENVIRONMENT,
+    TELEM_PERM_LOCATION,
+)
 
 from repeater import __version__ as repeater_version
 
@@ -63,8 +80,51 @@ def _to_json_safe(value: Any) -> Any:
     return value
 
 
+class _Requester:
+    """A contact of the companion, as the request handler needs to see one.
+
+    Path and flags are read from the contact as it is now; the replay watermark
+    (``last_timestamp``) is kept here, for as long as the companion runs.
+    """
+
+    def __init__(self, contact) -> None:
+        self.contact = contact
+        self.last_timestamp = 0
+
+    @property
+    def public_key(self) -> bytes:
+        return self.contact.public_key_bytes
+
+    @property
+    def flags(self) -> int:
+        return int(getattr(self.contact, "flags", 0) or 0)
+
+    @property
+    def out_path(self) -> bytes:
+        return bytes(getattr(self.contact, "out_path", b"") or b"")
+
+    @property
+    def out_path_len(self) -> int:
+        return getattr(self.contact, "out_path_len", -1)
+
+
+class _CompanionRequestHandler(ProtocolRequestHandler):
+    """A companion answers a telemetry request and nothing else (firmware onContactRequest)."""
+
+    async def _handle_request(self, client, timestamp: int, req_type: int, req_data: bytes):
+        handler = self.request_handlers.get(req_type)
+        payload = handler(client, timestamp, req_data) if handler else None
+        if payload is None:
+            return None
+        return timestamp.to_bytes(4, "little") + bytes(payload)
+
+
 class RepeaterCompanionBridge(CompanionBridge):
     """CompanionBridge that persists and loads prefs (full NodePrefs) via SQLite JSON blob."""
+
+    # OpenCoreHop: a callable handing back what the node's modem last said about
+    # itself (temperature_c, supply_mv), or None. Set by the daemon. It must not block.
+    modem_vitals: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None
 
     def __init__(
         self,
@@ -110,6 +170,7 @@ class RepeaterCompanionBridge(CompanionBridge):
             radio_settings_getter=radio_settings_getter,
             max_tx_power_getter=max_tx_power_getter,
         )
+        self._install_request_handler(identity)
         # The companion CLI's `ver` names the openHop software; add the repeater
         # ahead of the core. An older core has no companion CLI to tell.
         add_version = getattr(getattr(self, "cli", None), "add_software_version", None)
@@ -135,6 +196,114 @@ class RepeaterCompanionBridge(CompanionBridge):
             on_send_confirmed = getattr(self, "on_send_confirmed", None)
             if callable(on_send_confirmed):
                 on_send_confirmed(self._record_ack)
+
+    # -- a contact asks this companion for its telemetry ---------------------------------
+    #
+    # OpenCoreHop. The core hands a companion its messages, adverts, paths and
+    # responses, but had no one to answer a request: a companion hosted here stayed
+    # silent where a device running MeshCore's companion firmware answers, when its
+    # owner allows it (companion_radio MyMesh::onContactRequest).
+
+    def _install_request_handler(self, identity) -> None:
+        self._requesters: dict[bytes, _Requester] = {}
+        self._replies: set = set()
+        handler = _CompanionRequestHandler(
+            local_identity=identity,
+            contacts=None,
+            get_clients_fn=self._requesters_with_hash,
+            request_handlers={REQ_TYPE_GET_TELEMETRY_DATA: self._answer_telemetry},
+            log_fn=logger.debug,
+        )
+
+        async def on_request(packet):
+            result = await handler(packet)
+            response = getattr(result, "response", None)
+            if response is not None and not self._retired:
+                # Sent a moment later, as a server's reply is, without holding up
+                # the router that handed us the request.
+                task = asyncio.get_running_loop().create_task(self._send_reply(response))
+                self._replies.add(task)
+                task.add_done_callback(self._replies.discard)
+            return result
+
+        self._handlers[PAYLOAD_TYPE_REQ] = on_request
+
+    def _requesters_with_hash(self, src_hash: int) -> list:
+        """The contacts whose key starts with this byte: only a contact is answered."""
+        found = []
+        for contact in self.contacts.get_all():
+            key = contact.public_key_bytes
+            if not key or key[0] != src_hash:
+                continue
+            requester = self._requesters.get(key)
+            if requester is None:
+                requester = self._requesters[key] = _Requester(contact)
+            requester.contact = contact
+            found.append(requester)
+        return found
+
+    def _telemetry_permissions(self, requester, req_data: bytes) -> int:
+        """What this contact may be told, as the firmware works it out.
+
+        Each of base, location and environment is denied, allowed to all, or
+        allowed to the contacts flagged for it (the flags sit one bit up, the
+        lowest being "favourite"). The request then narrows it with its own
+        inverse mask.
+        """
+        allowed_by_flags = requester.flags >> 1
+        permissions = 0
+        for mode, bit in (
+            (getattr(self.prefs, "telemetry_mode_base", 0), TELEM_PERM_BASE),
+            (getattr(self.prefs, "telemetry_mode_location", 0), TELEM_PERM_LOCATION),
+            (getattr(self.prefs, "telemetry_mode_environment", 0), TELEM_PERM_ENVIRONMENT),
+        ):
+            if mode == TELEM_MODE_ALLOW_ALL:
+                permissions |= bit
+            elif mode == TELEM_MODE_ALLOW_FLAGS:
+                permissions |= allowed_by_flags & bit
+        inverse_mask = req_data[0] if req_data else 0
+        return permissions & ~inverse_mask & 0xFF
+
+    def _modem_figure(self, key: str) -> Optional[float]:
+        getter = self.modem_vitals
+        if not callable(getter):
+            return None
+        try:
+            vitals = getter()
+        except Exception as exc:
+            logger.debug("Could not read modem vitals: %s", exc)
+            return None
+        value = vitals.get(key) if isinstance(vitals, Mapping) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
+
+    def _answer_telemetry(self, requester, timestamp: int, req_data: bytes) -> Optional[bytes]:
+        """CayenneLPP for a contact allowed the base telemetry; None, and silence, otherwise.
+
+        The companion lives on the node's modem board: its supply voltage, then
+        that board's processor temperature, as the firmware gives its own.
+        """
+        if not self._telemetry_permissions(requester, req_data) & TELEM_PERM_BASE:
+            return None
+        millivolts = self._modem_figure("supply_mv")
+        lpp = bytearray(
+            encode_voltage(TELEM_CHANNEL_SELF, millivolts / 1000.0 if millivolts and millivolts > 0 else 0.0)
+        )
+        temperature = self._modem_figure("temperature_c")
+        if temperature is not None:
+            lpp.extend(encode_temperature(TELEM_CHANNEL_SELF, temperature))
+        return bytes(lpp)
+
+    async def _send_reply(self, response) -> None:
+        try:
+            await asyncio.sleep(SERVER_RESPONSE_DELAY_MS / 1000.0)
+            if not self._retired:
+                await self._send_packet(response, wait_for_ack=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Telemetry reply not sent: %s", exc)
 
     def _record_history(self, event) -> None:
         """Record a received MessageEvent, ChannelMessageEvent or ChannelDataEvent.
