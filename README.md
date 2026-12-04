@@ -37,6 +37,8 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - A companion hosted by the node answers a contact that asks for its telemetry, when its owner allows it (denied, allowed to all, or to flagged contacts, as in MeshCore's companion firmware), with the same board figures. It used to stay silent whatever its settings.
 - A transmit power the radio would refuse is not stored, shown or sent. `radio.tx_power` is the power of the radio chip, before any amplifier: an SX126x takes -9 to 22 dBm, and so does a KISS modem unless `kiss.max_tx_power` says otherwise. `set tx 28` used to answer "OK" while the chip went on as before.
 - Help asked over the mesh comes back in one packet; a command-line reply too long for a packet is cut to fit instead of being lost.
+- A control packet that was heard and used (a neighbour's answer to the hourly link check) is no longer shown as "Dropped": never relayed is not dropped. In the packet list, a packet that names no sender says which kind it is ("DISCOVERY", "CHANNEL") instead of "????".
+- The status panel names what is up to date: the program on one line, the operating system and its waiting upgrades on another.
 - CPU usage on the System Stats page is the real system load, not the cost of the page's own request.
 - Packets delivered to a local identity are no longer counted as drops; routine events are no longer logged as faults.
 - Offline map tiles and a neighbour radar in the web console.

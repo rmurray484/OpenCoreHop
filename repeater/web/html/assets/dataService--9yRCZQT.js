@@ -1,0 +1,1 @@
+import{t as e}from"./dataService-Dsx14PBF.js";export{e as useDataService};

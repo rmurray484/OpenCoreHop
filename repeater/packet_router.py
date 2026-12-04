@@ -784,6 +784,12 @@ class PacketRouter:
             # to the engine. Discovery responses are injected as their own TX, so
             # this does not suppress them.
             packet.mark_do_not_retransmit()
+            # OpenCoreHop: never relayed is not dropped. Without a reason of its own
+            # the engine files it under "Marked do not retransmit", and the console
+            # showed every answer to the hourly link check as "Dropped", in red,
+            # though it had been heard and used.
+            if not getattr(packet, "drop_reason", None):
+                packet.drop_reason = DropReason.ZERO_HOP
             # Process control/discovery packet
             if self.daemon.discovery_helper:
                 await self.daemon.discovery_helper.control_handler(packet)
