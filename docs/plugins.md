@@ -283,6 +283,15 @@ Enabled UI plugins are served by Repeater at:
 Path traversal is rejected. Missing paths fall back to the manifest `ui.entry`
 document (SPA-friendly). Disabled plugins are not exposed.
 
+In the console (OpenCoreHop), each enabled plugin with a page gets an entry under
+**Plugin pages** in the menu, by its manifest `name`; the group shows only when
+there is at least one. The page opens inside the console, framed at
+`/plugin/{id}`, with *Reload* and *New tab*; the Plugins page still opens it in a
+new tab. The frame adds `?theme=light` or `?theme=dark` to the page address: a page
+may follow it to match the console, or ignore it. A page shown in the frame can
+tell with `window.self !== window.top` (for example to hide its own link back to
+the console).
+
 ## Uninstall
 
 Default **keeps** `data/`:
