@@ -15,6 +15,18 @@ from .storage_utils import PacketRecord
 
 logger = logging.getLogger("StorageCollector")
 
+# Whole keys of a packet's ends, found with this node's own private keys
+# (repeater/packet_peers.py). They say who talks to whom, which the packet alone does not:
+# for this node's own screens only, never in anything published.
+LOCAL_ONLY_PACKET_FIELDS = ("src_key", "dst_key")
+
+
+def without_local_only_fields(record: dict) -> dict:
+    """The record as it may leave this node."""
+    if not any(field in record for field in LOCAL_ONLY_PACKET_FIELDS):
+        return record
+    return {k: v for k, v in record.items() if k not in LOCAL_ONLY_PACKET_FIELDS}
+
 
 def _node_airtime_stats(repeater_handler) -> Optional[dict]:
     """The whole node's airtime figures, however old the handler is.
@@ -449,7 +461,8 @@ class StorageCollector:
         ``drop_reason`` would silence traces, duplicates and policy drops,
         which all carry a reason and are all packets an observer wants.
         """
-        self._publish_to_glass(packet_record, "packet")
+        published = without_local_only_fields(packet_record)
+        self._publish_to_glass(published, "packet")
 
         if self.websocket_available:
             try:
@@ -464,7 +477,7 @@ class StorageCollector:
             )
             return
 
-        self._publish_packet_to_mqtt(packet_record)
+        self._publish_packet_to_mqtt(published)
 
     # The heavy 24h SQL aggregate rides one beat in six (30s at the 5s
     # default): nobody reads a 24h cumulative at 5s resolution, and the

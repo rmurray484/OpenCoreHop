@@ -4179,10 +4179,32 @@ class APIEndpoints:
         try:
             limit = int(limit)
             packets = self._get_storage().get_recent_packets(limit=limit)
+            self._add_packet_peer_keys(packets)
             return self._success(packets, count=len(packets))
         except Exception as e:
             logger.error(f"Error getting recent packets: {e}")
             return self._error(e)
+
+    def _add_packet_peer_keys(self, packets: list) -> None:
+        """Add the whole keys of each packet's ends where this node can tell.
+
+        Found from the stored payload and this node's own keys (repeater/packet_peers.py),
+        never stored: the live screen names a packet's ends with them.
+        """
+        handler = getattr(self.daemon_instance, "repeater_handler", None)
+        resolver = getattr(handler, "packet_peers", None)
+        if resolver is None:
+            return
+        for packet in packets:
+            try:
+                src_key, dst_key = resolver.resolve_hex(packet.get("type"), packet.get("payload"))
+            except Exception as e:
+                logger.debug(f"Could not name the ends of a stored packet: {e}")
+                continue
+            if src_key:
+                packet["src_key"] = src_key
+            if dst_key:
+                packet["dst_key"] = dst_key
 
     @cherrypy.expose
     @cherrypy.tools.gzip(compress_level=6)

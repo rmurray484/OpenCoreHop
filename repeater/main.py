@@ -49,6 +49,7 @@ from repeater.handler_helpers import (
 from repeater.identity_manager import IdentityConfigurationError, IdentityManager, IdentitySpec
 from repeater.logging_utils import normalize_log_level
 from repeater.neighbors_publisher import NeighborsPublisher
+from repeater.packet_peers import PacketPeerResolver
 from repeater.packet_router import PacketRouter
 from repeater.region_map_builder import build_region_map, resolve_default_scope_key
 from repeater.sensors import SensorManager
@@ -221,6 +222,13 @@ class RepeaterDaemon:
             )
 
         return specs
+
+    def _known_node_keys(self) -> list:
+        """Public keys of every node this one has heard advertise (for PacketPeerResolver)."""
+        storage = getattr(self.repeater_handler, "storage", None)
+        if storage is None:
+            return []
+        return list((storage.get_neighbors() or {}).keys())
 
     def _preflight_configured_local_identities(self, local_identity) -> None:
         """Validate every configured local identity before stateful setup begins.
@@ -574,6 +582,10 @@ class RepeaterDaemon:
                 local_hash_bytes=self.local_hash_bytes,
                 send_advert_func=self.send_advert,
                 periodic_advert_tick_func=self.run_periodic_advert_scheduler_tick,
+            )
+            self.repeater_handler.packet_peers = PacketPeerResolver(
+                local_identities=self.identity_manager.identity_objects,
+                known_keys=self._known_node_keys,
             )
 
             # Storage now exists: build the served-region map and wire it into the

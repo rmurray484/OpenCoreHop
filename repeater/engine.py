@@ -198,6 +198,8 @@ class RepeaterHandler(BaseHandler):
         self.dispatcher = dispatcher
         self.local_hash = local_hash
         self.local_hash_bytes = local_hash_bytes or bytes([local_hash])
+        # Finds the whole keys of a packet's ends (repeater/packet_peers.py); set by the daemon.
+        self.packet_peers = None
         self.send_advert_func = send_advert_func
         self.periodic_advert_tick_func = periodic_advert_tick_func
         # One budget per channel; on a single-radio node this is the one manager
@@ -1021,6 +1023,17 @@ class RepeaterHandler(BaseHandler):
                 dst_hash = f"{payload[0]:02X}"
         return (src_hash, dst_hash)
 
+    def _packet_peer_keys(self, payload_type: int, payload) -> Tuple[Optional[str], Optional[str]]:
+        """Whole keys of the packet's ends where this node can tell, else (None, None)."""
+        resolver = self.packet_peers
+        if resolver is None or not payload:
+            return (None, None)
+        try:
+            return resolver.resolve(payload_type, payload)
+        except Exception as e:
+            logger.debug(f"Could not name the ends of a packet: {e}")
+            return (None, None)
+
     def _build_packet_record(
         self,
         packet: Packet,
@@ -1061,6 +1074,7 @@ class RepeaterHandler(BaseHandler):
             snr = None
         payload = getattr(packet, "payload", None)
         payload_len = len(payload or b"")
+        src_key, dst_key = self._packet_peer_keys(payload_type, payload)
         upstream_hash, upstream_hash_size = self.neighbour_link_tracker.get_upstream_peer_identity(
             packet,
             route_type,
@@ -1129,6 +1143,9 @@ class RepeaterHandler(BaseHandler):
             "path_hash": path_hash,
             "src_hash": src_hash,
             "dst_hash": dst_hash,
+            # For this node's own screens only; never published (storage_collector).
+            "src_key": src_key,
+            "dst_key": dst_key,
             "original_path": original_path_hashes or None,
             "forwarded_path": forwarded_path,
             "path_hash_size": path_hash_size,

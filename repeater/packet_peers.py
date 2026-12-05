@@ -1,0 +1,196 @@
+"""Who a packet is from and for, by whole public key, when this node can tell.
+
+A MeshCore datagram (request, response, text message, path) names its two ends by the first
+byte of their public keys only, so several nodes can fit one end. When one end is an identity
+hosted here (the repeater, a room, a companion), this node holds its private key, and only the
+secret it shares with the real other end opens the packet: its two-byte MAC checks out. Trying
+each known node that has the right first byte finds that end, the way a MeshCore radio picks
+the contact that sent it a message. A login (ANON_REQ) carries its sender's whole key; the same
+check finds which local identity it was for, or, for a login sent from here, which remote node.
+
+What this finds is for this node's own screens only: the storage collector keeps it out of
+everything published (MQTT, Glass), where it would tell an observer who talks to whom, which
+the packet alone does not.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
+
+from openhop_core.protocol.crypto import CryptoUtils
+from openhop_core.protocol.identity import Identity
+
+logger = logging.getLogger("PacketPeers")
+
+# Request, response, text message, path: dest hash (1) + src hash (1) + MAC + ciphertext.
+DATAGRAM_TYPES = frozenset({0x00, 0x01, 0x02, 0x08})
+ADVERT_TYPE = 0x04
+ANON_REQ_TYPE = 0x07
+KEY_SIZE = 32
+
+Ends = Tuple[Optional[str], Optional[str]]
+NO_ENDS: Ends = (None, None)
+
+
+class PacketPeerResolver:
+    """Find the whole keys of a packet's ends from the packet and this node's own keys.
+
+    ``local_identities`` returns the identities hosted here (objects with ``get_public_key``
+    and ``get_private_key``); one whose private key stays in a modem is skipped.
+    ``known_keys`` returns the public keys (bytes or hex) of the nodes this node has heard.
+    Both are read again at most every ``refresh_seconds``.
+    """
+
+    MAX_SECRETS = 4096
+
+    def __init__(
+        self,
+        local_identities: Callable[[], Iterable],
+        known_keys: Callable[[], Iterable],
+        refresh_seconds: float = 60.0,
+    ):
+        self._local_identities_fn = local_identities
+        self._known_keys_fn = known_keys
+        self._refresh_seconds = refresh_seconds
+        self._loaded_at = float("-inf")
+        self._locals: List[Tuple[bytes, bytes]] = []  # (public key, X25519 private key)
+        self._known: List[bytes] = []
+        self._secrets: Dict[Tuple[bytes, bytes], bytes] = {}
+
+    # -- what this node knows -------------------------------------------------------------
+
+    def _refresh(self) -> None:
+        now = time.monotonic()
+        if now - self._loaded_at < self._refresh_seconds:
+            return
+        self._loaded_at = now
+        locals_: List[Tuple[bytes, bytes]] = []
+        try:
+            for identity in self._local_identities_fn() or ():
+                try:
+                    public = bytes(identity.get_public_key())
+                    private = bytes(identity.get_private_key())
+                except Exception:
+                    continue  # a key held by a modem cannot be used here
+                if len(public) == KEY_SIZE and private:
+                    locals_.append((public, private))
+        except Exception as e:
+            logger.debug("Local identities unavailable: %s", e)
+        known: Dict[bytes, None] = {}
+        try:
+            for key in self._known_keys_fn() or ():
+                raw = _as_key(key)
+                if raw is not None:
+                    known[raw] = None
+        except Exception as e:
+            logger.debug("Known nodes unavailable: %s", e)
+        for public, _private in locals_:
+            known[public] = None
+        self._locals = locals_
+        self._known = list(known)
+
+    def _secret(self, local_public: bytes, local_private: bytes, peer: bytes) -> Optional[bytes]:
+        pair = (local_public, peer)
+        secret = self._secrets.get(pair)
+        if secret is None:
+            try:
+                secret = Identity(peer).calc_shared_secret(local_private)
+            except Exception:
+                return None
+            if len(self._secrets) >= self.MAX_SECRETS:
+                self._secrets.clear()
+            self._secrets[pair] = secret
+        return secret
+
+    def _opens(self, local: Tuple[bytes, bytes], peer: bytes, data: bytes) -> bool:
+        secret = self._secret(local[0], local[1], peer)
+        if not secret:
+            return False
+        try:
+            CryptoUtils.mac_then_decrypt(secret[:16], secret, data)
+            return True
+        except Exception:
+            return False
+
+    def _find(self, local_byte: int, peer_byte: int, data: bytes, peer_key: Optional[bytes] = None):
+        """The (local, peer) pair whose secret opens ``data``, or None.
+
+        ``peer_key`` fixes the peer when the packet carries its whole key.
+        """
+        for local in self._locals:
+            if local[0][0] != local_byte:
+                continue
+            peers = [peer_key] if peer_key is not None else self._known
+            for peer in peers:
+                if peer[0] != peer_byte or peer == local[0]:
+                    continue
+                if self._opens(local, peer, data):
+                    return local[0], peer
+        return None
+
+    # -- the packet -----------------------------------------------------------------------
+
+    def resolve(self, payload_type: int, payload) -> Ends:
+        """Return (src_key, dst_key) as upper-case hex, None where this node cannot tell."""
+        try:
+            data = bytes(payload or b"")
+        except (TypeError, ValueError):
+            return NO_ENDS
+        if payload_type == ADVERT_TYPE:
+            return (data[:KEY_SIZE].hex().upper(), None) if len(data) >= KEY_SIZE else NO_ENDS
+        if payload_type == ANON_REQ_TYPE:
+            return self._resolve_anon_req(data)
+        if payload_type in DATAGRAM_TYPES:
+            return self._resolve_datagram(data)
+        return NO_ENDS
+
+    def resolve_hex(self, payload_type, payload_hex) -> Ends:
+        """:meth:`resolve` for a stored packet, whose payload is hex text."""
+        try:
+            return self.resolve(int(payload_type), bytes.fromhex(payload_hex or ""))
+        except (TypeError, ValueError):
+            return NO_ENDS
+
+    def _resolve_datagram(self, data: bytes) -> Ends:
+        if len(data) < 4:
+            return NO_ENDS
+        self._refresh()
+        dst_byte, src_byte, sealed = data[0], data[1], data[2:]
+        found = self._find(dst_byte, src_byte, sealed)  # for an identity hosted here
+        if found:
+            local, peer = found
+            return peer.hex().upper(), local.hex().upper()
+        found = self._find(src_byte, dst_byte, sealed)  # sent by an identity hosted here
+        if found:
+            local, peer = found
+            return local.hex().upper(), peer.hex().upper()
+        return NO_ENDS
+
+    def _resolve_anon_req(self, data: bytes) -> Ends:
+        if len(data) < 1 + KEY_SIZE + 2:
+            return NO_ENDS
+        dst_byte, sender, sealed = data[0], data[1 : 1 + KEY_SIZE], data[1 + KEY_SIZE :]
+        sender_hex = sender.hex().upper()
+        self._refresh()
+        found = self._find(dst_byte, sender[0], sealed, peer_key=sender)  # a login to us
+        if found:
+            return sender_hex, found[0].hex().upper()
+        own = next((local for local in self._locals if local[0] == sender), None)
+        if own is not None:  # a login sent from here
+            for peer in self._known:
+                if peer[0] == dst_byte and peer != sender and self._opens(own, peer, sealed):
+                    return sender_hex, peer.hex().upper()
+        return sender_hex, None
+
+
+def _as_key(key) -> Optional[bytes]:
+    if isinstance(key, (bytes, bytearray)):
+        raw = bytes(key)
+    else:
+        try:
+            raw = bytes.fromhex(str(key))
+        except ValueError:
+            return None
+    return raw if len(raw) == KEY_SIZE else None

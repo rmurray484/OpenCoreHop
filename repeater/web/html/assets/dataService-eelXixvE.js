@@ -1,0 +1,1 @@
+import{t as e}from"./dataService-CROlI12T.js";export{e as useDataService};
