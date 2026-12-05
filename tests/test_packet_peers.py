@@ -3,6 +3,9 @@
 The case behind it, seen on a node on 2026-12-05: a companion and a repeater whose keys both
 start with the same two bytes, so a packet naming that first byte could be either. A packet sent
 to or from an identity hosted here opens only with the real peer's key.
+
+A channel packet is named after its channel, and a channel text after its sender, when a
+companion hosted here has the channel's key; the message itself is never kept.
 """
 
 import hashlib
@@ -11,12 +14,15 @@ from unittest.mock import MagicMock, patch
 
 from openhop_core.protocol.crypto import CryptoUtils
 from openhop_core.protocol.identity import Identity, LocalIdentity
+from openhop_core.protocol.utils import derive_channel_hash, normalize_channel_secret
 
 from repeater.data_acquisition.storage_collector import StorageCollector, without_local_only_fields
 from repeater.engine import RepeaterHandler
-from repeater.packet_peers import NO_ENDS, PacketPeerResolver
+from repeater.main import RepeaterDaemon
+from repeater.packet_peers import LOCAL_FIELDS, NO_CHANNEL, NO_ENDS, PacketPeerResolver
 
 REQUEST, RESPONSE, TEXT, ADVERT, ANON_REQ, PATH = 0x00, 0x01, 0x02, 0x04, 0x07, 0x08
+CHANNEL_TEXT, CHANNEL_DATA = 0x05, 0x06
 
 
 def _identity(label: str) -> LocalIdentity:
@@ -40,7 +46,9 @@ def _secret(sender: LocalIdentity, recipient_public: bytes) -> bytes:
     return Identity(recipient_public).calc_shared_secret(sender.get_private_key())
 
 
-def _datagram(sender: LocalIdentity, recipient_public: bytes, plaintext=b"hello there....!") -> bytes:
+def _datagram(
+    sender: LocalIdentity, recipient_public: bytes, plaintext=b"hello there....!"
+) -> bytes:
     secret = _secret(sender, recipient_public)
     sealed = CryptoUtils.encrypt_then_mac(secret[:16], secret, plaintext)
     return bytes([recipient_public[0], sender.get_public_key()[0]]) + sealed
@@ -147,7 +155,9 @@ def test_what_it_knows_is_read_again_only_after_a_while():
         calls.append(1)
         return [REMOTE_A.get_public_key()]
 
-    resolver = PacketPeerResolver(local_identities=lambda: [HOSTED], known_keys=known, refresh_seconds=60)
+    resolver = PacketPeerResolver(
+        local_identities=lambda: [HOSTED], known_keys=known, refresh_seconds=60
+    )
     payload = _datagram(REMOTE_A, HOSTED.get_public_key())
     for _ in range(5):
         assert resolver.resolve(TEXT, payload) == (_hex(REMOTE_A), _hex(HOSTED))
@@ -155,11 +165,140 @@ def test_what_it_knows_is_read_again_only_after_a_while():
 
 
 def test_the_engine_never_fails_a_record_over_it():
+    nothing = dict.fromkeys(LOCAL_FIELDS)
     broken = MagicMock()
-    broken.resolve.side_effect = RuntimeError("boom")
+    broken.describe.side_effect = RuntimeError("boom")
     handler = SimpleNamespace(packet_peers=broken)
-    assert RepeaterHandler._packet_peer_keys(handler, TEXT, b"\x01\x02\x03\x04") == (None, None)
-    assert RepeaterHandler._packet_peer_keys(SimpleNamespace(packet_peers=None), TEXT, b"\x01") == (None, None)
+    assert RepeaterHandler._packet_peer_fields(handler, TEXT, b"\x01\x02\x03\x04") == nothing
+    assert (
+        RepeaterHandler._packet_peer_fields(SimpleNamespace(packet_peers=None), TEXT, b"\x01")
+        == nothing
+    )
+
+
+def test_the_engine_records_what_the_resolver_found():
+    resolver = _resolver([HOSTED], [REMOTE_A])
+    handler = SimpleNamespace(packet_peers=resolver)
+    payload = _datagram(REMOTE_A, HOSTED.get_public_key())
+    fields = RepeaterHandler._packet_peer_fields(handler, TEXT, payload)
+    assert fields == {
+        "src_key": _hex(REMOTE_A),
+        "dst_key": _hex(HOSTED),
+        "channel_name": None,
+        "sender_name": None,
+    }
+
+
+# Channels.
+def _channel(name: str, secret: bytes):
+    return SimpleNamespace(name=name, secret=normalize_channel_secret(secret))
+
+
+def _sharing_a_hash_byte(count: int):
+    """``count`` channels whose keys hash to the same first byte (found by search)."""
+    by_byte = {}
+    i = 0
+    while True:
+        secret = hashlib.sha256(f"channel-{i}".encode()).digest()[:16]
+        group = by_byte.setdefault(derive_channel_hash(normalize_channel_secret(secret)), [])
+        group.append(_channel(f"#channel-{i}", secret))
+        if len(group) == count:
+            return group
+        i += 1
+
+
+def _channel_packet(channel, text: bytes, flags: int = 0) -> bytes:
+    key = normalize_channel_secret(channel.secret)
+    plaintext = (1796500000).to_bytes(4, "little") + bytes([flags]) + text
+    return bytes([derive_channel_hash(key)]) + CryptoUtils.encrypt_then_mac(
+        key[:16], key, plaintext
+    )
+
+
+PUBLIC = _channel("Public", bytes.fromhex("8b3387e9c5cdea6ac9e5edbaa115cd72"))
+
+
+def _channel_resolver(*channels):
+    return PacketPeerResolver(
+        local_identities=lambda: [], known_keys=lambda: [], channels=lambda: list(channels)
+    )
+
+
+def test_a_channel_text_names_its_channel_and_sender_but_keeps_no_message():
+    resolver = _channel_resolver(PUBLIC)
+    payload = _channel_packet(PUBLIC, b"Hiker-1: meet at the tower at noon")
+    assert resolver.channel(CHANNEL_TEXT, payload) == ("Public", "Hiker-1")
+    found = resolver.describe(CHANNEL_TEXT, payload)
+    assert found == {
+        "src_key": None,
+        "dst_key": None,
+        "channel_name": "Public",
+        "sender_name": "Hiker-1",
+    }
+    assert not any("tower" in str(value) for value in found.values())
+
+
+def test_the_channel_whose_key_opens_the_packet_is_the_one_named():
+    first, second = _sharing_a_hash_byte(2)
+    resolver = _channel_resolver(first, second)
+    for channel in (first, second):
+        payload = _channel_packet(channel, b"Someone: hello")
+        assert resolver.channel(CHANNEL_TEXT, payload) == (channel.name, "Someone")
+
+
+def test_a_channel_no_hosted_companion_has_is_left_unnamed():
+    other = _channel("#private", b"\x42" * 16)
+    resolver = _channel_resolver(PUBLIC)
+    assert resolver.channel(CHANNEL_TEXT, _channel_packet(other, b"Someone: hello")) == NO_CHANNEL
+    assert (
+        _channel_resolver().channel(CHANNEL_TEXT, _channel_packet(PUBLIC, b"Someone: hello"))
+        == NO_CHANNEL
+    )
+
+
+def test_channel_data_and_unusual_texts_name_the_channel_only():
+    resolver = _channel_resolver(PUBLIC)
+    assert resolver.channel(CHANNEL_DATA, _channel_packet(PUBLIC, b"\x01\x00\x03abc")) == (
+        "Public",
+        None,
+    )
+    assert resolver.channel(CHANNEL_TEXT, _channel_packet(PUBLIC, b"no sender here")) == (
+        "Public",
+        None,
+    )
+    assert resolver.channel(CHANNEL_TEXT, _channel_packet(PUBLIC, b"Name: signed", flags=0x08)) == (
+        "Public",
+        None,
+    )
+    assert resolver.channel(TEXT, _channel_packet(PUBLIC, b"Name: hi")) == NO_CHANNEL
+    assert resolver.channel(CHANNEL_TEXT, b"\x01\x02") == NO_CHANNEL
+
+
+def test_channels_are_read_in_any_usual_shape_and_bad_ones_skipped():
+    resolver = PacketPeerResolver(
+        local_identities=lambda: [],
+        known_keys=lambda: [],
+        channels=lambda: [
+            ("Public", PUBLIC.secret.hex()),  # a pair, the key as hex
+            SimpleNamespace(name="empty", secret=b""),
+            SimpleNamespace(name="broken", secret="not hex"),
+            None,
+        ],
+    )
+    payload = _channel_packet(PUBLIC, b"Someone: hello")
+    assert resolver.channel(CHANNEL_TEXT, payload) == ("Public", "Someone")
+    assert resolver.describe_hex(CHANNEL_TEXT, payload.hex())["sender_name"] == "Someone"
+    assert resolver.describe_hex(CHANNEL_TEXT, "zz") == dict.fromkeys(LOCAL_FIELDS)
+
+
+def test_the_daemon_offers_the_channels_of_every_hosted_companion():
+    store = MagicMock()
+    store.max_channels = 3
+    store.get.side_effect = lambda idx: {0: PUBLIC, 2: _channel("#yyy", b"\x07" * 16)}.get(idx)
+    daemon = SimpleNamespace(
+        companion_bridges={1: SimpleNamespace(channels=store), 2: SimpleNamespace()}
+    )
+    assert [c.name for c in RepeaterDaemon._known_channels(daemon)] == ["Public", "#yyy"]
 
 
 # What it finds stays on this node.
@@ -185,7 +324,16 @@ def _collector(tmp_path) -> StorageCollector:
 
 def test_the_keys_reach_this_nodes_screen_but_nothing_published(tmp_path):
     collector = _collector(tmp_path)
-    record = {"type": RESPONSE, "rssi": -98, "snr": 10.0, "src_hash": "58", "src_key": "58" * 32, "dst_key": "BF" * 32}
+    record = {
+        "type": RESPONSE,
+        "rssi": -98,
+        "snr": 10.0,
+        "src_hash": "58",
+        "src_key": "58" * 32,
+        "dst_key": "BF" * 32,
+        "channel_name": "Public",
+        "sender_name": "Someone",
+    }
 
     collector._publish_packet_sync(record, skip_mqtt=False)
 
@@ -193,9 +341,10 @@ def test_the_keys_reach_this_nodes_screen_but_nothing_published(tmp_path):
     mqtt_record = collector._publish_packet_to_mqtt.call_args.args[0]
     screen_record = collector.websocket_broadcast_packet.call_args.args[0]
     for published in (glass_record, mqtt_record):
-        assert "src_key" not in published and "dst_key" not in published
+        assert not set(LOCAL_FIELDS) & set(published)
         assert published["src_hash"] == "58"
     assert screen_record["src_key"] == "58" * 32
+    assert screen_record["sender_name"] == "Someone"
     assert record["dst_key"] == "BF" * 32  # the caller's record is left as it was
 
 

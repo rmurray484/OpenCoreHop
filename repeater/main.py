@@ -230,6 +230,19 @@ class RepeaterDaemon:
             return []
         return list((storage.get_neighbors() or {}).keys())
 
+    def _known_channels(self) -> list:
+        """Channels the companions hosted here have (for PacketPeerResolver)."""
+        found = []
+        for bridge in list(getattr(self, "companion_bridges", {}).values()):
+            store = getattr(bridge, "channels", None)
+            if store is None:
+                continue
+            for idx in range(store.max_channels):
+                channel = store.get(idx)
+                if channel is not None:
+                    found.append(channel)
+        return found
+
     def _preflight_configured_local_identities(self, local_identity) -> None:
         """Validate every configured local identity before stateful setup begins.
 
@@ -586,6 +599,7 @@ class RepeaterDaemon:
             self.repeater_handler.packet_peers = PacketPeerResolver(
                 local_identities=self.identity_manager.identity_objects,
                 known_keys=self._known_node_keys,
+                channels=self._known_channels,
             )
 
             # Storage now exists: build the served-region map and wire it into the

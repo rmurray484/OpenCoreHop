@@ -39,6 +39,7 @@ from repeater.config import fabric_origin_tx, fabric_selects_by_ingress_radio
 from repeater.data_acquisition import StorageCollector
 from repeater.modem_config import normalize_modem_config, redact_modem_tokens_in_place
 from repeater.neighbour_links import NeighbourLinkTracker
+from repeater.packet_peers import LOCAL_FIELDS as PACKET_PEER_FIELDS
 from repeater.policy_engine import PolicyDecision, PolicyEngine
 
 logger = logging.getLogger("RepeaterHandler")
@@ -1023,16 +1024,22 @@ class RepeaterHandler(BaseHandler):
                 dst_hash = f"{payload[0]:02X}"
         return (src_hash, dst_hash)
 
-    def _packet_peer_keys(self, payload_type: int, payload) -> Tuple[Optional[str], Optional[str]]:
-        """Whole keys of the packet's ends where this node can tell, else (None, None)."""
+    def _packet_peer_fields(self, payload_type: int, payload) -> dict:
+        """What this node can tell about the packet's ends (repeater/packet_peers.py).
+
+        Whole keys of its ends, channel and sender names; None where it cannot tell.
+        """
+        fields = dict.fromkeys(PACKET_PEER_FIELDS)
         resolver = self.packet_peers
         if resolver is None or not payload:
-            return (None, None)
+            return fields
         try:
-            return resolver.resolve(payload_type, payload)
+            found = resolver.describe(payload_type, payload)
         except Exception as e:
             logger.debug(f"Could not name the ends of a packet: {e}")
-            return (None, None)
+            return fields
+        fields.update((k, found.get(k)) for k in PACKET_PEER_FIELDS)
+        return fields
 
     def _build_packet_record(
         self,
@@ -1074,7 +1081,7 @@ class RepeaterHandler(BaseHandler):
             snr = None
         payload = getattr(packet, "payload", None)
         payload_len = len(payload or b"")
-        src_key, dst_key = self._packet_peer_keys(payload_type, payload)
+        peer_fields = self._packet_peer_fields(payload_type, payload)
         upstream_hash, upstream_hash_size = self.neighbour_link_tracker.get_upstream_peer_identity(
             packet,
             route_type,
@@ -1143,9 +1150,9 @@ class RepeaterHandler(BaseHandler):
             "path_hash": path_hash,
             "src_hash": src_hash,
             "dst_hash": dst_hash,
-            # For this node's own screens only; never published (storage_collector).
-            "src_key": src_key,
-            "dst_key": dst_key,
+            # src_key, dst_key, channel_name, sender_name: for this node's own screens only;
+            # never published (storage_collector).
+            **peer_fields,
             "original_path": original_path_hashes or None,
             "forwarded_path": forwarded_path,
             "path_hash_size": path_hash_size,

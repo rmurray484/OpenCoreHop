@@ -6,6 +6,7 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from repeater.config import build_radio_profiles, resolve_storage_dir
+from repeater.packet_peers import LOCAL_FIELDS as PACKET_PEER_FIELDS
 
 from .mqtt_handler import MeshCoreToMqttPusher
 from .network_usage import NetworkUsageCollector
@@ -15,10 +16,11 @@ from .storage_utils import PacketRecord
 
 logger = logging.getLogger("StorageCollector")
 
-# Whole keys of a packet's ends, found with this node's own private keys
+# Whole keys of a packet's ends, found with this node's own private keys, and the channel and
+# sender names of a channel packet, found with the channel keys of companions hosted here
 # (repeater/packet_peers.py). They say who talks to whom, which the packet alone does not:
 # for this node's own screens only, never in anything published.
-LOCAL_ONLY_PACKET_FIELDS = ("src_key", "dst_key")
+LOCAL_ONLY_PACKET_FIELDS = PACKET_PEER_FIELDS
 
 
 def without_local_only_fields(record: dict) -> dict:

@@ -4186,10 +4186,11 @@ class APIEndpoints:
             return self._error(e)
 
     def _add_packet_peer_keys(self, packets: list) -> None:
-        """Add the whole keys of each packet's ends where this node can tell.
+        """Add what this node can tell about each packet's ends.
 
-        Found from the stored payload and this node's own keys (repeater/packet_peers.py),
-        never stored: the live screen names a packet's ends with them.
+        Whole keys of its ends, channel and sender names, found from the stored payload and
+        this node's own keys (repeater/packet_peers.py), never stored: the live screen names
+        a packet's ends with them.
         """
         handler = getattr(self.daemon_instance, "repeater_handler", None)
         resolver = getattr(handler, "packet_peers", None)
@@ -4197,14 +4198,11 @@ class APIEndpoints:
             return
         for packet in packets:
             try:
-                src_key, dst_key = resolver.resolve_hex(packet.get("type"), packet.get("payload"))
+                found = resolver.describe_hex(packet.get("type"), packet.get("payload"))
             except Exception as e:
                 logger.debug(f"Could not name the ends of a stored packet: {e}")
                 continue
-            if src_key:
-                packet["src_key"] = src_key
-            if dst_key:
-                packet["dst_key"] = dst_key
+            packet.update((field, value) for field, value in found.items() if value)
 
     @cherrypy.expose
     @cherrypy.tools.gzip(compress_level=6)

@@ -8,6 +8,11 @@ each known node that has the right first byte finds that end, the way a MeshCore
 the contact that sent it a message. A login (ANON_REQ) carries its sender's whole key; the same
 check finds which local identity it was for, or, for a login sent from here, which remote node.
 
+A channel packet names its channel by one byte of the channel key's hash. When a companion
+hosted here has that channel, its key opens the packet (the MAC checks out): the channel's name
+is then known, and for a text message the sender's name, which the text starts with ("Name:
+text"). Only those two names are kept, never the message.
+
 What this finds is for this node's own screens only: the storage collector keeps it out of
 everything published (MQTT, Glass), where it would tell an observer who talks to whom, which
 the packet alone does not.
@@ -21,6 +26,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from openhop_core.protocol.crypto import CryptoUtils
 from openhop_core.protocol.identity import Identity
+from openhop_core.protocol.utils import derive_channel_hash, normalize_channel_secret
 
 logger = logging.getLogger("PacketPeers")
 
@@ -28,10 +34,19 @@ logger = logging.getLogger("PacketPeers")
 DATAGRAM_TYPES = frozenset({0x00, 0x01, 0x02, 0x08})
 ADVERT_TYPE = 0x04
 ANON_REQ_TYPE = 0x07
+# Channel text and channel data: channel hash (1) + MAC + ciphertext.
+GROUP_TEXT_TYPE = 0x05
+GROUP_DATA_TYPE = 0x06
 KEY_SIZE = 32
+NAME_MAX = 64
 
 Ends = Tuple[Optional[str], Optional[str]]
 NO_ENDS: Ends = (None, None)
+ChannelNames = Tuple[Optional[str], Optional[str]]
+NO_CHANNEL: ChannelNames = (None, None)
+
+# What describe() returns, all for this node's own screens only.
+LOCAL_FIELDS = ("src_key", "dst_key", "channel_name", "sender_name")
 
 
 class PacketPeerResolver:
@@ -40,7 +55,9 @@ class PacketPeerResolver:
     ``local_identities`` returns the identities hosted here (objects with ``get_public_key``
     and ``get_private_key``); one whose private key stays in a modem is skipped.
     ``known_keys`` returns the public keys (bytes or hex) of the nodes this node has heard.
-    Both are read again at most every ``refresh_seconds``.
+    ``channels`` returns the channels the companions hosted here have (objects with ``name``
+    and ``secret``, or (name, secret) pairs).
+    All are read again at most every ``refresh_seconds``.
     """
 
     MAX_SECRETS = 4096
@@ -50,14 +67,17 @@ class PacketPeerResolver:
         local_identities: Callable[[], Iterable],
         known_keys: Callable[[], Iterable],
         refresh_seconds: float = 60.0,
+        channels: Optional[Callable[[], Iterable]] = None,
     ):
         self._local_identities_fn = local_identities
         self._known_keys_fn = known_keys
+        self._channels_fn = channels
         self._refresh_seconds = refresh_seconds
         self._loaded_at = float("-inf")
         self._locals: List[Tuple[bytes, bytes]] = []  # (public key, X25519 private key)
         self._known: List[bytes] = []
         self._secrets: Dict[Tuple[bytes, bytes], bytes] = {}
+        self._channels: List[Tuple[int, str, bytes]] = []  # (hash byte, name, 32-byte key)
 
     # -- what this node knows -------------------------------------------------------------
 
@@ -90,6 +110,33 @@ class PacketPeerResolver:
             known[public] = None
         self._locals = locals_
         self._known = list(known)
+        self._channels = self._load_channels()
+
+    def _load_channels(self) -> List[Tuple[int, str, bytes]]:
+        if self._channels_fn is None:
+            return []
+        channels: Dict[bytes, Tuple[int, str, bytes]] = {}
+        try:
+            found = list(self._channels_fn() or ())
+        except Exception as e:
+            logger.debug("Channels unavailable: %s", e)
+            return []
+        for channel in found:
+            try:
+                if isinstance(channel, (tuple, list)):
+                    name, secret = channel[0], channel[1]
+                else:
+                    name, secret = getattr(channel, "name", None), getattr(channel, "secret", None)
+                if isinstance(secret, str):
+                    secret = bytes.fromhex(secret)
+                key = normalize_channel_secret(bytes(secret or b""))
+            except (TypeError, ValueError):
+                continue
+            if key == bytes(KEY_SIZE) or key in channels:
+                continue
+            label = str(name or "").strip()[:NAME_MAX] or None
+            channels[key] = (derive_channel_hash(key), label, key)
+        return list(channels.values())
 
     def _secret(self, local_public: bytes, local_private: bytes, peer: bytes) -> Optional[bytes]:
         pair = (local_public, peer)
@@ -153,6 +200,50 @@ class PacketPeerResolver:
         except (TypeError, ValueError):
             return NO_ENDS
 
+    def channel(self, payload_type: int, payload) -> ChannelNames:
+        """Return (channel name, sender name) for a channel packet a hosted companion can open.
+
+        The sender's name is found in a text message only; the text itself is not kept.
+        """
+        if payload_type not in (GROUP_TEXT_TYPE, GROUP_DATA_TYPE):
+            return NO_CHANNEL
+        try:
+            data = bytes(payload or b"")
+        except (TypeError, ValueError):
+            return NO_CHANNEL
+        if len(data) < 4:
+            return NO_CHANNEL
+        self._refresh()
+        channel_hash, sealed = data[0], data[1:]
+        for hash_byte, name, key in self._channels:
+            if hash_byte != channel_hash:
+                continue
+            try:
+                plaintext = CryptoUtils.mac_then_decrypt(key[:16], key, sealed)
+            except Exception:
+                continue  # another channel with the same hash byte
+            sender = _sender_name(plaintext) if payload_type == GROUP_TEXT_TYPE else None
+            return name, sender
+        return NO_CHANNEL
+
+    def describe(self, payload_type: int, payload) -> Dict[str, Optional[str]]:
+        """Everything this node can tell about a packet's ends, by field (see LOCAL_FIELDS)."""
+        src_key, dst_key = self.resolve(payload_type, payload)
+        channel_name, sender_name = self.channel(payload_type, payload)
+        return {
+            "src_key": src_key,
+            "dst_key": dst_key,
+            "channel_name": channel_name,
+            "sender_name": sender_name,
+        }
+
+    def describe_hex(self, payload_type, payload_hex) -> Dict[str, Optional[str]]:
+        """:meth:`describe` for a stored packet, whose payload is hex text."""
+        try:
+            return self.describe(int(payload_type), bytes.fromhex(payload_hex or ""))
+        except (TypeError, ValueError):
+            return dict.fromkeys(LOCAL_FIELDS)
+
     def _resolve_datagram(self, data: bytes) -> Ends:
         if len(data) < 4:
             return NO_ENDS
@@ -183,6 +274,17 @@ class PacketPeerResolver:
                 if peer[0] == dst_byte and peer != sender and self._opens(own, peer, sealed):
                     return sender_hex, peer.hex().upper()
         return sender_hex, None
+
+
+def _sender_name(plaintext: bytes) -> Optional[str]:
+    """The name a channel text message starts with: timestamp (4), flags (1), "Name: text"."""
+    if len(plaintext) < 5 or plaintext[4] >> 2:
+        return None  # not a plain text message
+    body = plaintext[5:].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    if ": " not in body:
+        return None
+    name = body.split(": ", 1)[0].strip()
+    return name[:NAME_MAX] or None
 
 
 def _as_key(key) -> Optional[bytes]:
