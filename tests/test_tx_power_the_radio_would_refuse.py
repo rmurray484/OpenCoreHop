@@ -73,7 +73,7 @@ def test_a_power_the_radio_takes_is_stored_as_before():
     config = {"radio_type": "kiss", "radio": {"tx_power": 22}, "kiss": {}}
     cli = a_cli(config)
     for value in (22, 10, -9, 0):
-        assert asked(cli, f"set tx {value}") == "OK - restart repeater to apply"
+        assert asked(cli, f"set tx {value}") == "OK - reboot to apply"
         assert config["radio"]["tx_power"] == value
     assert asked(cli, "get tx") == "> 0"
 

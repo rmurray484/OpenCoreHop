@@ -596,7 +596,7 @@ def _repeater_cli_helper():
             struct.pack("<H", 30),
             "agc_reset_interval_seconds",
             30,
-            "OK",
+            "OK - interval rounded to 30",
         ),
         (
             "set radio.fem.rxgain on",
@@ -604,7 +604,7 @@ def _repeater_cli_helper():
             b"\x03\x01",
             "fem_rx_gain",
             True,
-            "OK",
+            "OK - LoRa FEM RX gain on",
         ),
         (
             "set radio.fem.txgain on",
@@ -612,7 +612,7 @@ def _repeater_cli_helper():
             b"\x03\x02",
             "fem_tx_gain",
             True,
-            "OK",
+            "OK - LoRa FEM TX gain on",
         ),
         (
             "set radio.rxgain off",

@@ -579,8 +579,12 @@ class TextHelper:
                 )
                 return
 
+            # The console gets the text as the sender wrote it. Firmware trims
+            # nothing: "set guest.password " with its trailing space clears the
+            # guest password, where "set guest.password" is an unknown setting.
+            command_text = message_text.rstrip("\x00")
             # Clean message text - remove null bytes and trailing whitespace
-            message_text = message_text.rstrip("\x00").rstrip()
+            message_text = command_text.rstrip()
 
             # The text itself stays out of the journal: a command is logged once,
             # below, with any password masked; a message or a post never is.
@@ -638,7 +642,7 @@ class TextHelper:
                             reply = await asyncio.to_thread(
                                 room_server.cli.handle_command,
                                 sender_pubkey=sender_pubkey,
-                                command=message_text,
+                                command=command_text,
                                 is_admin=is_admin,
                             )
 
@@ -655,6 +659,7 @@ class TextHelper:
                                     reply,
                                     handler_info,
                                     sender_client=sender_client,
+                                    sender_timestamp=sender_timestamp,
                                 )
 
                         except Exception as e:
@@ -756,7 +761,7 @@ class TextHelper:
                     reply = await asyncio.to_thread(
                         self.cli.handle_command,
                         sender_pubkey=sender_pubkey,
-                        command=message_text,
+                        command=command_text,
                         is_admin=is_admin,
                     )
 
@@ -773,6 +778,7 @@ class TextHelper:
                             reply,
                             handler_info,
                             sender_client=sender_client,
+                            sender_timestamp=sender_timestamp,
                         )
 
                 except Exception as e:
@@ -958,12 +964,29 @@ class TextHelper:
 
         return None
 
+    def _reply_timestamp(self, sender_timestamp=None) -> int:
+        """The timestamp a console reply carries: never used twice, never the command's.
+
+        OpenCoreHop, as firmware does (``getCurrentTimeUnique``, then the "two
+        timestamps need to be different" step of its repeater and room server).
+        Two equal replies stamped with the same second are one and the same
+        packet: every receiver drops the second as already seen, so the answer to
+        a command repeated within a second never arrived. Apps also file a console
+        line under its timestamp, the command's included.
+        """
+        stamp = max(int(time.time()), getattr(self, "_last_reply_timestamp", 0) + 1)
+        if sender_timestamp is not None and stamp == sender_timestamp:
+            stamp += 1
+        self._last_reply_timestamp = stamp
+        return stamp
+
     async def _send_cli_reply(
         self,
         original_packet,
         reply_text: str,
         handler_info: dict,
         sender_client=None,
+        sender_timestamp=None,
     ):
         """
         Send CLI reply back to sender using TXT_MSG datagram.
@@ -1018,7 +1041,7 @@ class TextHelper:
 
             # Build reply packet payload
             # Format: timestamp(4) + flags(1) + reply_text
-            timestamp = int(time.time())
+            timestamp = self._reply_timestamp(sender_timestamp)
             TXT_TYPE_CLI_DATA = 0x01
             flags = TXT_TYPE_CLI_DATA << 2  # Upper 6 bits are txt_type
 

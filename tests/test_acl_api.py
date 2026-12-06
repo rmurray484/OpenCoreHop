@@ -323,8 +323,8 @@ def test_web_cli_get_acl_is_local(db, request_ctx):
     # Past the auth decorator: authentication is not what this covers.
     reply = _post(request_ctx, lambda: APIEndpoints.cli.__wrapped__(api), {"command": "get acl"})
     assert reply["data"]["reply"] == "ACL:\n03 " + admin.hex().upper()
-    # The mesh path passes no local flag.
-    assert cli.handle_command(b"x", "get acl", is_admin=True).startswith("Error:")
+    # The mesh path passes no local flag: "acl" is then a setting firmware does not know.
+    assert cli.handle_command(b"x", "get acl", is_admin=True) == "??: acl"
 
 
 def test_a_loaded_admin_has_a_secret_for_the_current_key(db):

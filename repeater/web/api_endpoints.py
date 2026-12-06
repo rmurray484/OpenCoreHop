@@ -9064,8 +9064,10 @@ class APIEndpoints:
         try:
             self._require_post()
             data = cherrypy.request.json
-            command = data.get("command", "").strip()
-            if not command:
+            # The command goes on as typed: "set guest.password " with its
+            # trailing space clears the guest password, as on a real repeater.
+            command = str(data.get("command") or "")
+            if not command.strip():
                 return self._error("Missing 'command' field")
 
             if not self.daemon_instance or not hasattr(self.daemon_instance, "text_helper"):

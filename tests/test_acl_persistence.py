@@ -187,9 +187,8 @@ def test_get_acl_lists_entries_with_permissions_on_the_local_console_only():
     assert cli.handle_command(b"x", "get acl", is_admin=True, local=True) == (
         "ACL:\n03 " + FULL.upper()
     )
-    assert cli.handle_command(b"x", "get acl", is_admin=True) == (
-        "Error: Use 'get acl' via serial console only"
-    )
+    # Over the mesh, "acl" is a setting firmware does not know.
+    assert cli.handle_command(b"x", "get acl", is_admin=True) == "??: acl"
 
 
 def test_get_acl_is_not_swallowed_by_get():

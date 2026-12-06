@@ -1,5 +1,6 @@
 import concurrent.futures
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -186,18 +187,17 @@ class MeshCLI:
         if not is_admin:
             return "Error: Admin permission required"
 
-        logger.debug(f"handle_command received: '{command}' (len={len(command)})")
-
-        # Extract optional sequence prefix (XX|)
+        # Firmware skips leading spaces, then looks for the optional sequence
+        # prefix (XX|), which it gives back in front of the reply.
+        command = command.lstrip(" ")
         prefix = ""
         if len(command) > 4 and command[2] == "|":
             prefix = command[:3]
             command = command[3:]
-            logger.debug(f"Extracted prefix: '{prefix}', remaining command: '{command}'")
 
-        # Strip leading/trailing whitespace
-        command = command.strip()
-        logger.debug(f"After strip: '{command}'")
+        command = self._tidy(command)
+        # Never the raw text: "password <new>" would put the password in the journal.
+        logger.debug("handle_command: '%s'", self.for_log(command)[0])
 
         # Route to appropriate handler
         reply = self._route_command(command, local=local)
@@ -206,6 +206,20 @@ class MeshCLI:
         if prefix:
             return prefix + reply
         return reply
+
+    @staticmethod
+    def _tidy(command: str) -> str:
+        """The command without the whitespace around it.
+
+        One trailing space is kept after a lone ``set <key>``. Firmware trims
+        nothing: it reads "set guest.password " as "clear the guest password"
+        and "set guest.password" as a setting it does not know.
+        """
+        bare = command.strip()
+        if bare.startswith("set ") and len(bare.split()) == 2:
+            if command.lstrip()[len(bare) :].startswith(" "):
+                return bare + " "
+        return bare
 
     def _route_command(self, command: str, local: bool = False) -> str:
 
@@ -220,6 +234,8 @@ class MeshCLI:
         # System commands
         elif command == "reboot":
             return self._cmd_reboot()
+        elif command == "advert.zerohop" or command.startswith("advert.zerohop "):
+            return self._cmd_advert(zero_hop=True)
         elif command == "advert":
             return self._cmd_advert()
         elif command.startswith("clock"):
@@ -244,9 +260,9 @@ class MeshCLI:
         elif command.startswith("setperm "):
             return self._cmd_setperm(command)
         elif command == "get acl":
-            if not local:
-                return "Error: Use 'get acl' via serial console only"
-            return self._cmd_get_acl()
+            # Firmware lists the ACL on its serial port only. Asked over the
+            # mesh, "acl" is a setting it does not know.
+            return self._cmd_get_acl() if local else "??: acl"
 
         # Get commands
         elif command.startswith("get "):
@@ -254,7 +270,7 @@ class MeshCLI:
 
         # Set commands
         elif command.startswith("set "):
-            return self._cmd_set(command[4:])
+            return self._cmd_set(command[4:], local=local)
 
         # Region commands (repeaters only)
         elif command.startswith("region"):
@@ -279,7 +295,11 @@ class MeshCLI:
 
         # Sensor commands
         elif command.startswith("sensor "):
-            return "Error: Sensor commands not implemented in Python repeater"
+            return self._cmd_sensor(command)
+
+        # Power saving
+        elif command.startswith("powersaving"):
+            return self._cmd_powersaving(command)
 
         # GPS commands
         elif command.startswith("gps"):
@@ -289,8 +309,10 @@ class MeshCLI:
         elif command.startswith("log "):
             return self._cmd_log(command)
 
-        # Statistics commands
+        # Statistics commands. Firmware answers them on its serial port only.
         elif command.startswith("stats-"):
+            if not local:
+                return "Unknown command"
             return "Error: Stats commands not fully implemented yet"
 
         else:
@@ -326,6 +348,7 @@ class MeshCLI:
     _NODE_ONLY_PARAMS = frozenset(
         {
             "af",
+            "dutycycle",
             "repeat",
             "flood.max",
             "path.hash.mode",
@@ -574,6 +597,7 @@ class MeshCLI:
         A command and its answer go to the service journal, which the console
         shows. ``password <new>`` and ``set guest.password <new>`` spell the new
         password, and their answers (as ``get guest.password``'s) repeat it.
+        ``set prv.key <key>`` spells a private key.
         """
         text = command or ""
         prefix = ""
@@ -592,6 +616,9 @@ class MeshCLI:
                 answer = "password now: ***"
         elif re.match(r"set\s+guest\.password\b", lowered):
             body = "set guest.password ***"
+        elif re.match(r"set\s+prv\.key\b", lowered):
+            # Firmware takes a new private key this way; someone will try it here.
+            body = "set prv.key ***"
         elif re.match(r"get\s+guest\.password\s*$", lowered):
             if answer.startswith(">"):
                 answer = "> ***"
@@ -651,7 +678,8 @@ class MeshCLI:
             "",
             "System:",
             "  reboot              Restart the repeater service",
-            "  advert              Send self advertisement",
+            "  advert              Send self advertisement (flood)",
+            "  advert.zerohop      Send self advertisement to direct neighbours only",
             "  clock               Show current UTC time",
             "  clock sync          Sync clock (no-op, uses system time)",
             "  http start          Start the HTTP server",
@@ -665,7 +693,8 @@ class MeshCLI:
             "  get radio           Radio params (freq,bw,sf,cr)",
             "  get freq            Frequency (MHz)",
             "  get tx              TX power",
-            "  get af              Airtime factor",
+            "  get af              Airtime factor (silence owed per second on the air)",
+            "  get dutycycle       Share of the time the node may transmit",
             "  get repeat          Repeat mode (on/off)",
             "  get lat / get lon   GPS coordinates",
             "  get role            Identity role",
@@ -681,7 +710,7 @@ class MeshCLI:
             "  get txdelay         TX delay factor",
             "  get direct.txdelay  Direct TX delay factor",
             "  get multi.acks      Multi-ack count",
-            "  get int.thresh      Interference threshold",
+            "  get int.thresh      Interference threshold (always 0: not on this node)",
             "  get agc.reset.interval  AGC reset interval (default radio)",
             "  get radio.fem.rxgain  External FEM RX gain (default radio)",
             "  get radio.fem.txgain  External FEM TX gain (default radio)",
@@ -696,7 +725,7 @@ class MeshCLI:
             "  neighbor.remove all    Remove all neighbors",
             "  discover.neighbors  Send zero-hop neighbor discovery",
             "  discover.scopes     Discover neighbor scopes, publish to MQTT",
-            "  tempradio <freq> <bw> <sf> <cr> <timeout_mins>",
+            "  tempradio <freq>,<bw>,<sf>,<cr>,<timeout_mins>",
             "  setperm <pubkey> <perm>  Set ACL permissions",
             "  log start|stop|erase    Logging control",
         ]
@@ -712,10 +741,11 @@ class MeshCLI:
             "set": (
                 "Set commands \u2014 set <param> <value>:\n"
                 "  set name <name>        Set node name\n"
-                "  set radio <f> <bw> <sf> <cr>  Set radio (restart required)\n"
-                "  set freq <mhz>         Set frequency (restart required)\n"
-                "  set tx <power>         Set TX power\n"
-                "  set af <factor>        Airtime factor\n"
+                "  set radio <f>,<bw>,<sf>,<cr>  Set radio, MHz and kHz (reboot to apply)\n"
+                "  set freq <mhz>         Set frequency (this console only; reboot to apply)\n"
+                "  set tx <power>         Set TX power (reboot to apply)\n"
+                "  set af <factor>        Airtime factor 0-9: sets the duty-cycle limit\n"
+                "  set dutycycle <pct>    Duty-cycle limit, 1-100 % (the same limit as af)\n"
                 "  set repeat on|off      Enable/disable repeating\n"
                 "  set lat <deg>          Latitude\n"
                 "  set lon <deg>          Longitude\n"
@@ -724,14 +754,14 @@ class MeshCLI:
                 "  set allow.read.only on|off  Read-only access\n"
                 "  set advert.interval <min>   60-240 minutes\n"
                 "  set flood.advert.interval <hr>  3-168 hours\n"
-                "  set flood.max <hops>   Max flood hops (max 64; 0 = unlimited, unlike firmware)\n"
+                "  set flood.max <hops>   Max flood hops, 1-64 (to relay no flood: set repeat off)\n"
                 "  set path.hash.mode <0-2>  Path hash mode (0=1B,1=2B,2=3B)\n"
                 "  set loop.detect <off|minimal|moderate|strict>  Flood loop detection\n"
                 "  set rxdelay <val>      RX delay base (0-20)\n"
                 "  set txdelay <val>      TX delay factor (0-2)\n"
                 "  set direct.txdelay <val>  Direct TX delay (0-2)\n"
                 "  set multi.acks <n>     Multi-ack count\n"
-                "  set int.thresh <dbm>   Interference threshold\n"
+                "  set int.thresh 0       Interference threshold (0 only: not on this node)\n"
                 "  set agc.reset.interval <n>  AGC reset secs (0=off; default radio)\n"
                 "    KISS: 0-1020, rounded down to 4 s; OpenHop modem: 0-3600, 1 s steps\n"
                 "  set radio.fem.rxgain on|off  External FEM RX gain (default radio)\n"
@@ -741,6 +771,7 @@ class MeshCLI:
             "get": "Get commands \u2014 type 'help' to see all 'get' parameters.",
             "reboot": "Restart the repeater service via systemd.",
             "advert": "Trigger a self-advertisement flood packet.",
+            "advert.zerohop": "Send a self-advertisement that no repeater relays.",
             "clock": "'clock' shows UTC time. 'clock sync' is a no-op (system time used).",
             "http": "http start|stop - Control the HTTP server.",
             "http start": "Start the HTTP server.",
@@ -748,9 +779,9 @@ class MeshCLI:
             "ver": "Show repeater version and identity type.",
             "password": "password <new_password> \u2014 Change the admin password.",
             "tempradio": (
-                "tempradio <freq_mhz> <bw_khz> <sf> <cr> <timeout_mins>\n"
+                "tempradio <freq_mhz>,<bw_khz>,<sf>,<cr>,<timeout_mins>\n"
                 "  Apply temporary radio parameters that revert after timeout.\n"
-                "  freq: 300-2500 MHz, bw: 7-500 kHz, sf: 5-12, cr: 5-8"
+                "  freq: 150-2500 MHz, bw: 7-500 kHz, sf: 5-12, cr: 5-8"
             ),
             "neighbors": "List known neighbor nodes from the routing table.",
             "discover.neighbors": "Send a neighbor discovery request.",
@@ -788,8 +819,11 @@ class MeshCLI:
         else:
             return f"Error: {message}"
 
-    def _cmd_advert(self) -> str:
-        """Send self advertisement."""
+    def _cmd_advert(self, zero_hop: bool = False) -> str:
+        """Send this identity's advert: flooded, or to direct neighbours only.
+
+        ``advert.zerohop`` is firmware's advert that no repeater relays.
+        """
         if not self.send_advert_callback:
             logger.warning("Advert command received but no callback configured")
             return "Error: Advert functionality not configured"
@@ -800,32 +834,34 @@ class MeshCLI:
             async def delayed_advert():
                 """Delay advert to let CLI response send first (matches C++ 1500ms delay)."""
                 await asyncio.sleep(1.5)
-                await self.send_advert_callback()
+                if zero_hop:
+                    await self.send_advert_callback("direct")
+                else:
+                    await self.send_advert_callback()
 
             if self._event_loop and self._event_loop.is_running():
                 asyncio.run_coroutine_threadsafe(delayed_advert(), self._event_loop)
             else:
                 return "Error: Event loop not available"
 
-            logger.info("Advert scheduled for sending (1.5s delay)")
-            return "OK - Advert sent"
+            logger.info(
+                "%s advert scheduled for sending (1.5s delay)", "Zero-hop" if zero_hop else "Flood"
+            )
+            return "OK - zerohop advert sent" if zero_hop else "OK - Advert sent"
         except Exception as e:
             logger.error(f"Failed to schedule advert: {e}", exc_info=True)
             return f"Error: {e}"
 
     def _cmd_clock(self, command: str) -> str:
-        """Handle clock commands."""
-        if command == "clock":
-            # Display current time
-            import datetime
-
-            dt = datetime.datetime.utcnow()
-            return f"{dt.hour:02d}:{dt.minute:02d} - {dt.day}/{dt.month}/{dt.year} UTC"
-        elif command == "clock sync":
+        """``clock sync`` is not needed here; anything else that starts with
+        ``clock`` shows the time, as firmware (it compares the first five letters)."""
+        if command.startswith("clock sync"):
             # Clock sync happens automatically via sender_timestamp in protocol
             return "OK - clock sync not needed (system time used)"
-        else:
-            return "Unknown clock command"
+        import datetime
+
+        dt = datetime.datetime.now(datetime.timezone.utc)
+        return f"{dt.hour:02d}:{dt.minute:02d} - {dt.day}/{dt.month}/{dt.year} UTC"
 
     def _cmd_time(self, command: str) -> str:
         """Set time - not supported in Python (use system time)."""
@@ -887,6 +923,129 @@ class MeshCLI:
         core_version = getattr(openhop_core, "__version__", "unknown")
         return f"openHop_{role} v{repeater_version} (core v{core_version})"
 
+    # ==================== Firmware's own forms ====================
+    #
+    # OpenCoreHop: replies are those of MeshCore firmware 1.18.0 (CommonCLI.cpp,
+    # CommonRadioPrefs.cpp), checked against a real repeater. Where firmware
+    # stores a mistyped number as 0 and answers "OK", this node refuses with the
+    # setting's own error: a reply never describes a setting nobody runs.
+
+    # What a node name may not hold (firmware's isValidName), and its longest form.
+    _NAME_FORBIDDEN = frozenset("[]\\:,?*")
+    NAME_MAX_BYTES = 31
+    # owner_info[120] in firmware's preferences.
+    OWNER_INFO_MAX_CHARS = 119
+    # "unknown config: " and what fits after it in firmware's 160-byte reply.
+    _UNKNOWN_CONFIG_CHARS = 143
+
+    # Settings a real repeater answers for and this node has no hardware for:
+    # what firmware says on a board without that hardware.
+    _NO_HARDWARE_GET = {
+        "bridge.type": "> none",
+        "bootloader.ver": "Error: unsupported",
+        "adc.multiplier": "Error: unsupported",
+        "pwrmgt.support": "> unsupported",
+        "pwrmgt.source": "ERROR: Power management not supported",
+        "pwrmgt.bootmv": "ERROR: Power management not supported",
+    }
+
+    _FEM_LABELS = {"rx_gain": "RX", "tx_gain": "TX"}
+
+    @staticmethod
+    def _number(text: Any) -> Optional[float]:
+        """A finite decimal number, or None. A reply never carries an exception's text."""
+        try:
+            value = float(str(text).strip())
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
+    @staticmethod
+    def _whole(text: Any) -> Optional[int]:
+        """A whole number, or None."""
+        text = str(text).strip()
+        return int(text) if re.fullmatch(r"[+-]?[0-9]+", text) else None
+
+    @staticmethod
+    def _decimal(value: Any) -> str:
+        """A number as firmware's ``ftoa`` prints it: always a decimal point, up
+        to seven decimals, no trailing zeros (``1.0``, ``0.5``, ``48.123456``)."""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return str(value)
+        if not math.isfinite(number):
+            return "0"
+        text = f"{number:.7f}".rstrip("0")
+        return text + "0" if text.endswith(".") else text
+
+    @staticmethod
+    def _decimal3(value: Any) -> str:
+        """A number as firmware's ``ftoa3`` prints it: three decimals at most, and
+        none when there is nothing after the point (``125``, ``62.5``)."""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return str(value)
+        if not math.isfinite(number):
+            return "0"
+        # Rounded half away from zero, as firmware does it.
+        thousandths = int(number * 1000.0 + (0.5 if number >= 0 else -0.5))
+        whole, decimals = divmod(abs(thousandths), 1000)
+        sign = "-" if thousandths < 0 else ""
+        return f"{sign}{whole}.{decimals:03d}".rstrip("0").rstrip(".")
+
+    @classmethod
+    def _unknown_config(cls, text: str) -> str:
+        """Firmware's answer to a setting it does not know: the text back, value included."""
+        return "unknown config: " + text.strip()[: cls._UNKNOWN_CONFIG_CHARS]
+
+    # ---- Airtime: firmware's `af` and `dutycycle`, this node's duty cycle ----
+    #
+    # Firmware's airtime factor is the silence owed after each transmission:
+    # after t ms on the air a node stays quiet for t x af, so it transmits at most
+    # 1/(1+af) of the time. This node meters the same thing as milliseconds of
+    # transmission per minute (duty_cycle.max_airtime_per_minute). `af` and
+    # `dutycycle` read and write that one limit. They used to read and write
+    # repeater.airtime_factor, a figure nothing else looked at.
+
+    def _duty_cycle_percent(self) -> float:
+        """Share of the time this node may transmit, in percent (100 = no limit)."""
+        duty = self.config.get("duty_cycle")
+        duty = duty if isinstance(duty, dict) else {}
+        if not duty.get("enforcement_enabled", True):
+            return 100.0
+        try:
+            budget_ms = float(duty.get("max_airtime_per_minute", 3600))
+        except (TypeError, ValueError):
+            budget_ms = 3600.0
+        return min(100.0, max(0.0, budget_ms / 600.0))
+
+    def _set_duty_cycle_percent(self, percent: float) -> bool:
+        """Set the node's duty-cycle limit and apply it. Nothing changes if the save fails."""
+        duty = self.config.get("duty_cycle")
+        if not isinstance(duty, dict):
+            duty = {}
+            self.config["duty_cycle"] = duty
+        absent = object()
+        before = {
+            key: duty.get(key, absent) for key in ("max_airtime_per_minute", "enforcement_enabled")
+        }
+        duty["max_airtime_per_minute"] = int(round(percent * 600.0))
+        duty["enforcement_enabled"] = True
+        saved = False
+        try:
+            saved = self._save_config_and_apply(["duty_cycle"])
+        except Exception as e:
+            logger.error(f"Failed to save the duty-cycle limit: {e}")
+        if not saved:
+            for key, value in before.items():
+                if value is absent:
+                    duty.pop(key, None)
+                else:
+                    duty[key] = value
+        return saved
+
     # ==================== Get Commands ====================
 
     def _cmd_get(self, param: str) -> str:
@@ -895,8 +1054,12 @@ class MeshCLI:
         logger.debug(f"_cmd_get called with param: '{param}' (len={len(param)})")
 
         if param == "af":
-            af = self.repeater_config.get("airtime_factor", 1.0)
-            return f"> {af}"
+            # Rounded: the limit is kept in whole milliseconds per minute.
+            percent = max(self._duty_cycle_percent(), 0.1)
+            return f"> {self._decimal(round(100.0 / percent - 1.0, 4))}"
+
+        elif param == "dutycycle":
+            return f"> {self._duty_cycle_percent():.1f}%"
 
         elif param == "name":
             return f"> {self._get_node_name()}"
@@ -906,12 +1069,10 @@ class MeshCLI:
             return f"> {'on' if mode == 'forward' else 'off'}"
 
         elif param == "lat":
-            lat = self.repeater_config.get("latitude", 0.0)
-            return f"> {lat}"
+            return f"> {self._decimal(self.repeater_config.get('latitude', 0.0))}"
 
         elif param == "lon":
-            lon = self.repeater_config.get("longitude", 0.0)
-            return f"> {lon}"
+            return f"> {self._decimal(self.repeater_config.get('longitude', 0.0))}"
 
         elif param == "radio":
             radio = self.config.get("radio", {})
@@ -919,15 +1080,14 @@ class MeshCLI:
             bw_hz = radio.get("bandwidth", 125000)
             sf = radio.get("spreading_factor", 7)
             cr = radio.get("coding_rate", 5)
-            # Convert Hz to MHz for freq, Hz to kHz for bandwidth (match C++ ftoa output)
-            freq_mhz = freq_hz / 1_000_000.0
-            bw_khz = bw_hz / 1_000.0
-            return f"> {freq_mhz},{bw_khz},{sf},{cr}"
+            # The config stores Hz; firmware prints MHz and kHz: "915.0,125,7,5".
+            freq = self._decimal(freq_hz / 1_000_000.0)
+            bw = self._decimal3(bw_hz / 1_000.0)
+            return f"> {freq},{bw},{sf},{cr}"
 
         elif param == "freq":
             freq_hz = self.config.get("radio", {}).get("frequency", 915000000)
-            freq_mhz = freq_hz / 1_000_000.0
-            return f"> {freq_mhz}"
+            return f"> {self._decimal(freq_hz / 1_000_000.0)}"
 
         elif param == "tx":
             power = self.config.get("radio", {}).get("tx_power", 20)
@@ -937,9 +1097,8 @@ class MeshCLI:
             if not self.identity:
                 return "Error: Identity not available"
             try:
-                pubkey = self.identity.get_public_key()
-                pubkey_hex = pubkey.hex()
-                return f"> {pubkey_hex}"
+                # Capitals, as firmware's toHex.
+                return f"> {bytes(self.identity.get_public_key()).hex().upper()}"
             except Exception as e:
                 logger.error(f"Failed to get public key: {e}")
                 return f"Error: {e}"
@@ -953,8 +1112,9 @@ class MeshCLI:
             return f"> {guest_pw}"
 
         elif param == "owner.info":
-            owner_info = self.repeater_config.get("owner_info", "")
-            return f"> {owner_info}"
+            # Stored with line breaks; firmware gives the "|" back.
+            owner_info = str(self.repeater_config.get("owner_info", "") or "")
+            return f"> {owner_info.replace(chr(13), '').replace(chr(10), '|')}"
 
         elif param == "allow.read.only":
             allow = self._get_security_config().get("allow_read_only", False)
@@ -970,8 +1130,9 @@ class MeshCLI:
             return f"> {interval}"
 
         elif param == "flood.max":
+            # 0 is "no limit" in this node's config; a path holds 64 hops at most.
             max_flood = self.repeater_config.get("max_flood_hops", 64)
-            return f"> {max_flood}"
+            return f"> {max_flood if max_flood else 64}"
 
         elif param == "path.hash.mode":
             path_hash_mode = self.mesh_config.get("path_hash_mode", 0)
@@ -985,27 +1146,27 @@ class MeshCLI:
             # The flood RX delay base lives in the delays section (the value
             # the dispatcher and web API use), not the repeater section.
             delay = self.config.get("delays", {}).get("rx_delay_base", 0.0)
-            return f"> {delay}"
+            return f"> {self._decimal(delay)}"
 
         elif param == "txdelay":
             # The TX delay factor lives in the delays section (the value the
             # engine consumes), not the repeater section.
             delay = self.config.get("delays", {}).get("tx_delay_factor", 1.0)
-            return f"> {delay}"
+            return f"> {self._decimal(delay)}"
 
         elif param == "direct.txdelay":
             # The direct TX delay factor lives in the delays section (the
             # value the engine consumes), not the repeater section.
             delay = self.config.get("delays", {}).get("direct_tx_delay_factor", 0.5)
-            return f"> {delay}"
+            return f"> {self._decimal(delay)}"
 
         elif param == "multi.acks":
             acks = self.repeater_config.get("multi_acks", 0)
             return f"> {acks}"
 
         elif param == "int.thresh":
-            thresh = self.repeater_config.get("interference_threshold", -120)
-            return f"> {thresh}"
+            # This node has no interference threshold: 0 is firmware's "off".
+            return "> 0"
 
         elif param == "agc.reset.interval":
             radio = self._kiss_radio("supports_agc_reset_control")
@@ -1020,7 +1181,8 @@ class MeshCLI:
             state_key, supports = self._FEM_KEYS[param]
             radio = self._kiss_radio(supports)
             if radio is None:
-                return "Error: unsupported"
+                # A board without this amplifier does not know the setting.
+                return f"??: {param}"
             state = radio.get_fem_state()
             if state is None:
                 return "Error: no response from radio"
@@ -1037,65 +1199,95 @@ class MeshCLI:
                 return "Error: no response from radio"
             return f"> {'on' if boosted else 'off'}"
 
+        elif param in self._NO_HARDWARE_GET:
+            return self._NO_HARDWARE_GET[param]
+
         else:
             return f"??: {param}"
 
     # ==================== Set Commands ====================
 
-    def _cmd_set(self, param: str) -> str:
-        """Handle set commands."""
-        parts = param.split(None, 1)
-        if len(parts) < 2:
-            return "Error: Missing value"
+    def _cmd_set(self, param: str, local: bool = False) -> str:
+        """Handle set commands.
 
-        key, value = parts[0], parts[1]
+        ``local`` is the operator's own console: firmware takes ``set freq`` on
+        its serial port only.
+        """
+        key, separator, value = param.partition(" ")
+        value = value.strip()
+        if not separator:
+            # "set name": no value at all, a setting firmware does not know.
+            return self._unknown_config(param)
 
         try:
             if key == "af":
-                self.repeater_config["airtime_factor"] = float(value)
-                if not self._save_config_and_apply(["repeater"]):
+                af = self._number(value)
+                if af is None or af < 0 or af > 9:
+                    return "ERROR: af must be 0-9"
+                if not self._set_duty_cycle_percent(100.0 / (af + 1.0)):
                     return "Error: Failed to save config"
                 return "OK"
 
+            elif key == "dutycycle":
+                percent = self._number(value.rstrip("%"))
+                if percent is None or percent < 1 or percent > 100:
+                    return "ERROR: dutycycle must be 1-100"
+                if not self._set_duty_cycle_percent(percent):
+                    return "Error: Failed to save config"
+                return f"OK - {self._duty_cycle_percent():.1f}%"
+
             elif key == "name":
+                if not value:
+                    return "Error: name cannot be empty"
+                if any(ch in self._NAME_FORBIDDEN for ch in value):
+                    return "Error, bad chars"
+                if len(value.encode("utf-8")) > self.NAME_MAX_BYTES:
+                    return f"Error: name too long (max {self.NAME_MAX_BYTES} bytes)"
                 self._set_node_name(value)
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
                 return "OK"
 
             elif key == "repeat":
-                self.repeater_config["mode"] = "forward" if value.lower() == "on" else "monitor"
+                # Firmware: off when the value starts with "off", on for anything else.
+                off = value.lower().startswith("off")
+                mode = self.repeater_config.get("mode", "forward")
+                if off:
+                    # "no_tx" does not repeat either, and stays as it is.
+                    self.repeater_config["mode"] = mode if mode == "no_tx" else "monitor"
+                else:
+                    self.repeater_config["mode"] = "forward"
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
-                return f"OK - repeat is now {'ON' if self.repeater_config['mode'] == 'forward' else 'OFF'}"
+                return f"OK - repeat is now {'OFF' if off else 'ON'}"
 
-            elif key == "lat":
-                self.repeater_config["latitude"] = float(value)
-                if not self._save_config_and_apply(["repeater"]):
-                    return "Error: Failed to save config"
-                return "OK"
-
-            elif key == "lon":
-                self.repeater_config["longitude"] = float(value)
+            elif key in ("lat", "lon"):
+                limit = 90.0 if key == "lat" else 180.0
+                number = self._number(value)
+                if number is None or not -limit <= number <= limit:
+                    return f"Error: {key} must be -{limit:g} to {limit:g}"
+                self.repeater_config["latitude" if key == "lat" else "longitude"] = number
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
                 return "OK"
 
             elif key == "radio":
-                # Format: freq(MHz) bw(kHz) sf cr — the config stores Hz.
-                radio_parts = value.split()
-                if len(radio_parts) != 4:
-                    return "Error: Expected freq bw sf cr"
-
-                freq_mhz = float(radio_parts[0])
-                bw_khz = float(radio_parts[1])
-                sf = int(radio_parts[2])
-                cr = int(radio_parts[3])
-                if not (
-                    150.0 <= freq_mhz <= 2500.0
-                    and 7.0 <= bw_khz <= 500.0
-                    and 5 <= sf <= 12
-                    and 5 <= cr <= 8
+                # Firmware's form is "freq,bw,sf,cr" (MHz, kHz), as "get radio"
+                # prints it. Spaces are taken too: this console used to ask for them.
+                parts = [part for part in re.split(r"[,\s]+", value) if part]
+                freq_mhz = self._number(parts[0]) if len(parts) > 0 else None
+                bw_khz = self._number(parts[1]) if len(parts) > 1 else None
+                sf = self._whole(parts[2]) if len(parts) > 2 else None
+                cr = self._whole(parts[3]) if len(parts) > 3 else None
+                if (
+                    freq_mhz is None
+                    or bw_khz is None
+                    or sf is None
+                    or cr is None
+                    or not 150.0 <= freq_mhz <= 2500.0
+                    or not 7.0 <= bw_khz <= 500.0
+                    or not 5 <= sf <= 12
+                    or not 5 <= cr <= 8
                 ):
                     return "Error, invalid radio params"
 
@@ -1106,65 +1298,75 @@ class MeshCLI:
                 radio_config["coding_rate"] = cr
                 if not self._save_config_and_apply():
                     return "Error: Failed to save config"
-                return "OK - restart repeater to apply"
+                return "OK - reboot to apply"
 
             elif key == "freq":
+                if not local:
+                    # Firmware takes "set freq" on its serial port only: over the
+                    # mesh one mistyped figure would take the node off the air.
+                    return self._unknown_config(param)
+                freq_mhz = self._number(value)
+                if freq_mhz is None or not 150.0 <= freq_mhz <= 2500.0:
+                    return "Error, invalid radio params"
                 # CLI input is MHz (firmware parity); the config stores Hz.
-                freq_mhz = float(value)
                 self.config.setdefault("radio", {})["frequency"] = int(round(freq_mhz * 1_000_000))
                 if not self._save_config_and_apply():
                     return "Error: Failed to save config"
-                return "OK - restart repeater to apply"
+                return "OK - reboot to apply"
 
             elif key == "tx":
                 # OpenCoreHop: a power the radio would refuse is not stored. The chip
                 # would keep what it had while everything here said the new figure.
                 from repeater import tx_power
 
-                power = int(value)  # not a number: the general "invalid value" answer
-                refused = tx_power.refusal(power, self.config)
+                refused = tx_power.refusal(value, self.config)
                 if refused:
-                    logger.warning("set tx %d refused: %s", power, refused)
+                    logger.warning("set tx %s refused: %s", value[:8], refused)
                     return f"Error: {refused}"
-                self.config.setdefault("radio", {})["tx_power"] = power
+                self.config.setdefault("radio", {})["tx_power"] = int(value)
                 if not self._save_config_and_apply():
                     return "Error: Failed to save config"
-                return "OK - restart repeater to apply"
+                return "OK - reboot to apply"
 
             elif key == "guest.password":
                 # LoginHelper authenticates from repeater.security.guest_password.
+                # An empty value clears it, as firmware.
                 self.repeater_config.setdefault("security", {})["guest_password"] = value
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
                 return "OK"
 
             elif key == "owner.info":
-                self.repeater_config["owner_info"] = value.replace("|", "\n")
+                # "|" stands for a line break; an empty value clears the text.
+                owner_info = value.replace("|", "\n")[: self.OWNER_INFO_MAX_CHARS]
+                self.repeater_config["owner_info"] = owner_info
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
                 return "OK"
 
             elif key == "allow.read.only":
-                # LoginHelper reads repeater.security.allow_read_only.
-                self.repeater_config.setdefault("security", {})["allow_read_only"] = (
-                    value.lower() == "on"
-                )
+                # LoginHelper reads repeater.security.allow_read_only. Firmware:
+                # on when the value starts with "on", off for anything else.
+                self.repeater_config.setdefault("security", {})[
+                    "allow_read_only"
+                ] = value.lower().startswith("on")
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
                 return "OK"
 
             elif key == "advert.interval":
-                mins = int(value)
-                if mins > 0 and (mins < 60 or mins > 240):
+                mins = self._whole(value)
+                if mins is None or mins < 0 or 0 < mins < 60 or mins > 240:
                     return "Error: interval range is 60-240 minutes"
-                self.repeater_config["advert_interval_minutes"] = mins
+                # Firmware keeps it in steps of two minutes.
+                self.repeater_config["advert_interval_minutes"] = mins - mins % 2
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
                 return "OK"
 
             elif key == "flood.advert.interval":
-                hours = int(value)
-                if (hours > 0 and hours < 3) or hours > 168:
+                hours = self._whole(value)
+                if hours is None or hours < 0 or 0 < hours < 3 or hours > 168:
                     return "Error: interval range is 3-168 hours"
                 # The engine's flood-advert timer consumes send_advert_interval_hours.
                 self.repeater_config["send_advert_interval_hours"] = hours
@@ -1173,35 +1375,48 @@ class MeshCLI:
                 return "OK"
 
             elif key == "flood.max":
-                max_val = int(value)
-                if max_val > 64:
-                    return "Error: max 64"
+                max_val = self._whole(value)
+                if max_val is None or max_val < 0 or max_val > 64:
+                    return "Error, max 64"
+                if max_val == 0:
+                    # Firmware: 0 relays no flood at all. This node's config: 0
+                    # is "no limit". The same figure must not mean both.
+                    return "Error: 0 is 'no limit' on this node. To stop relaying: set repeat off"
                 self.repeater_config["max_flood_hops"] = max_val
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
                 return "OK"
 
             elif key == "path.hash.mode":
-                mode = int(value)
+                mode = self._whole(value)
                 if mode not in (0, 1, 2):
-                    return "Error: path.hash.mode must be 0, 1, or 2"
+                    return "Error, must be 0,1, or 2"
                 self.mesh_config["path_hash_mode"] = mode
                 if not self._save_config_and_apply(["mesh"]):
                     return "Error: Failed to save config"
                 return "OK"
 
             elif key == "loop.detect":
-                mode = str(value).strip().lower()
-                if mode not in ("off", "minimal", "moderate", "strict"):
-                    return "Error: loop.detect must be off, minimal, moderate, or strict"
+                # Firmware compares the first letters only.
+                wanted = value.lower()
+                mode = next(
+                    (
+                        name
+                        for name in ("off", "minimal", "moderate", "strict")
+                        if wanted.startswith(name)
+                    ),
+                    None,
+                )
+                if mode is None:
+                    return "Error, must be: off, minimal, moderate, or strict"
                 self.mesh_config["loop_detect"] = mode
                 if not self._save_config_and_apply(["mesh"]):
                     return "Error: Failed to save config"
                 return "OK"
 
             elif key == "rxdelay":
-                delay = float(value)
-                if delay < 0 or delay > 20.0:
+                delay = self._number(value)
+                if delay is None or delay < 0 or delay > 20.0:
                     return "Error, must be 0-20"
                 self.config.setdefault("delays", {})["rx_delay_base"] = delay
                 if not self._save_config_and_apply(["repeater", "delays"]):
@@ -1209,8 +1424,8 @@ class MeshCLI:
                 return "OK"
 
             elif key == "txdelay":
-                delay = float(value)
-                if delay < 0 or delay > 2.0:
+                delay = self._number(value)
+                if delay is None or delay < 0 or delay > 2.0:
                     return "Error, must be 0-2"
                 self.config.setdefault("delays", {})["tx_delay_factor"] = delay
                 if not self._save_config_and_apply(["repeater", "delays"]):
@@ -1218,8 +1433,8 @@ class MeshCLI:
                 return "OK"
 
             elif key == "direct.txdelay":
-                delay = float(value)
-                if delay < 0 or delay > 2.0:
+                delay = self._number(value)
+                if delay is None or delay < 0 or delay > 2.0:
                     return "Error, must be 0-2"
                 self.config.setdefault("delays", {})["direct_tx_delay_factor"] = delay
                 if not self._save_config_and_apply(["repeater", "delays"]):
@@ -1227,20 +1442,22 @@ class MeshCLI:
                 return "OK"
 
             elif key == "multi.acks":
-                self.repeater_config["multi_acks"] = int(value)
+                acks = self._whole(value)
+                if acks is None or acks < 0 or acks > 255:
+                    return "Error: must be 0 or 1"
+                self.repeater_config["multi_acks"] = acks
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
                 return "OK"
 
             elif key == "int.thresh":
-                self.repeater_config["interference_threshold"] = int(value)
-                if not self._save_config_and_apply(["repeater"]):
-                    return "Error: Failed to save config"
-                return "OK"
+                # Nothing on this node acts on an interference threshold: 0, firmware's
+                # "off", is the only value that would be true.
+                return "OK" if self._whole(value) == 0 else "Error: unsupported"
 
             elif key == "agc.reset.interval":
-                interval = int(value)
-                if interval < 0 or interval > AGC_RESET_INTERVAL_MAX_SEC:
+                interval = self._whole(value)
+                if interval is None or interval < 0 or interval > AGC_RESET_INTERVAL_MAX_SEC:
                     return f"Error: must be 0-{AGC_RESET_INTERVAL_MAX_SEC}"
                 radio = self._kiss_radio("supports_agc_reset_control")
                 if radio is None:
@@ -1258,26 +1475,30 @@ class MeshCLI:
                     {"agc_reset_interval_seconds": effective}
                 ):
                     return "Error: applied to radio but failed to save config"
-                if effective != interval:
-                    return f"OK - interval now {effective}"
-                return "OK"
+                return f"OK - interval rounded to {effective}"
 
             elif key in self._FEM_KEYS:
-                if value not in ("on", "off"):
-                    return "Error: must be on or off"
                 state_key, supports = self._FEM_KEYS[key]
+                label = self._FEM_LABELS[state_key]
                 radio = self._kiss_radio(supports)
                 if radio is None:
-                    return "Error: unsupported"
-                enabled = value == "on"
+                    # A board without this amplifier does not know the setting.
+                    return self._unknown_config(param)
+                wanted = value.lower()
+                if wanted.startswith("on"):
+                    enabled = True
+                elif wanted.startswith("off"):
+                    enabled = False
+                else:
+                    return "Error: state must be on or off"
                 setter = radio.set_fem_rx_gain if state_key == "rx_gain" else radio.set_fem_tx_gain
                 if not setter(enabled):
-                    return "Error: radio did not apply setting"
+                    return f"Error: failed to apply LoRa FEM {label} gain"
                 if not self.config_manager.persist_default_kiss_settings(
                     {f"fem_{state_key}": enabled}
                 ):
                     return "Error: applied to radio but failed to save config"
-                return "OK"
+                return f"OK - LoRa FEM {label} gain {'on' if enabled else 'off'}"
 
             elif key == "radio.rxgain":
                 # The radio chip's boosted RX gain; radio.fem.rxgain is the external LNA.
@@ -1295,11 +1516,14 @@ class MeshCLI:
                     return "Error: applied to radio but failed to save config"
                 return "OK"
 
-            else:
-                return f"unknown config: {key}"
+            elif key in ("prv.key", "adc.multiplier"):
+                # A real repeater has these; this node keeps its key out of the
+                # console and has no battery to measure. The value is not echoed.
+                return "Error: unsupported"
 
-        except ValueError as e:
-            return f"Error: invalid value - {e}"
+            else:
+                return self._unknown_config(param)
+
         except Exception as e:
             logger.error(f"Set command error: {e}")
             return f"Error: {e}"
@@ -1495,7 +1719,9 @@ class MeshCLI:
         for parent_list in children_by_parent.values():
             parent_list.sort(key=lambda r: str(r.get("name", "")).lower())
 
-        home_name = str(self.repeater_config.get("region_home") or "").strip().lower()
+        # With no home region set, the wildcard is home, as firmware (home_id 0):
+        # a real repeater's untouched tree reads "*^ F".
+        home_name = str(self.repeater_config.get("region_home") or "*").strip().lower()
 
         lines: list[str] = []
 
@@ -1700,42 +1926,44 @@ class MeshCLI:
             if info.get("is_repeater", False) and info.get("zero_hop", False)
         }
 
+    # Firmware stops adding neighbours once its reply holds this many characters.
+    _NEIGHBORS_REPLY_CHARS = 134
+
     def _cmd_neighbors(self) -> str:
-        """List neighbors."""
+        """List the repeaters heard directly, as firmware's formatNeighborsReply.
+
+        One line each, newest first: ``<first 4 bytes of the key, capitals>:
+        <seconds since heard>:<SNR in quarter dB>``. ``-none-`` when there is
+        none. Clients divide the last figure by four: given in whole dB, as it
+        was, they showed a quarter of the real SNR.
+        """
         if not self.storage_handler:
             return "Error: Storage not available"
 
         try:
-            neighbors = self.storage_handler.get_neighbors()
-
-            if not neighbors:
-                return "No neighbors discovered yet"
-
-            # Match MeshCore behavior: show only zero-hop repeaters.
-            filtered_neighbors = self._zero_hop_repeaters(neighbors)
-
-            if not filtered_neighbors:
-                return "No zero hop repeaters discovered yet"
-
-            # Format output similar to C++ version
-            # Format: "<pubkey_prefix> heard Xs ago"
             import time
 
+            # MeshCore keeps as neighbours the repeaters heard zero-hop.
+            neighbors = self._zero_hop_repeaters(self.storage_handler.get_neighbors() or {})
             current_time = int(time.time())
+            newest_first = sorted(
+                neighbors.items(), key=lambda item: item[1].get("last_seen") or 0, reverse=True
+            )
 
-            lines = []
-            for pubkey, info in filtered_neighbors.items():
-                last_seen = info.get("last_seen", 0)
-                seconds_ago = int(current_time - last_seen)
+            reply = ""
+            for pubkey, info in newest_first:
+                if len(reply) >= self._NEIGHBORS_REPLY_CHARS:
+                    break
+                seconds_ago = max(0, int(current_time - (info.get("last_seen") or 0)))
+                try:
+                    quarter_db = int(float(info.get("snr") or 0) * 4)
+                except (TypeError, ValueError):
+                    quarter_db = 0
+                quarter_db = max(-128, min(127, quarter_db))
+                line = f"{str(pubkey)[:8].upper()}:{seconds_ago}:{quarter_db}"
+                reply = f"{reply}\n{line}" if reply else line
 
-                # Get first 4 bytes of pubkey as hex (match C++ format)
-                pubkey_short = pubkey[:8] if len(pubkey) >= 8 else pubkey
-                snr = info.get("snr", 0) or 0
-
-                # Format: <4byte_hex>:<seconds_ago>:<snr> (matches C++ format)
-                lines.append(f"{pubkey_short}:{seconds_ago}:{int(snr)}")
-
-            return "\n".join(lines)
+            return reply or "-none-"
 
         except Exception as e:
             logger.error(f"Failed to list neighbors: {e}", exc_info=True)
@@ -1875,37 +2103,51 @@ class MeshCLI:
 
     def _cmd_tempradio(self, command: str) -> str:
         """Apply temporary radio parameters."""
-        # Format: tempradio {freq} {bw} {sf} {cr} {timeout_mins}
-        parts = command[10:].split()
-
-        if len(parts) < 5:
-            return "Error: Expected freq bw sf cr timeout_mins"
-
-        try:
-            freq = float(parts[0])
-            bw = float(parts[1])
-            sf = int(parts[2])
-            cr = int(parts[3])
-            timeout_mins = int(parts[4])
-
-            # Validate
-            if not (300.0 <= freq <= 2500.0):
-                return "Error: invalid frequency"
-            if not (7.0 <= bw <= 500.0):
-                return "Error: invalid bandwidth"
-            if not (5 <= sf <= 12):
-                return "Error: invalid spreading factor"
-            if not (5 <= cr <= 8):
-                return "Error: invalid coding rate"
-            if timeout_mins <= 0:
-                return "Error: invalid timeout"
-
-            # TODO: Apply temporary radio parameters
-            logger.info(f"tempradio: {freq}MHz {bw}kHz SF{sf} CR4/{cr} for {timeout_mins}min")
-            return "Error: Not yet implemented"
-
-        except ValueError:
+        # Firmware's form: tempradio {freq},{bw},{sf},{cr},{timeout_mins}. Spaces
+        # are taken too: this console used to ask for them.
+        parts = [part for part in re.split(r"[,\s]+", command[10:]) if part]
+        freq = self._number(parts[0]) if len(parts) > 0 else None
+        bw = self._number(parts[1]) if len(parts) > 1 else None
+        sf = self._whole(parts[2]) if len(parts) > 2 else None
+        cr = self._whole(parts[3]) if len(parts) > 3 else None
+        timeout_mins = self._whole(parts[4]) if len(parts) > 4 else None
+        if (
+            freq is None
+            or bw is None
+            or sf is None
+            or cr is None
+            or timeout_mins is None
+            or not 150.0 <= freq <= 2500.0
+            or not 7.0 <= bw <= 500.0
+            or not 5 <= sf <= 12
+            or not 5 <= cr <= 8
+            or timeout_mins <= 0
+        ):
             return "Error, invalid params"
+
+        # TODO: Apply temporary radio parameters
+        logger.info(f"tempradio: {freq}MHz {bw}kHz SF{sf} CR4/{cr} for {timeout_mins}min")
+        return "Error: Not yet implemented"
+
+    # ==================== Hardware this node does not have ====================
+
+    @staticmethod
+    def _cmd_sensor(command: str) -> str:
+        """Firmware's answers on a board with no sensor settings of its own."""
+        if command.startswith("sensor get "):
+            return "null"
+        if command.startswith("sensor set "):
+            return "can't find custom var"
+        if command.startswith("sensor list"):
+            return "no custom var"
+        return "Unknown command"
+
+    @staticmethod
+    def _cmd_powersaving(command: str) -> str:
+        """Firmware's answers on a board that cannot sleep: this node never does."""
+        if command.startswith("powersaving on"):
+            return "Board not supported"
+        return "off"
 
     # ==================== Logging Commands ====================
 

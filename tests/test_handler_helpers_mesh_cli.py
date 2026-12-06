@@ -135,9 +135,11 @@ def test_help_routing_and_basic_unknown_paths():
     assert "openHop CLI Commands" not in cli._route_command("help")
     assert "No detailed help" in cli._route_command("help nope")
     assert cli._route_command("start ota").startswith("Error:")
-    assert cli._route_command("sensor read").startswith("Error:")
+    assert cli._route_command("sensor read") == "Unknown command"
     assert cli._route_command("gps on").startswith("Error:")
-    assert cli._route_command("stats-foo").startswith("Error:")
+    # Firmware answers the stats commands on its serial port only.
+    assert cli._route_command("stats-foo") == "Unknown command"
+    assert cli._route_command("stats-foo", local=True).startswith("Error:")
     assert cli._route_command("discover.neighbors").startswith("Error:")
     assert cli._route_command("region load x").startswith("Error: Region commands not available")
     assert cli._route_command("unknown") == "Unknown command"
@@ -197,8 +199,11 @@ def test_cmd_get_public_key_and_neighbor_branches():
 
     assert cli._cmd_get("public.key") == "Error: Identity not available"
 
-    cli.identity = SimpleNamespace(get_public_key=lambda: b"\x01" * 32)
-    assert cli._cmd_get("public.key") == "> " + (b"\x01" * 32).hex()
+    # Capitals, as a real repeater answers.
+    key = bytes(range(0xA0, 0xC0))
+    cli.identity = SimpleNamespace(get_public_key=lambda: key)
+    assert cli._cmd_get("public.key") == "> " + key.hex().upper()
+    assert cli._cmd_get("public.key") != "> " + key.hex()
 
     cli.identity = SimpleNamespace(get_public_key=MagicMock(side_effect=RuntimeError("bad")))
     assert cli._cmd_get("public.key").startswith("Error:")
@@ -209,12 +214,12 @@ def test_cmd_get_public_key_and_neighbor_branches():
     # neighbors: empty, filtered empty, then formatted output
     storage = SimpleNamespace(get_neighbors=lambda: {})
     cli.storage_handler = storage
-    assert cli._cmd_neighbors() == "No neighbors discovered yet"
+    assert cli._cmd_neighbors() == "-none-"
 
     storage.get_neighbors = lambda: {
         "aa": {"is_repeater": False, "zero_hop": False, "last_seen": 1}
     }
-    assert "No zero hop repeaters" in cli._cmd_neighbors()
+    assert cli._cmd_neighbors() == "-none-"
 
     storage.get_neighbors = lambda: {
         "abcdef12feed": {"is_repeater": True, "zero_hop": False, "last_seen": 10, "snr": 4.9},
@@ -229,9 +234,8 @@ def test_cmd_get_public_key_and_neighbor_branches():
     with patch("time.time", return_value=30):
         out = cli._cmd_neighbors()
 
-    assert "99aabbcc:9:6" in out
-    assert "abcdef12:20:4" not in out
-    assert "11223344:10:1" not in out
+    # First four bytes in capitals, seconds since heard, SNR in quarter dB.
+    assert out == "99AABBCC:9:25"
 
     cli.storage_handler = SimpleNamespace(
         get_neighbors=MagicMock(side_effect=RuntimeError("db fail"))
@@ -252,8 +256,10 @@ def test_cmd_set_updates_and_validation_errors():
     mgr = _cfg_mgr()
     cli = MeshCLI("/tmp/cfg.yaml", cfg, mgr)
 
+    # af sets the duty-cycle limit the node really enforces: 1/(1+2.5) of a minute.
     assert cli._cmd_set("af 2.5") == "OK"
-    assert cfg["repeater"]["airtime_factor"] == 2.5
+    assert cfg["duty_cycle"] == {"max_airtime_per_minute": 17143, "enforcement_enabled": True}
+    assert cfg["repeater"]["airtime_factor"] == 1.1  # the old figure nothing read is left alone
 
     assert cli._cmd_set("name node-z") == "OK"
     assert cfg["repeater"]["node_name"] == "node-z"
@@ -270,9 +276,12 @@ def test_cmd_set_updates_and_validation_errors():
     assert cli._cmd_set("radio 100 250 9 6") == "Error, invalid radio params"
     assert cli._cmd_set("radio 900 250 4 6") == "Error, invalid radio params"
 
-    assert cli._cmd_set("freq 868.5").startswith("OK")
+    # set freq is the local console's only, as firmware's serial port.
+    assert cli._cmd_set("freq 868.5") == "unknown config: freq 868.5"
+    assert cfg["radio"]["frequency"] == 900000000
+    assert cli._cmd_set("freq 868.5", local=True) == "OK - reboot to apply"
     assert cfg["radio"]["frequency"] == 868500000
-    assert cli._cmd_set("tx 17") == "OK - restart repeater to apply"
+    assert cli._cmd_set("tx 17") == "OK - reboot to apply"
     assert cfg["radio"]["tx_power"] == 17
     assert cli._cmd_set("guest.password g") == "OK"
     assert cfg["repeater"]["security"]["guest_password"] == "g"
@@ -283,13 +292,10 @@ def test_cmd_set_updates_and_validation_errors():
     assert cfg["repeater"]["security"]["allow_read_only"] is False
     assert cli._cmd_set("path.hash.mode 2") == "OK"
     assert cfg["mesh"]["path_hash_mode"] == 2
-    assert cli._cmd_set("path.hash.mode 3") == "Error: path.hash.mode must be 0, 1, or 2"
+    assert cli._cmd_set("path.hash.mode 3") == "Error, must be 0,1, or 2"
     assert cli._cmd_set("loop.detect strict") == "OK"
     assert cfg["mesh"]["loop_detect"] == "strict"
-    assert (
-        cli._cmd_set("loop.detect weird")
-        == "Error: loop.detect must be off, minimal, moderate, or strict"
-    )
+    assert cli._cmd_set("loop.detect weird") == "Error, must be: off, minimal, moderate, or strict"
 
     assert cli._cmd_set("advert.interval 59").startswith("Error: interval range")
     assert cli._cmd_set("flood.advert.interval 2").startswith("Error: interval range")
@@ -297,7 +303,7 @@ def test_cmd_set_updates_and_validation_errors():
     # The engine's timer key is updated; the stale orphan key is left alone.
     assert cfg["repeater"]["send_advert_interval_hours"] == 12
     assert cfg["repeater"]["flood_advert_interval_hours"] == 24
-    assert cli._cmd_set("flood.max 100") == "Error: max 64"
+    assert cli._cmd_set("flood.max 100") == "Error, max 64"
     assert cli._cmd_set("rxdelay -1") == "Error, must be 0-20"
     assert cli._cmd_set("rxdelay 20.5") == "Error, must be 0-20"
     assert cli._cmd_set("rxdelay 20") == "OK"
@@ -306,9 +312,9 @@ def test_cmd_set_updates_and_validation_errors():
     assert cli._cmd_set("direct.txdelay -1") == "Error, must be 0-2"
     assert cli._cmd_set("direct.txdelay 2.5") == "Error, must be 0-2"
 
-    assert cli._cmd_set("bad") == "Error: Missing value"
-    assert cli._cmd_set("tx nope").startswith("Error: invalid value")
-    assert cli._cmd_set("unknown.key 1") == "unknown config: unknown.key"
+    assert cli._cmd_set("bad") == "unknown config: bad"
+    assert cli._cmd_set("tx nope") == "Error: TX power must be a whole number of dBm"
+    assert cli._cmd_set("unknown.key 1") == "unknown config: unknown.key 1"
 
 
 def test_cmd_set_txdelay_writes_delays_section():
@@ -357,7 +363,7 @@ def test_misc_commands_and_routes():
 
     cli.storage_handler = SimpleNamespace(get_transport_keys=lambda: [])
 
-    assert cli._cmd_region("region") == "* F"
+    assert cli._cmd_region("region") == "*^ F"
     assert cli._cmd_region("region load us").startswith("Err -")
     assert cli._cmd_region("region save") == "OK"
     assert cli._cmd_region("region remove x") == "Err - not found"
@@ -367,14 +373,21 @@ def test_misc_commands_and_routes():
     assert cli._cmd_setperm("setperm") == "Err - bad params"
     assert cli._cmd_setperm("setperm abc zz") == "Err - bad pubkey"
 
-    assert cli._cmd_tempradio("tempradio 1 2 3").startswith("Error: Expected")
-    assert cli._cmd_tempradio("tempradio 299 125 7 5 10") == "Error: invalid frequency"
-    assert cli._cmd_tempradio("tempradio 915 6 7 5 10") == "Error: invalid bandwidth"
-    assert cli._cmd_tempradio("tempradio 915 125 4 5 10") == "Error: invalid spreading factor"
-    assert cli._cmd_tempradio("tempradio 915 125 7 9 10") == "Error: invalid coding rate"
-    assert cli._cmd_tempradio("tempradio 915 125 7 5 0") == "Error: invalid timeout"
-    assert cli._cmd_tempradio("tempradio 915 125 7 5 nope") == "Error, invalid params"
-    assert cli._cmd_tempradio("tempradio 915 125 7 5 10").startswith("Error:")
+    # Firmware has one answer for every bad tempradio.
+    for bad in (
+        "tempradio 1 2 3",
+        "tempradio 149 125 7 5 10",
+        "tempradio 915 6 7 5 10",
+        "tempradio 915 125 4 5 10",
+        "tempradio 915 125 7 9 10",
+        "tempradio 915 125 7 5 0",
+        "tempradio 915 125 7 5 nope",
+        "tempradio 915,125,7,5",
+    ):
+        assert cli._cmd_tempradio(bad) == "Error, invalid params", bad
+    # Firmware's own form, with commas, is understood; applying it is not built yet.
+    assert cli._cmd_tempradio("tempradio 915,125,7,5,10") == "Error: Not yet implemented"
+    assert cli._cmd_tempradio("tempradio 915 125 7 5 10") == "Error: Not yet implemented"
 
     assert cli._cmd_neighbor_remove("neighbor.remove") == (
         "ERR: Missing pubkey. Do you mean `neighbor.remove all`?"
@@ -486,7 +499,8 @@ def test_region_command_response_shapes_and_ops():
     )
 
     tree = cli._cmd_region("region")
-    assert "* F" in tree
+    # No home region set: the wildcard is home, as on a real repeater ("*^ F").
+    assert tree.splitlines()[0] == "*^ F"
     assert " alpha F" in tree
     assert "  beta" in tree
 
@@ -501,6 +515,7 @@ def test_region_command_response_shapes_and_ops():
 
     assert cli._cmd_region("region home alpha") == " home is now alpha"
     assert cli._cmd_region("region home") == " home is alpha"
+    assert cli._cmd_region("region").splitlines()[:2] == ["* F", " alpha^ F"]
 
     assert cli._cmd_region("region default") == " default scope is <null>"
     assert cli._cmd_region("region default alpha") == " default scope is now alpha"
@@ -647,7 +662,7 @@ def test_cmd_set_save_failure_reports_error_and_skips_live_update():
     cli = MeshCLI("/tmp/cfg.yaml", _base_config(), mgr)
 
     for command in ("af 2.0", "name x", "freq 915", "guest.password g", "flood.max 8"):
-        assert cli._cmd_set(command) == "Error: Failed to save config"
+        assert cli._cmd_set(command, local=True) == "Error: Failed to save config"
     mgr.live_update_daemon.assert_not_called()
 
 
@@ -698,9 +713,9 @@ def test_cmd_set_radio_commands_stage_without_live_apply():
     mgr = _cfg_mgr()
     cli = MeshCLI("/tmp/cfg.yaml", cfg, mgr)
 
-    assert cli._cmd_set("radio 900 250 9 6") == "OK - restart repeater to apply"
-    assert cli._cmd_set("freq 868.5") == "OK - restart repeater to apply"
-    assert cli._cmd_set("tx 17") == "OK - restart repeater to apply"
+    assert cli._cmd_set("radio 900 250 9 6") == "OK - reboot to apply"
+    assert cli._cmd_set("freq 868.5", local=True) == "OK - reboot to apply"
+    assert cli._cmd_set("tx 17") == "OK - reboot to apply"
 
     assert mgr.save_to_file.call_count == 3
     mgr.live_update_daemon.assert_not_called()
@@ -752,17 +767,18 @@ def test_cli_set_commands_persist_with_real_config_manager(tmp_path):
         "txdelay 1.5",
         "direct.txdelay 0.25",
         "multi.acks 1",
-        "int.thresh -110",
+        "int.thresh 0",
         "agc.reset.interval 8",
     ]
     for command in commands:
-        reply = cli._cmd_set(command)
+        reply = cli._cmd_set(command, local=True)
         assert reply.startswith("OK"), f"set {command!r} replied {reply!r}"
 
     assert cli._cmd_password("password newadminpw") == "password now: newadminpw"
 
     saved = yaml.safe_load(config_path.read_text())
-    assert saved["repeater"]["airtime_factor"] == 1.5
+    assert saved["duty_cycle"]["max_airtime_per_minute"] == 24000  # af 1.5: 40 % of a minute
+    assert saved["duty_cycle"]["enforcement_enabled"] is True
     assert saved["repeater"]["node_name"] == "node-b"
     assert saved["repeater"]["mode"] == "monitor"
     assert saved["radio"]["frequency"] == 915125000
@@ -798,7 +814,7 @@ def test_agc_get_reads_the_running_modem_not_config():
 def test_agc_set_applies_then_persists_effective_value():
     radio = FakeKissRadio()
     cli, cfg, mgr = _kiss_cli(radio)
-    assert cli._cmd_set("agc.reset.interval 10") == "OK - interval now 8"
+    assert cli._cmd_set("agc.reset.interval 10") == "OK - interval rounded to 8"
     assert radio.agc == 8
     assert cfg["kiss"]["agc_reset_interval_seconds"] == 8
     assert "agc_reset_interval" not in cfg["repeater"]  # legacy key migrated
@@ -810,7 +826,7 @@ def test_agc_set_rejects_out_of_range_and_keeps_an_unchanged_zero():
     radio = FakeKissRadio()
     cli, cfg, mgr = _kiss_cli(radio)
     assert cli._cmd_set("agc.reset.interval 5000") == "Error: must be 0-3600"
-    assert cli._cmd_set("agc.reset.interval 0") == "OK"
+    assert cli._cmd_set("agc.reset.interval 0") == "OK - interval rounded to 0"
     assert radio.agc == 0
     assert cfg["kiss"]["agc_reset_interval_seconds"] == 0
     mgr.save_to_file.assert_called_once()
@@ -863,7 +879,8 @@ def test_agc_set_with_range_check_persists_confirmed_interval(maximum, step, int
 
     reply = cli._cmd_set(f"agc.reset.interval {interval}")
 
-    assert reply == ("OK" if effective == interval else f"OK - interval now {effective}")
+    # Firmware's one answer, changed or not: "OK - interval rounded to 0".
+    assert reply == f"OK - interval rounded to {effective}"
     radio.set_agc_reset_interval.assert_called_once_with(interval)
     assert cfg["kiss"]["agc_reset_interval_seconds"] == effective
     mgr.save_to_file.assert_called_once()
@@ -885,7 +902,7 @@ def test_agc_set_on_modem_persists_the_unrounded_value_in_its_section():
     cfg["kiss"] = {"agc_reset_interval_seconds": 8}
     cli, cfg, mgr = _kiss_cli(radio, cfg=cfg)
 
-    assert cli._cmd_set("agc.reset.interval 30") == "OK"
+    assert cli._cmd_set("agc.reset.interval 30") == "OK - interval rounded to 30"
     assert radio.agc == 30
     assert cfg["modem_tcp"]["agc_reset_interval_seconds"] == 30
     assert cfg["kiss"] == {"agc_reset_interval_seconds": 8}
@@ -920,30 +937,31 @@ def test_fem_get_and_set_round_trip():
     radio = FakeKissRadio()
     cli, cfg, mgr = _kiss_cli(radio)
     assert cli._cmd_get("radio.fem.rxgain") == "> off"
-    assert cli._cmd_set("radio.fem.rxgain on") == "OK"
+    # The answers of a board that has the amplifier (Heltec V4, Wio Tracker L1).
+    assert cli._cmd_set("radio.fem.rxgain on") == "OK - LoRa FEM RX gain on"
     assert cli._cmd_get("radio.fem.rxgain") == "> on"
-    assert cli._cmd_set("radio.fem.txgain on") == "OK"
-    assert cli._cmd_set("radio.fem.txgain off") == "OK"
+    assert cli._cmd_set("radio.fem.txgain on") == "OK - LoRa FEM TX gain on"
+    assert cli._cmd_set("radio.fem.txgain off") == "OK - LoRa FEM TX gain off"
     assert cfg["kiss"] == {"fem_rx_gain": True, "fem_tx_gain": False}
     assert radio.fem == {"rx_gain": True, "tx_gain": False}
 
 
 def test_fem_partial_capability_board():
-    """An RX-only board (e.g. Heltec LNA) answers unsupported for TX only."""
+    """An RX-only board (a Heltec V4) does not know the TX setting, as a real one."""
     radio = FakeKissRadio(caps=("agc", "rx"))
     cli, cfg, mgr = _kiss_cli(radio)
     assert cli._cmd_get("radio.fem.rxgain") == "> off"
-    assert cli._cmd_get("radio.fem.txgain") == "Error: unsupported"
-    assert cli._cmd_set("radio.fem.txgain on") == "Error: unsupported"
+    assert cli._cmd_get("radio.fem.txgain") == "??: radio.fem.txgain"
+    assert cli._cmd_set("radio.fem.txgain on") == "unknown config: radio.fem.txgain on"
     assert "fem_tx_gain" not in cfg.get("kiss", {})
 
 
 def test_fem_set_rejects_bad_value_and_failed_apply():
     radio = FakeKissRadio()
     cli, cfg, mgr = _kiss_cli(radio)
-    assert cli._cmd_set("radio.fem.rxgain maybe") == "Error: must be on or off"
+    assert cli._cmd_set("radio.fem.rxgain maybe") == "Error: state must be on or off"
     radio.responsive = False
-    assert cli._cmd_set("radio.fem.rxgain on") == "Error: radio did not apply setting"
+    assert cli._cmd_set("radio.fem.rxgain on") == "Error: failed to apply LoRa FEM RX gain"
     assert cli._cmd_get("radio.fem.rxgain") == "Error: no response from radio"
     mgr.save_to_file.assert_not_called()
 
@@ -966,7 +984,7 @@ def test_failed_save_rolls_back_in_memory_config():
 
     # A later unrelated save must not carry the unsaved hardware setting.
     mgr.save_to_file.return_value = True
-    assert cli._cmd_set("int.thresh -110") == "OK"
+    assert cli._cmd_set("multi.acks 1") == "OK"
     assert "kiss" not in cfg
 
 
