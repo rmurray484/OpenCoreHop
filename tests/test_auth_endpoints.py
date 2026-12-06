@@ -379,6 +379,50 @@ def test_change_password_paths(cp_ctx):
     out = json.loads(auth_fail_save.change_password().decode())
     assert out["success"] is False
     assert cherrypy.response.status == 500
+    # Not saved: the running node keeps the password the file still has.
+    assert auth_fail_save.config["repeater"]["security"]["admin_password"] == "old-password"
+
+
+def test_a_changed_password_reaches_radio_logins_at_once(cp_ctx):
+    """The old password must stop working over the air now, not at the next restart."""
+    config = {"repeater": {"security": {"admin_password": "old-password"}}}
+    manager = SimpleNamespace(
+        save_to_file=MagicMock(return_value=True), live_update_daemon=MagicMock()
+    )
+    auth = AuthEndpoints(
+        config=config,
+        jwt_handler=_jwt_handler(ok=True),
+        token_manager=_token_mgr(),
+        config_manager=manager,
+    )
+    _req, _resp, cfg = cp_ctx(
+        method="POST",
+        headers={"Authorization": "Bearer ok"},
+        body=json.dumps(
+            {"current_password": "old-password", "new_password": "new-password"}
+        ).encode(),
+    )
+    cfg["jwt_handler"] = _jwt_handler(ok=True)
+    cfg["token_manager"] = _token_mgr()
+
+    out = json.loads(auth.change_password().decode())
+
+    assert out["success"] is True
+    assert config["repeater"]["security"]["admin_password"] == "new-password"
+    manager.live_update_daemon.assert_called_once_with(["repeater"])
+
+    # A node whose live update fails still reports the change it saved.
+    manager.live_update_daemon.side_effect = RuntimeError("no daemon")
+    _req, _resp, cfg = cp_ctx(
+        method="POST",
+        headers={"Authorization": "Bearer ok"},
+        body=json.dumps(
+            {"current_password": "new-password", "new_password": "newer-password"}
+        ).encode(),
+    )
+    cfg["jwt_handler"] = _jwt_handler(ok=True)
+    cfg["token_manager"] = _token_mgr()
+    assert json.loads(auth.change_password().decode())["success"] is True
 
 
 def test_protected_auth_urls_block_unauthenticated_access(cp_ctx):
@@ -447,3 +491,67 @@ def test_public_and_restricted_auth_url_methods(cp_ctx):
     cp_ctx(method="GET", path="/api/auth/refresh")
     with pytest.raises(cherrypy.HTTPError):
         auth.refresh()
+
+
+def test_by_the_real_path_the_old_password_stops_working_over_the_air(cp_ctx, tmp_path):
+    """Web console change -> saved -> the repeater's radio logins take it at once."""
+    from unittest.mock import AsyncMock
+
+    from openhop_core import LocalIdentity
+    from openhop_core.protocol import Identity
+
+    from repeater.config_manager import ConfigManager
+    from repeater.handler_helpers.acl import PERM_ACL_ADMIN
+    from repeater.handler_helpers.login import LoginHelper
+
+    config = {
+        "repeater": {
+            "node_name": "NODE",
+            "security": {"admin_password": "old-password", "guest_password": "guest-pw"},
+        }
+    }
+    node = LocalIdentity()
+    login = LoginHelper(identity_manager=MagicMock(), packet_injector=AsyncMock())
+    login.register_identity("repeater", node, identity_type="repeater", config=config)
+    acl = login.acls[node.get_public_key()[0]]
+
+    def radio_login(password, stamp):
+        who = LocalIdentity()
+        return acl.authenticate_client(
+            client_identity=Identity(who.get_public_key()),
+            shared_secret=Identity(who.get_public_key()).calc_shared_secret(
+                node.get_private_key()
+            ),
+            password=password,
+            timestamp=stamp,
+            target_identity_hash=node.get_public_key()[0],
+            target_identity_name="repeater",
+            target_identity_config={**config, "type": "repeater"},
+        )
+
+    ok, permissions = radio_login("old-password", 1000)
+    assert ok and permissions & 0x03 == PERM_ACL_ADMIN
+
+    daemon = SimpleNamespace(config=config, login_helper=login)
+    manager = ConfigManager(str(tmp_path / "config.yaml"), config, daemon)
+    auth = AuthEndpoints(
+        config=config,
+        jwt_handler=_jwt_handler(ok=True),
+        token_manager=_token_mgr(),
+        config_manager=manager,
+    )
+    _req, _resp, cfg = cp_ctx(
+        method="POST",
+        headers={"Authorization": "Bearer ok"},
+        body=json.dumps(
+            {"current_password": "old-password", "new_password": "new-password"}
+        ).encode(),
+    )
+    cfg["jwt_handler"] = _jwt_handler(ok=True)
+    cfg["token_manager"] = _token_mgr()
+    assert json.loads(auth.change_password().decode())["success"] is True
+
+    ok, _ = radio_login("old-password", 2000)
+    assert not ok  # the leaked password is dead now, not at the next restart
+    ok, permissions = radio_login("new-password", 3000)
+    assert ok and permissions & 0x03 == PERM_ACL_ADMIN

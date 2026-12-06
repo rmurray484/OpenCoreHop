@@ -207,6 +207,8 @@ class RoomServer:
                 identity=local_identity,
                 storage_handler=sqlite_handler,
                 acl=acl,
+                # Its console answers for this room's own settings only.
+                identity_name=room_name,
             )
             logger.info(f"Room '{room_name}': Initialized CLI handler with identity and storage")
 

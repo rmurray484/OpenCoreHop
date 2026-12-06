@@ -24,12 +24,15 @@ class MeshCLI:
         identity=None,
         storage_handler=None,
         acl=None,
+        identity_name: Optional[str] = None,
     ):
 
         self.config_path = Path(config_path)
         self.config = config
         self.config_manager = config_manager
         self.identity_type = identity_type
+        # The hosted identity this console belongs to (a room's config name).
+        self.identity_name = identity_name
         self.enable_regions = enable_regions
         self.send_advert_callback = send_advert_callback
         self.identity = identity
@@ -206,6 +209,10 @@ class MeshCLI:
 
     def _route_command(self, command: str, local: bool = False) -> str:
 
+        # A hosted room is its own device: it never reaches the node's settings.
+        if self.identity_type == "room_server":
+            return self._route_room_command(command, local=local)
+
         # Help
         if command == "help" or command.startswith("help "):
             return self._cmd_help(command, local=local)
@@ -289,6 +296,307 @@ class MeshCLI:
         else:
             return "Unknown command"
 
+    # ==================== Hosted room servers ====================
+    #
+    # OpenCoreHop: a room hosted on this node is its own device, reached by
+    # whoever holds the ROOM's admin password. Its console reads and writes the
+    # room's own settings (identities.room_servers[].settings) and nothing else.
+    # The node's settings, the radio every identity shares and the service
+    # belong to the node's own console.
+
+    HOSTED_ROOM_REFUSAL = "Error: not available on a hosted room"
+
+    # What the node's console answers and a hosted room must not: the radio and
+    # the relay belong to the node, as do its neighbours, regions and service.
+    _NODE_ONLY_COMMANDS = (
+        "reboot",
+        "http ",
+        "start ota",
+        "clear stats",
+        "region",
+        "neighbors",
+        "neighbor.remove",
+        "discover.",
+        "tempradio ",
+        "sensor ",
+        "gps",
+        "log ",
+        "stats-",
+    )
+    _NODE_ONLY_PARAMS = frozenset(
+        {
+            "af",
+            "repeat",
+            "flood.max",
+            "path.hash.mode",
+            "loop.detect",
+            "rxdelay",
+            "txdelay",
+            "direct.txdelay",
+            "multi.acks",
+            "int.thresh",
+            "agc.reset.interval",
+            "radio.fem.rxgain",
+            "radio.fem.txgain",
+            "radio.rxgain",
+        }
+    )
+    # Read from the shared radio, never written from a room.
+    _ROOM_RADIO_PARAMS = frozenset({"radio", "freq", "tx"})
+
+    _ROOM_AIR_HELP = (
+        "get <p>, set <p> <v>, password <new>, advert, clock, ver, setperm. "
+        "p: name lat lon guest.password allow.read.only owner.info "
+        "(flood.)advert.interval"
+    )
+
+    def _room_entry(self) -> Optional[Dict[str, Any]]:
+        """This room's own entry in ``identities.room_servers``, found by name."""
+        if not self.identity_name:
+            return None
+        identities = self.config.get("identities")
+        rooms = identities.get("room_servers") if isinstance(identities, dict) else None
+        for entry in rooms if isinstance(rooms, list) else []:
+            if isinstance(entry, dict) and entry.get("name") == self.identity_name:
+                return entry
+        return None
+
+    def _room_settings(self) -> Optional[Dict[str, Any]]:
+        """This room's settings, the only part of the config its console may touch."""
+        entry = self._room_entry()
+        if entry is None:
+            return None
+        settings = entry.get("settings")
+        if not isinstance(settings, dict):
+            settings = {}
+            entry["settings"] = settings
+        return settings
+
+    def _apply_room_settings(self, settings: Dict[str, Any]) -> None:
+        """Hand the saved settings to what serves this room while it runs.
+
+        The room's ACL keeps its own copy of the passwords and of the read-only
+        switch. Whoever registered the room keeps its config; when that is not
+        the very object the file is written from, it is brought level.
+        """
+        acl = self.acl
+        if acl is not None and callable(getattr(acl, "update_settings", None)):
+            acl.update_settings(
+                getattr(acl, "max_clients", settings.get("max_clients", 50)),
+                settings.get("admin_password") or None,
+                settings.get("guest_password") or None,
+                bool(settings.get("allow_read_only", True)),
+            )
+        daemon = getattr(self.config_manager, "daemon", None)
+        named = getattr(getattr(daemon, "identity_manager", None), "named_identities", None)
+        registered = named.get(self.identity_name) if isinstance(named, dict) else None
+        if isinstance(registered, (tuple, list)) and len(registered) > 1:
+            held = registered[1]
+            if isinstance(held, dict) and held.get("settings") is not settings:
+                held["settings"] = settings
+
+    def _room_write(self, settings: Dict[str, Any], key: str, value: Any) -> bool:
+        """Set one of the room's settings, save, apply. Nothing changes if the save fails."""
+        absent = object()
+        before = settings.get(key, absent)
+        settings[key] = value
+        saved = False
+        try:
+            result = self.config_manager.save_to_file()
+            saved = result[0] if isinstance(result, tuple) else bool(result)
+        except Exception as e:
+            logger.error(f"Room '{self.identity_name}': failed to save {key}: {e}")
+        if not saved:
+            if before is absent:
+                settings.pop(key, None)
+            else:
+                settings[key] = before
+            return False
+        self._apply_room_settings(settings)
+        return True
+
+    def _route_room_command(self, command: str, local: bool = False) -> str:
+        """One command sent to a hosted room: its own settings, or a refusal."""
+        if command == "help" or command.startswith("help "):
+            return self._room_help(local=local)
+        if command == "advert":
+            return self._cmd_advert()
+        if command.startswith("clock"):
+            return self._cmd_clock(command)
+        if command.startswith("time "):
+            return self._cmd_time(command)
+        if command == "ver":
+            return self._cmd_version()
+        if command.startswith("setperm "):
+            return self._cmd_setperm(command)
+        if command == "get acl":
+            if not local:
+                return "Error: Use 'get acl' via serial console only"
+            return self._cmd_get_acl()
+        if command.startswith("password "):
+            return self._room_password(command)
+        if command.startswith("get "):
+            return self._room_get(command[4:])
+        if command.startswith("set "):
+            return self._room_set(command[4:])
+        if command.startswith(self._NODE_ONLY_COMMANDS):
+            logger.warning(
+                "Room '%s': refused a command that belongs to the node: %s",
+                self.identity_name,
+                command.split(None, 1)[0],
+            )
+            return self.HOSTED_ROOM_REFUSAL
+        return "Unknown command"
+
+    def _room_help(self, local: bool = False) -> str:
+        if not local:
+            return self._ROOM_AIR_HELP
+        return (
+            "=== Hosted room CLI ===\n"
+            "A hosted room answers for its own settings only.\n"
+            "  get|set name, lat, lon, guest.password, allow.read.only, owner.info,\n"
+            "          advert.interval (minutes, whole hours), flood.advert.interval (hours)\n"
+            "  get radio, freq, tx, public.key, role   (read only)\n"
+            "  password <new>     Change this room's admin password\n"
+            "  setperm <key> <n>  Grant or remove access to this room\n"
+            "  advert, clock, ver\n"
+            "The radio, the relay and the service belong to the node: use its console."
+        )
+
+    def _room_password(self, command: str) -> str:
+        """``password <new>``: the room's own admin password, never the node's."""
+        new_password = command[9:].strip()
+        if not new_password:
+            return "Error: Password cannot be empty"
+        settings = self._room_settings()
+        if settings is None:
+            return "Error: room settings unavailable"
+        if not self._room_write(settings, "admin_password", new_password):
+            return "Error: Failed to save config"
+        return f"password now: {new_password}"
+
+    def _room_get(self, param: str) -> str:
+        param = param.strip()
+        if param in ("public.key", "role") or param in self._ROOM_RADIO_PARAMS:
+            return self._cmd_get(param)
+        if param in self._NODE_ONLY_PARAMS:
+            return self.HOSTED_ROOM_REFUSAL
+        settings = self._room_settings()
+        if settings is None:
+            return "Error: room settings unavailable"
+        if param == "name":
+            name = settings.get("node_name") or settings.get("room_name") or self.identity_name
+            return f"> {name}"
+        if param == "lat":
+            return f"> {settings.get('latitude', 0.0)}"
+        if param == "lon":
+            return f"> {settings.get('longitude', 0.0)}"
+        if param == "guest.password":
+            return f"> {settings.get('guest_password') or ''}"
+        if param == "allow.read.only":
+            return f"> {'on' if settings.get('allow_read_only', True) else 'off'}"
+        if param == "owner.info":
+            return f"> {settings.get('owner_info', '')}"
+        if param == "advert.interval":
+            return f"> {self._room_hours(settings, 'direct_advert_interval_hours') * 60}"
+        if param == "flood.advert.interval":
+            return f"> {self._room_hours(settings, 'flood_advert_interval_hours')}"
+        return f"??: {param}"
+
+    @staticmethod
+    def _room_hours(settings: Dict[str, Any], key: str) -> int:
+        try:
+            return max(0, int(settings.get(key, 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _room_set(self, param: str) -> str:
+        parts = param.split(None, 1)
+        if len(parts) < 2:
+            return "Error: Missing value"
+        key, value = parts[0], parts[1]
+        if key in self._NODE_ONLY_PARAMS or key in self._ROOM_RADIO_PARAMS:
+            logger.warning(
+                "Room '%s': refused 'set %s', a setting of the node", self.identity_name, key
+            )
+            return self.HOSTED_ROOM_REFUSAL
+        settings = self._room_settings()
+        if settings is None:
+            return "Error: room settings unavailable"
+        try:
+            if key == "name":
+                name = value.strip()
+                if not name:
+                    return "Error: Missing value"
+                target, stored = "node_name", name
+            elif key == "lat":
+                target, stored = "latitude", float(value)
+                if not -90.0 <= stored <= 90.0:
+                    return "Error: lat must be -90 to 90"
+            elif key == "lon":
+                target, stored = "longitude", float(value)
+                if not -180.0 <= stored <= 180.0:
+                    return "Error: lon must be -180 to 180"
+            elif key == "guest.password":
+                target, stored = "guest_password", value
+            elif key == "allow.read.only":
+                if value.lower() not in ("on", "off"):
+                    return "Error: must be on or off"
+                target, stored = "allow_read_only", value.lower() == "on"
+            elif key == "owner.info":
+                target, stored = "owner_info", value.replace("|", "\n")
+            elif key == "advert.interval":
+                mins = int(value)
+                if mins != 0 and (mins < 60 or mins > 240):
+                    return "Error: interval range is 60-240 minutes"
+                if mins % 60:
+                    return "Error: whole hours only on a hosted room (60, 120, 180, 240)"
+                target, stored = "direct_advert_interval_hours", mins // 60
+            elif key == "flood.advert.interval":
+                hours = int(value)
+                if hours != 0 and (hours < 3 or hours > 168):
+                    return "Error: interval range is 3-168 hours"
+                target, stored = "flood_advert_interval_hours", hours
+            else:
+                return f"unknown config: {key}"
+        except ValueError as e:
+            return f"Error: invalid value - {e}"
+        if not self._room_write(settings, target, stored):
+            return "Error: Failed to save config"
+        return "OK"
+
+    # ==================== What may be written to a log ====================
+
+    @staticmethod
+    def for_log(command: str, reply: str = "") -> tuple:
+        """``(command, reply)`` with any password replaced by ``***``.
+
+        A command and its answer go to the service journal, which the console
+        shows. ``password <new>`` and ``set guest.password <new>`` spell the new
+        password, and their answers (as ``get guest.password``'s) repeat it.
+        """
+        text = command or ""
+        prefix = ""
+        if len(text) > 4 and text[2] == "|":
+            prefix, text = text[:3], text[3:]
+        body = text.strip()
+        answer = reply or ""
+        if answer.startswith(prefix) and prefix:
+            answer_prefix, answer = prefix, answer[len(prefix) :]
+        else:
+            answer_prefix = ""
+        lowered = body.lower()
+        if lowered.startswith("password"):
+            body = "password ***"
+            if answer.startswith("password now:"):
+                answer = "password now: ***"
+        elif re.match(r"set\s+guest\.password\b", lowered):
+            body = "set guest.password ***"
+        elif re.match(r"get\s+guest\.password\s*$", lowered):
+            if answer.startswith(">"):
+                answer = "> ***"
+        return prefix + body, answer_prefix + answer
+
     # ==================== Help Command ====================
 
     # What one reply over the mesh can carry: the firmware's own reply buffer.
@@ -331,7 +639,9 @@ class MeshCLI:
         if not local:
             if len(parts) == 2:
                 topic = parts[1].strip()
-                return self._AIR_HELP_TOPICS.get(topic) or self.fit_for_air(self._help_detail(topic))
+                return self._AIR_HELP_TOPICS.get(topic) or self.fit_for_air(
+                    self._help_detail(topic)
+                )
             return self._AIR_HELP
         if len(parts) == 2:
             return self._help_detail(parts[1])

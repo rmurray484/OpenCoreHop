@@ -58,6 +58,69 @@ from .os_update_endpoints import OsUpdateAPIEndpoints
 logger = logging.getLogger("HTTPServer")
 REDACTED_CONFIG_VALUE = "*** REDACTED ***"
 
+# OpenCoreHop: a setting kept under one of these names is a secret wherever it
+# sits in the configuration. The export without secrets used to mask a fixed
+# list of places and left the rest readable: every hosted room's admin and
+# guest passwords, an API key, the padlock of the node's own exports.
+_SECRET_FIELD = re.compile(
+    r"password|passwd|secret"
+    r"|(^|_)api_?key$|(^|_)token$"
+    r"|^(identity|private|prv)_key$|^padlock$|(^|_)psk$",
+    re.IGNORECASE,
+)
+
+
+def redact_secret_fields(node) -> None:
+    """Mask in place, at any depth, every value kept under a secret's name."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(key, str) and _SECRET_FIELD.search(key):
+                if isinstance(value, bool) or value in (None, "", b"", [], {}):
+                    continue
+                node[key] = REDACTED_CONFIG_VALUE
+            else:
+                redact_secret_fields(value)
+    elif isinstance(node, list):
+        for item in node:
+            redact_secret_fields(item)
+
+
+def restore_redacted_fields(incoming, current) -> None:
+    """Give an imported section back what its export masked, in place.
+
+    A masked value takes the value this node has at the same place; an entry of
+    a list is matched to this node's entry of the same ``name``. Where this node
+    has nothing, the masked value is removed. The mask itself is never kept: it
+    would become the password, and everybody knows it.
+    """
+    if isinstance(incoming, dict):
+        known = current if isinstance(current, dict) else {}
+        for key in list(incoming.keys()):
+            value = incoming[key]
+            if isinstance(value, str) and value == REDACTED_CONFIG_VALUE:
+                kept = known.get(key)
+                if key in known and kept != REDACTED_CONFIG_VALUE:
+                    incoming[key] = copy.deepcopy(kept)
+                else:
+                    del incoming[key]
+            else:
+                restore_redacted_fields(value, known.get(key))
+    elif isinstance(incoming, list):
+        named = {}
+        for entry in current if isinstance(current, list) else []:
+            if isinstance(entry, dict) and entry.get("name") is not None:
+                name = entry.get("name")
+                # A name two entries share restores neither: no guessing whose secret.
+                named[name] = None if name in named else entry
+        incoming[:] = [
+            item
+            for item in incoming
+            if not (isinstance(item, str) and item == REDACTED_CONFIG_VALUE)
+        ]
+        for item in incoming:
+            if isinstance(item, dict):
+                restore_redacted_fields(item, named.get(item.get("name")))
+
 
 def _redact_mqtt_broker_passwords(mqtt_brokers):
     """Copy of an mqtt_brokers section with each broker password replaced by the sentinel."""
@@ -9089,6 +9152,10 @@ class APIEndpoints:
                         if "identity_key" in entry:
                             entry["identity_key"] = "*** REDACTED ***"
 
+                # And every other secret, wherever it is kept (room passwords,
+                # API keys, the padlock of the node's exports...).
+                redact_secret_fields(exported)
+
             # Ensure all bytes values are converted to hex for JSON serialisation
             def _sanitize(obj):
                 if isinstance(obj, bytes):
@@ -9366,6 +9433,11 @@ class APIEndpoints:
                     # Backward compatibility: treat legacy "mqtt" section as
                     # current "mqtt_brokers" during restore.
                     section = "mqtt_brokers"
+
+                # OpenCoreHop: whatever else the export masked comes back from
+                # this node, or goes when this node has nothing there. A mask
+                # must never be stored as a value.
+                restore_redacted_fields(value, self.config.get(section))
 
                 if section in {
                     "radio",

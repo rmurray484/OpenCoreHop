@@ -18,6 +18,10 @@ from .acl import PERM_ACL_GUEST, PERM_ACL_ROLE_MASK, is_admin_permissions
 from .mesh_cli import MeshCLI
 from .room_server import RoomServer
 
+# What a command and its answer look like once any password is masked. Held
+# here so the journal is protected whatever object stands in for the console.
+_command_for_log = MeshCLI.for_log
+
 logger = logging.getLogger("TextHelper")
 
 
@@ -200,6 +204,20 @@ class TextHelper:
 
         task.add_done_callback(_on_done)
 
+    _CORE_TEXT_LINE = "Received TXT_MSG: "
+
+    def _log_from_core(self, message, *args, **kwargs):
+        """The core handler's log lines, without the text of the message.
+
+        OpenCoreHop: the core writes "Received TXT_MSG: <text>" for every message
+        it decrypts. That text is a private message, a room post or a console
+        command, and with "password <new>" a password. None of it belongs in the
+        service journal, which the web console shows.
+        """
+        if isinstance(message, str) and message.startswith(self._CORE_TEXT_LINE):
+            message = f"Received TXT_MSG ({len(message) - len(self._CORE_TEXT_LINE)} chars)"
+        return self.log_fn(message, *args, **kwargs)
+
     def register_identity(
         self,
         name: str,
@@ -224,7 +242,7 @@ class TextHelper:
         handler_kwargs = {
             "local_identity": identity,
             "contacts": acl_contacts,
-            "log_fn": self.log_fn,
+            "log_fn": self._log_from_core,
             "send_packet_fn": self._send_packet,
             "radio_config": radio_config,
         }
@@ -564,7 +582,11 @@ class TextHelper:
             # Clean message text - remove null bytes and trailing whitespace
             message_text = message_text.rstrip("\x00").rstrip()
 
-            logger.info(f"[{identity_type}:{identity_name}] Message: {message_text}")
+            # The text itself stays out of the journal: a command is logged once,
+            # below, with any password masked; a message or a post never is.
+            logger.info(
+                f"[{identity_type}:{identity_name}] Message received ({len(message_text)} chars)"
+            )
 
             # Handle room server messages
             if identity_type == "room_server" and dest_hash in self.room_servers:
@@ -620,8 +642,9 @@ class TextHelper:
                                 is_admin=is_admin,
                             )
 
+                            logged_command, logged_reply = _command_for_log(message_text, reply)
                             logger.info(
-                                f"Room '{identity_name}': CLI command from 0x{src_hash:02X}: {message_text[:50]} -> {reply[:100]}"
+                                f"Room '{identity_name}': CLI command from 0x{src_hash:02X}: {logged_command[:50]} -> {logged_reply[:100]}"
                             )
 
                             # Send reply back to sender
@@ -682,7 +705,7 @@ class TextHelper:
 
                     if success:
                         logger.info(
-                            f"Room '{identity_name}': New post from {sender_pubkey[:4].hex()}: {message_text[:50]}"
+                            f"Room '{identity_name}': New post from {sender_pubkey[:4].hex()} ({len(message_text)} chars)"
                         )
 
                 except Exception as e:
@@ -713,7 +736,8 @@ class TextHelper:
                     # If not admin, log and return without sending reply
                     if not is_admin:
                         logger.warning(
-                            f"CLI command denied from 0x{src_hash:02X} (not admin): {message_text[:50]}"
+                            f"CLI command denied from 0x{src_hash:02X} (not admin): "
+                            f"{_command_for_log(message_text)[0][:50]}"
                         )
                         return
 
@@ -736,8 +760,9 @@ class TextHelper:
                         is_admin=is_admin,
                     )
 
+                    logged_command, logged_reply = _command_for_log(message_text, reply)
                     logger.info(
-                        f"CLI command from 0x{src_hash:02X}: {message_text[:50]} -> {reply[:100]}"
+                        f"CLI command from 0x{src_hash:02X}: {logged_command[:50]} -> {logged_reply[:100]}"
                     )
 
                     # Send reply back to sender
@@ -1042,7 +1067,7 @@ class TextHelper:
 
             await self._send_packet(reply_packet, wait_for_ack=False)
             logger.info(
-                f"CLI reply sent to 0x{src_hash:02X} via {route_type.upper()}: {reply_text[:50]}"
+                f"CLI reply sent to 0x{src_hash:02X} via {route_type.upper()} ({len(reply_text)} chars)"
             )
 
         except Exception as e:

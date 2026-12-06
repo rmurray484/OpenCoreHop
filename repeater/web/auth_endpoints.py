@@ -623,6 +623,19 @@ class AuthEndpoints:
             # Save to config file using ConfigManager
             if self.config_manager:
                 if self.config_manager.save_to_file():
+                    # OpenCoreHop: administration over the air keeps its own copy of
+                    # this password. Without handing it the new one, the old password
+                    # stayed good by radio until the next restart: the very case a
+                    # leaked password is changed for.
+                    live_update = getattr(self.config_manager, "live_update_daemon", None)
+                    if callable(live_update):
+                        try:
+                            live_update(["repeater"])
+                        except Exception as e:
+                            logger.error(
+                                "Admin password saved but not applied to radio logins "
+                                f"until restart: {e}"
+                            )
                     logger.info(f"Admin password changed successfully by user {user['username']}")
                     return json.dumps(
                         {
@@ -631,6 +644,8 @@ class AuthEndpoints:
                         }
                     ).encode("utf-8")
                 else:
+                    # Not saved: the running node keeps the password the file has.
+                    self.config["repeater"]["security"]["admin_password"] = config_password
                     cherrypy.response.status = 500
                     return json.dumps(
                         {"success": False, "error": "Failed to save password to config file"}

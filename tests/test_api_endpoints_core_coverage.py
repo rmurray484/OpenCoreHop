@@ -1,4 +1,5 @@
 import asyncio
+import json
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from types import SimpleNamespace
@@ -3289,3 +3290,134 @@ def test_restart_service_options_method_and_result_paths(cherrypy_ctx):
         err = api.restart_service()
     assert err["success"] is False
     assert "nope" in err["error"]
+
+
+def _node_with_rooms():
+    return {
+        "repeater": {
+            "node_name": "NODE",
+            "security": {"admin_password": "node-admin", "guest_password": "node-guest"},
+            "identity_key": bytes.fromhex("AABB"),
+        },
+        "identities": {
+            "room_servers": [
+                {
+                    "name": "room-a",
+                    "identity_key": bytes.fromhex("0304"),
+                    "settings": {
+                        "node_name": "Room A",
+                        "admin_password": "room-a-admin",
+                        "guest_password": "room-a-guest",
+                        "allow_read_only": True,
+                    },
+                }
+            ],
+            "companions": [
+                {
+                    "name": "c1",
+                    "identity_key": bytes.fromhex("0102"),
+                    "settings": {"tcp_port": 5000, "private_key": "aa" * 32},
+                }
+            ],
+        },
+        "glass": {"enabled": False, "api_token": "glass-token"},
+        "web": {"carto_api_key": "carto-key", "cors_enabled": False},
+        "gps": {"password": "gps-pw", "enabled": False},
+        "node_export": {"padlock": {"salt": "c2FsdA==", "public_key": "cHVi"}, "hour": 3},
+        "security": {"use_jwt_auth": True, "jwt_expiry_minutes": 60},
+        "rate": {"refill_tokens": 4},
+    }
+
+
+def test_config_export_without_secrets_holds_no_secret_anywhere(cherrypy_ctx):
+    """The export offered as safe to share: room passwords and the rest are masked too."""
+    request, _ = cherrypy_ctx
+    request.method = "GET"
+    api = _make_api(_node_with_rooms())
+
+    exported = api.config_export()["data"]["config"]
+    text = json.dumps(exported)
+
+    for secret in (
+        "node-admin",
+        "node-guest",
+        "room-a-admin",
+        "room-a-guest",
+        "glass-token",
+        "carto-key",
+        "gps-pw",
+        "c2FsdA==",
+        "aa" * 32,
+        "0304",
+        "0102",
+    ):
+        assert secret not in text, secret
+    room = exported["identities"]["room_servers"][0]
+    assert room["settings"]["admin_password"] == "*** REDACTED ***"
+    assert room["settings"]["guest_password"] == "*** REDACTED ***"
+    assert exported["node_export"]["padlock"] == "*** REDACTED ***"
+    # What is not a secret stays readable: the export is still useful.
+    assert room["settings"]["node_name"] == "Room A"
+    assert room["settings"]["allow_read_only"] is True
+    assert exported["node_export"]["hour"] == 3
+    assert exported["security"] == {"use_jwt_auth": True, "jwt_expiry_minutes": 60}
+    assert exported["rate"] == {"refill_tokens": 4}
+    assert exported["web"]["cors_enabled"] is False
+
+    # The full backup, asked for by name, still carries everything.
+    full = json.dumps(api.config_export(include_secrets="true")["data"]["config"])
+    assert "room-a-admin" in full and "glass-token" in full
+
+
+def test_importing_a_masked_export_never_stores_the_mask(cherrypy_ctx):
+    """Round trip on the same node: every secret is as it was, none is "*** REDACTED ***"."""
+    request, _ = cherrypy_ctx
+    request.method = "GET"
+    api = _make_api(_node_with_rooms())
+    exported = api.config_export()["data"]["config"]
+
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    request.json = {"config": json.loads(json.dumps(exported))}
+    assert api.config_import()["success"] is True
+
+    after = api.config
+    assert "*** REDACTED ***" not in json.dumps(after, default=lambda b: b.hex())
+    room = after["identities"]["room_servers"][0]
+    assert room["settings"]["admin_password"] == "room-a-admin"
+    assert room["settings"]["guest_password"] == "room-a-guest"
+    assert room["identity_key"] == bytes.fromhex("0304")
+    assert after["repeater"]["security"]["admin_password"] == "node-admin"
+    assert after["glass"]["api_token"] == "glass-token"
+    assert after["web"]["carto_api_key"] == "carto-key"
+    assert after["gps"]["password"] == "gps-pw"
+    assert after["node_export"]["padlock"] == {"salt": "c2FsdA==", "public_key": "cHVi"}
+
+
+def test_importing_a_masked_export_on_another_node_leaves_no_known_password(cherrypy_ctx):
+    """A room this node does not have arrives without a password, never with the mask."""
+    request, _ = cherrypy_ctx
+    request.method = "GET"
+    exported = _make_api(_node_with_rooms()).config_export()["data"]["config"]
+
+    other = _make_api(
+        {
+            "repeater": {"security": {"admin_password": "other-admin"}},
+            "identities": {"room_servers": [], "companions": []},
+        }
+    )
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    request.json = {
+        "config": {
+            "identities": json.loads(json.dumps(exported["identities"])),
+            "glass": dict(exported["glass"]),
+        }
+    }
+    assert other.config_import()["success"] is True
+
+    assert "*** REDACTED ***" not in json.dumps(other.config, default=lambda b: b.hex())
+    room = other.config["identities"]["room_servers"][0]
+    assert "admin_password" not in room["settings"] and "guest_password" not in room["settings"]
+    assert "api_token" not in other.config["glass"]
+    assert other.config["repeater"]["security"]["admin_password"] == "other-admin"
