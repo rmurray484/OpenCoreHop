@@ -913,6 +913,18 @@ def get_radio_for_board(board_config: dict):
         # what the board supports after radio setup, and re-applies on reconnect.
         radio_config.update(radio_frontend_config(board_config))
 
+        # OpenCoreHop: with the board's LNA on, the modem's RSSI and noise floor
+        # carry the LNA's gain. It is taken back out so a reading means the same
+        # thing whether the LNA is on or off (kiss.fem_rx_gain_db, 0 = as reported).
+        from repeater import fem_gain as _fem_gain
+
+        KissModemWrapper = _fem_gain.corrected_class(
+            KissModemWrapper,
+            gain=_fem_gain.gain_db(kiss_config),
+            journal=_fem_gain.journal_path(board_config),
+            label=str(port),
+        )
+
         radio = KissModemWrapper(
             port=port,
             baudrate=baudrate,
