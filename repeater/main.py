@@ -1522,6 +1522,9 @@ class RepeaterDaemon:
             len(payload_bytes),
         )
         for fs in servers:
+            # A companion nobody is connected to has no app to tell, and nothing to warn about.
+            if getattr(fs, "has_client", True) is False:
+                continue
             try:
                 await fs.push_control_data(snr, rssi, path_len, path_bytes, payload_bytes)
             except Exception as e:

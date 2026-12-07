@@ -1037,6 +1037,13 @@ http:
   # socket_queue_size controls pending TCP connection backlog (min: 10).
   socket_queue_size: 100
 
+# What the console's bell looks up for you (OpenCoreHop)
+news:
+  # Ask GitHub, at most twice a day, whether MeshCore has published a release newer than the
+  # one this program's modem firmware follows. Nothing about this node is sent. Set to false
+  # on a node that must not reach out; the bell then says nothing about MeshCore releases.
+  meshcore_releases: true
+
 # Web interface configuration
 web:
   # Enable Cross-Origin Resource Sharing (CORS) headers

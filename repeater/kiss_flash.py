@@ -81,6 +81,8 @@ def load_catalogue(directory: Path = CATALOGUE_DIR) -> List[dict]:
                 "build": build,
                 "kiss_version": entry.get("kiss_version"),
                 "meshcore_commit": entry.get("meshcore_commit"),
+                # The MeshCore release this build follows ("1.19.0"), when it follows one.
+                "meshcore": entry.get("meshcore") if isinstance(entry.get("meshcore"), str) else None,
                 # What this build adds, in a sentence, for whoever decides to flash it.
                 "changes": entry.get("changes") if isinstance(entry.get("changes"), str) else None,
                 "offset": offset,

@@ -1,0 +1,1 @@
+import{t as e}from"./dataService-DCz_v_Vq.js";export{e as useDataService};

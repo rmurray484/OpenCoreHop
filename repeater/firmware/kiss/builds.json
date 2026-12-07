@@ -50,6 +50,7 @@
       "kiss_version": 2,
       "build": 4,
       "meshcore_commit": "a2921870",
+      "meshcore": "1.19.0",
       "file": "builds/opencorehop-kiss-heltec-v3-b4.bin",
       "offset": "0x10000",
       "size": 588400,

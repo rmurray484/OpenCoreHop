@@ -32,6 +32,16 @@ class CompanionFrameServer(_BaseFrameServer):
     zero changes.
     """
 
+    @property
+    def has_client(self) -> bool:
+        """Whether an app is connected to this companion right now.
+
+        What the node hears for every companion at once (the answer to the hourly
+        link check, for one) is only worth pushing to an app that is there: the core
+        writes a warning for each push made with nobody connected.
+        """
+        return getattr(self, "_write_queue", None) is not None
+
     def __init__(
         self,
         bridge,

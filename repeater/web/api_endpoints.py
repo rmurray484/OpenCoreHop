@@ -53,6 +53,7 @@ from .ntp_endpoints import NtpAPIEndpoints
 from .tls_endpoints import TlsAPIEndpoints
 from .link_watch_endpoints import LinkWatchAPIEndpoints
 from .signal_endpoints import SignalAPIEndpoints
+from .news_endpoints import NewsAPIEndpoints
 from .os_update_endpoints import OsUpdateAPIEndpoints
 
 logger = logging.getLogger("HTTPServer")
@@ -370,6 +371,8 @@ class APIEndpoints:
         self.kiss_modem = KissModemAPIEndpoints(self.config_manager, self.config)
         # A day of the modem's temperature and damaged packets, kept in memory.
         self.kiss_modem.recorder.start()
+        # OpenCoreHop: nested object for /api/news/* routes (what the bell shows about the modem and MeshCore)
+        self.news = NewsAPIEndpoints(self.kiss_modem, self.config)
 
         # Create nested plugins object for /api/plugins/* routes
         self.plugins = PluginAPIEndpoints(self.config, self._config_path)
