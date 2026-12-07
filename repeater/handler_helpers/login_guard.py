@@ -14,9 +14,10 @@ repeater's and each room's, each one apart, as real devices would be):
   nobody else can send from it, and its owner needs no password;
 - an operator can ban a key for good, and lift any block.
 
-Every login, refusal, block and command goes to an access log kept per device. A
-request the guard ignores leaves no line of its own (whoever sends them would fill
-the log): the block or the brake that ignored it says how many there were.
+Every login, refusal, block and command goes to an access log kept per device, and so
+does what an operator does to the device's access from the web console. A request the
+guard ignores leaves no line of its own (whoever sends them would fill the log): the
+block or the brake that ignored it says how many there were.
 """
 
 import contextvars
@@ -41,6 +42,8 @@ EVENT_BANNED = "banned"
 EVENT_UNBLOCKED = "unblocked"
 EVENT_COMMAND = "command"
 EVENT_COMMAND_REFUSED = "command_refused"
+EVENT_ACCESS_GRANTED = "access_granted"
+EVENT_ACCESS_REMOVED = "access_removed"
 
 VIA_RADIO = "radio"
 VIA_WEB = "web"
@@ -393,6 +396,31 @@ class LoginGuard:
     # ------------------------------------------------------------------
     # The operator
     # ------------------------------------------------------------------
+
+    def record_console(
+        self,
+        device_key_hex: str,
+        event: str,
+        actor: str,
+        client_key: Optional[bytes] = None,
+        role: Optional[str] = None,
+        detail: str = "",
+    ) -> None:
+        """Write what an operator did to a device from the web console: a key given a
+        role or removed from its access list, a command typed in the terminal."""
+        with self._lock:
+            device = self._devices.get(device_key_hex.lower())
+            if device is None:
+                return
+            self._log(
+                device,
+                event,
+                client_key=bytes(client_key) if client_key is not None else None,
+                actor=actor,
+                via=VIA_WEB,
+                role=role,
+                detail=detail[:300],
+            )
 
     def status(self, device_key_hex: str) -> Optional[dict]:
         """Who the device ignores now, and whether it is slowed down. None for an unknown device."""

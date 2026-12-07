@@ -3706,8 +3706,10 @@ paths:
       summary: A device's access log
       description: |
         Logins, refusals, blocks, bans and the console commands sent by radio,
-        newest first, each with who sent it and how it arrived. A request the
-        guard ignored leaves no line of its own: the block or the slow-down that
+        newest first, each with who sent it and how it arrived; and what an
+        operator did from the web console: a key given a role or removed from
+        the access list, a command typed in the terminal. A request the guard
+        ignored leaves no line of its own: the block or the slow-down that
         ignored it says how many there were. Lines are kept 90 days.
       parameters:
         - name: identity_name
@@ -6794,6 +6796,8 @@ components:
             - unblocked
             - command
             - command_refused
+            - access_granted
+            - access_removed
         via:
           type: string
           enum: [radio, web]

@@ -8276,6 +8276,7 @@ class APIEndpoints:
                 try:
                     if acl.remove_client(public_key):
                         removed_from.append(name)
+                        self._note_console(identity, "access_removed", client_key=public_key)
                 except ACLStoreError as e:
                     failed.append(f"{name} ({e})")
 
@@ -8352,7 +8353,7 @@ class APIEndpoints:
             targets = self._acl_targets(identity_name, None)
             if not targets:
                 return self._error(f"Identity '{identity_name}' not found")
-            _name, identity_type, _identity, acl = targets[0]
+            _name, identity_type, identity, acl = targets[0]
 
             from repeater.handler_helpers.acl import ACLStoreError
 
@@ -8367,6 +8368,13 @@ class APIEndpoints:
                 )
 
             persisted = acl.is_persisted(public_key)
+            self._note_console(
+                identity,
+                "access_granted",
+                client_key=public_key,
+                role=acl_role_name(permissions),
+                detail="" if persisted else "until restart",
+            )
             logger.info(
                 f"ACL: {public_key[:6].hex()}... set to 0x{permissions:02X} on '{identity_name}'"
             )
@@ -8457,6 +8465,28 @@ class APIEndpoints:
             except Exception as e:
                 logger.debug(f"Could not list hosted identities for names: {e}")
         return names
+
+    def _note_console(self, identity, event, client_key=None, role=None, detail="") -> None:
+        """Note in a device's access log what the console user just did to it.
+
+        Never fails the action it follows: a log that cannot be written is said in
+        the service journal by the guard.
+        """
+        try:
+            login_helper = getattr(self.daemon_instance, "login_helper", None)
+            guard = getattr(login_helper, "guard", None)
+            if guard is None or identity is None:
+                return
+            guard.record_console(
+                identity.get_public_key().hex(),
+                event,
+                self._web_user(),
+                client_key=client_key,
+                role=role,
+                detail=detail,
+            )
+        except Exception as e:
+            logger.error(f"Could not note a console action in the access log: {e}")
 
     def _guard_status(self, guard, name, identity_type, identity) -> dict:
         status = guard.status(identity.get_public_key().hex()) or {
@@ -9375,6 +9405,16 @@ class APIEndpoints:
                 command=command,
                 is_admin=True,
                 local=True,
+            )
+            # The repeater's access log notes it like a command sent by radio,
+            # passwords masked the same way.
+            from repeater.handler_helpers.mesh_cli import MeshCLI
+
+            logged_command, logged_reply = MeshCLI.for_log(command, str(reply or ""))
+            self._note_console(
+                getattr(self.daemon_instance, "local_identity", None),
+                "command",
+                detail=f"{logged_command} => {logged_reply}" if logged_reply else logged_command,
             )
             return self._success({"reply": reply})
         except cherrypy.HTTPError:

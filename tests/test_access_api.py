@@ -12,6 +12,7 @@ import pytest
 from openhop_core import LocalIdentity
 from openhop_core.protocol.packet_builder import PacketBuilder
 
+from repeater.web.api_endpoints import APIEndpoints
 from tests.test_acl_api import _api, _Daemon, _post, db, request_ctx  # noqa: F401
 from tests.test_login_guard import _Dest
 
@@ -206,6 +207,63 @@ async def test_a_device_hosted_here_is_named_though_no_radio_ever_heard_it(db, r
     assert _post(request_ctx, api.access_ban, body)["success"] is True
     request_ctx.method = "GET"
     assert api.access_guard()["data"]["devices"][0]["held"][0]["client_name"] == "My Phone"
+
+
+def test_what_the_operator_does_from_the_console_is_written_too(db, request_ctx):  # noqa: F811
+    """A key given a role or removed from the list, a command typed in the terminal:
+    the device's log says it was the console, and who."""
+    from types import SimpleNamespace
+
+    room = _room()
+    daemon = _Daemon(db, [("room", room)])
+    daemon.text_helper = SimpleNamespace(
+        cli=SimpleNamespace(
+            handle_command=lambda **kw: (
+                "password now: s3cret-new" if kw["command"].startswith("password") else "> NODE"
+            )
+        )
+    )
+    api = _api(daemon)
+    request_ctx.user = {"username": "admin"}
+    key = LocalIdentity().get_public_key().hex()  # a real key: the list refuses any other
+
+    assert _post(
+        request_ctx,
+        api.acl_set_permissions,
+        {"identity_name": "room", "client_pubkey": key, "permissions": 3},
+    )["success"]
+    assert _post(
+        request_ctx, api.acl_remove_client, {"identity_name": "room", "client_pubkey": key}
+    )["success"]
+    # The terminal's endpoint checks the session itself; here the check is not what is tried.
+    terminal = lambda: APIEndpoints.cli.__wrapped__(api)  # noqa: E731
+    assert _post(request_ctx, terminal, {"command": "get name"})["data"]["reply"] == "> NODE"
+    assert _post(request_ctx, terminal, {"command": "password s3cret-new"})["success"]
+
+    request_ctx.method = "GET"
+    removed, granted = api.access_log(identity_name="room")["data"]["entries"]
+    assert (granted["event"], granted["via"], granted["actor"], granted["role"]) == (
+        "access_granted",
+        "web",
+        "admin",
+        "admin",
+    )
+    assert granted["client_pubkey"] == key
+    assert (removed["event"], removed["actor"], removed["client_pubkey"]) == (
+        "access_removed",
+        "admin",
+        key,
+    )
+
+    masked, typed = api.access_log(identity_name="repeater")["data"]["entries"]
+    assert (typed["event"], typed["via"], typed["actor"], typed["detail"]) == (
+        "command",
+        "web",
+        "admin",
+        "get name => > NODE",
+    )
+    assert masked["detail"] == "password *** => password now: ***"
+    assert "s3cret" not in str(db.get_access_log(daemon.local_identity.get_public_key().hex()))
 
 
 def test_requests_that_name_nothing_are_refused_with_the_reason(db, request_ctx):  # noqa: F811
