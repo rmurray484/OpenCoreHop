@@ -747,6 +747,7 @@ class RepeaterDaemon:
                     else None
                 ),  # For room server database
                 send_advert_callback=self.send_advert,  # For CLI advert command
+                access_guard=self.login_helper.guard,  # Commands by radio go to the access log
             )
             self.text_helper._loop = asyncio.get_running_loop()
 

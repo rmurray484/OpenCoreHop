@@ -1,0 +1,231 @@
+"""The login guard and the access log over the web API.
+
+The operator sees, per hosted device, who logged in, who was refused and who is held
+off, lifts a block, bans a key. The state the endpoints show is made by real login
+packets, as in test_login_guard.
+"""
+
+import asyncio
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from openhop_core import LocalIdentity
+from openhop_core.protocol.packet_builder import PacketBuilder
+
+from tests.test_acl_api import _api, _Daemon, _post, db, request_ctx  # noqa: F401
+from tests.test_login_guard import _Dest
+
+STAMP = [1_800_000_000]
+
+
+async def _login(daemon, sender, password, device=None):
+    """One real login request to a device of the daemon."""
+    device = device or daemon.local_identity
+    STAMP[0] += 1
+    dest = _Dest(device, room=device is not daemon.local_identity)
+    with patch.object(PacketBuilder, "_get_timestamp", return_value=STAMP[0]):
+        packet = PacketBuilder.create_login_packet(dest, sender, password)
+    assert await daemon.login_helper.process_login_packet(packet) is True
+    with patch("asyncio.sleep", AsyncMock()):
+        await asyncio.gather(*list(daemon.login_helper._pending_tasks))
+    acl = daemon.login_helper.get_acl_by_name("repeater" if device is daemon.local_identity else "room")
+    return acl.get_client(sender.get_public_key()) is not None
+
+
+def _room():
+    return LocalIdentity()
+
+
+@pytest.mark.asyncio
+async def test_the_console_shows_who_a_device_holds_off_and_why(db, request_ctx):  # noqa: F811
+    daemon = _Daemon(db, [])
+    api = _api(daemon)
+    stranger = LocalIdentity()
+    for _ in range(5):
+        await _login(daemon, stranger, "a guess")
+    await _login(daemon, stranger, "adminpw")  # ignored
+
+    result = api.access_guard()
+    assert result["success"] is True
+    (device,) = result["data"]["devices"]
+    assert (device["identity_name"], device["identity_type"], device["enabled"]) == (
+        "repeater",
+        "repeater",
+        True,
+    )
+    (held,) = device["held"]
+    assert held["client_pubkey"] == stranger.get_public_key().hex()
+    assert (held["kind"], held["reason"], held["ignored"]) == (
+        "blocked",
+        "5 failed logins in 10 min",
+        1,
+    )
+    assert held["client_name"] is None  # never heard advertising
+    assert round(held["until"] - held["since"]) == 900
+    assert device["brake"]["active"] is False
+    assert device["settings"]["max_failures"] == 5
+
+
+@pytest.mark.asyncio
+async def test_the_access_log_is_read_newest_first_a_page_at_a_time(db, request_ctx):  # noqa: F811
+    daemon = _Daemon(db, [])
+    api = _api(daemon)
+    admin, stranger = LocalIdentity(), LocalIdentity()
+    await _login(daemon, admin, "adminpw")
+    for _ in range(5):
+        await _login(daemon, stranger, "a guess")
+
+    first = api.access_log(identity_name="repeater", limit="3")["data"]
+    assert [entry["event"] for entry in first["entries"]] == [
+        "blocked",
+        "login_refused",
+        "login_refused",
+    ]
+    assert first["has_more"] is True
+    assert first["entries"][1]["detail"] == "bad_password"
+    assert first["entries"][1]["client_pubkey"] == stranger.get_public_key().hex()
+
+    rest = api.access_log(
+        identity_name="repeater", limit="10", before_id=str(first["entries"][-1]["id"])
+    )["data"]
+    assert [entry["event"] for entry in rest["entries"]] == ["login_refused"] * 3 + ["login"]
+    assert rest["has_more"] is False
+    assert rest["entries"][-1]["role"] == "admin"
+    assert rest["entries"][-1]["client_pubkey"] == admin.get_public_key().hex()
+
+
+@pytest.mark.asyncio
+async def test_an_operator_lifts_a_block_from_the_console(db, request_ctx):  # noqa: F811
+    daemon = _Daemon(db, [])
+    api = _api(daemon)
+    request_ctx.user = {"username": "admin"}
+    stranger = LocalIdentity()
+    for _ in range(5):
+        await _login(daemon, stranger, "a guess")
+    assert await _login(daemon, stranger, "adminpw") is False
+
+    body = {"identity_name": "repeater", "client_pubkey": stranger.get_public_key().hex()}
+    assert _post(request_ctx, api.access_unblock, body)["success"] is True
+    again = _post(request_ctx, api.access_unblock, body)
+    assert again == {
+        "success": False,
+        "error": "That key is neither blocked nor banned on 'repeater'",
+    }
+
+    assert await _login(daemon, stranger, "adminpw") is True
+    request_ctx.method = "GET"
+    entries = api.access_log(identity_name="repeater", limit="2")["data"]["entries"]
+    assert [(e["event"], e["via"], e["actor"]) for e in entries] == [
+        ("login", "radio", None),
+        ("unblocked", "web", "admin"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_ban_ends_a_session_and_each_device_has_its_own(db, request_ctx):  # noqa: F811
+    room = _room()
+    daemon = _Daemon(db, [("room", room)])
+    api = _api(daemon)
+    request_ctx.user = {"username": "admin"}
+    member = LocalIdentity()
+    assert await _login(daemon, member, "roomadmin", device=room) is True
+    assert await _login(daemon, member, "adminpw") is True
+
+    body = {
+        "identity_name": "room",
+        "client_pubkey": member.get_public_key().hex(),
+        "reason": "wiped the room twice",
+    }
+    result = _post(request_ctx, api.access_ban, body)
+    assert result["success"] is True and result["data"]["session_error"] is None
+
+    # Its admin entry on the room is gone, stored copy included; the repeater is another device.
+    assert daemon.login_helper.get_acl_by_name("room").get_client(member.get_public_key()) is None
+    assert db.load_acl_entries(room.get_public_key().hex()) == []
+    assert daemon.login_helper.get_acl_by_name("repeater").get_client(member.get_public_key())
+    assert await _login(daemon, member, "roomadmin", device=room) is False
+
+    request_ctx.method = "GET"
+    by_name = {d["identity_name"]: d for d in api.access_guard()["data"]["devices"]}
+    assert by_name["repeater"]["held"] == []
+    (held,) = by_name["room"]["held"]
+    assert (held["kind"], held["reason"], held["by"], held["until"], held["ignored"]) == (
+        "banned",
+        "wiped the room twice",
+        "admin",
+        None,
+        1,
+    )
+    only_room = api.access_guard(identity_name="room")["data"]["devices"]
+    assert [d["identity_name"] for d in only_room] == ["room"]
+
+    assert _post(request_ctx, api.access_unblock, body)["success"] is True
+    assert await _login(daemon, member, "roomadmin", device=room) is True
+
+
+@pytest.mark.asyncio
+async def test_a_slowed_down_device_is_released_from_the_console(db, request_ctx):  # noqa: F811
+    daemon = _Daemon(db, [])
+    api = _api(daemon)
+    request_ctx.user = {"username": "admin"}
+    for _ in range(10):
+        await _login(daemon, LocalIdentity(), "a guess")
+    newcomer = LocalIdentity()
+    assert await _login(daemon, newcomer, "adminpw") is False
+    assert api.access_guard()["data"]["devices"][0]["brake"]["active"] is True
+
+    assert _post(request_ctx, api.access_release_brake, {"identity_name": "repeater"})["success"]
+    assert _post(request_ctx, api.access_release_brake, {"identity_name": "repeater"}) == {
+        "success": False,
+        "error": "'repeater' is not slowed down",
+    }
+    assert await _login(daemon, newcomer, "adminpw") is True
+
+
+@pytest.mark.asyncio
+async def test_a_device_hosted_here_is_named_though_no_radio_ever_heard_it(db, request_ctx):  # noqa: F811
+    """A hosted companion logs in to the repeater next to it: no advert names it, the node does."""
+    daemon = _Daemon(db, [])
+    hosted, stranger = LocalIdentity(), LocalIdentity()
+    rooms = daemon.identity_manager.get_identities_by_type
+    daemon.identity_manager.get_identities_by_type = lambda kind: (
+        [("my-phone", hosted, {"settings": {"node_name": "My Phone"}})]
+        if kind == "companion"
+        else rooms(kind)
+    )
+    api = _api(daemon)
+    await _login(daemon, hosted, "adminpw")
+    await _login(daemon, stranger, "adminpw")
+
+    stranger_line, hosted_line = api.access_log(identity_name="repeater")["data"]["entries"]
+    assert hosted_line["client_name"] == "My Phone"
+    assert stranger_line["client_name"] is None
+
+    request_ctx.user = {"username": "admin"}
+    body = {"identity_name": "repeater", "client_pubkey": hosted.get_public_key().hex()}
+    assert _post(request_ctx, api.access_ban, body)["success"] is True
+    request_ctx.method = "GET"
+    assert api.access_guard()["data"]["devices"][0]["held"][0]["client_name"] == "My Phone"
+
+
+def test_requests_that_name_nothing_are_refused_with_the_reason(db, request_ctx):  # noqa: F811
+    daemon = _Daemon(db, [])
+    api = _api(daemon)
+    key = "ab" * 32
+
+    assert api.access_log(identity_name="nope")["error"] == "Identity 'nope' not found"
+    assert api.access_log()["error"] == "Missing required field: identity_name"
+    assert api.access_guard(identity_name="nope")["error"] == "Identity 'nope' not found"
+    for method in (api.access_unblock, api.access_ban):
+        assert _post(request_ctx, method, {"identity_name": "repeater"})["error"] == (
+            "Missing required field: client_pubkey"
+        )
+        assert _post(
+            request_ctx, method, {"identity_name": "repeater", "client_pubkey": "abcd"}
+        )["error"] == "client_pubkey must be a full public key (64 hex characters)"
+        assert _post(
+            request_ctx, method, {"identity_name": "repeater", "client_pubkey": "zz" * 32}
+        )["error"] == "Invalid client_pubkey format (must be hex string)"
+        assert _post(request_ctx, method, {"identity_name": "x", "client_pubkey": key})[
+            "error"
+        ] == "Identity 'x' not found"

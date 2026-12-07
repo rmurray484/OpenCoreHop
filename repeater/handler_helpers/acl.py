@@ -43,6 +43,17 @@ _ROLE_NAMES = {
 }
 
 
+# OpenCoreHop: why a login was refused, for the access log and the login guard.
+# The first three are a credential that did not open the door; the others say the
+# request could not be accepted whatever it carried.
+REFUSED_BAD_PASSWORD = "bad_password"
+REFUSED_DEFAULT_PASSWORD = "default_password"
+REFUSED_GUESTS = "guests_refused"
+REFUSED_REPLAY = "replay"
+REFUSED_FULL = "acl_full"
+REFUSED_NO_PASSWORDS = "no_passwords"
+
+
 def role_name(permissions: int) -> str:
     """Human-readable role name for logs and the web API."""
     return _ROLE_NAMES[role_of(permissions)]
@@ -260,6 +271,9 @@ class ACL:
         # stored one, and the web API says so rather than showing it as empty.
         self.load_error: Optional[str] = None
         self._detached = False
+        # Why the last login was refused (a REFUSED_* value), read under the lock
+        # by authenticate_client_explained.
+        self._refusal: Optional[str] = None
 
     # ------------------------------------------------------------------
     # Persistence
@@ -764,9 +778,34 @@ class ACL:
         target_identity_name: str = None,
         target_identity_config: dict = None,
     ) -> tuple[bool, int]:
+        success, permissions, _refusal = self.authenticate_client_explained(
+            client_identity,
+            shared_secret,
+            password,
+            timestamp,
+            sync_since=sync_since,
+            target_identity_hash=target_identity_hash,
+            target_identity_name=target_identity_name,
+            target_identity_config=target_identity_config,
+        )
+        return success, permissions
+
+    def authenticate_client_explained(
+        self,
+        client_identity: Identity,
+        shared_secret: bytes,
+        password: str,
+        timestamp: int,
+        sync_since: int = None,
+        target_identity_hash: int = None,
+        target_identity_name: str = None,
+        target_identity_config: dict = None,
+    ) -> tuple[bool, int, Optional[str]]:
+        """``authenticate_client``, and why it refused (a ``REFUSED_*`` value) when it did."""
         with self._lock:
             self._retry_failed_load_locked()
-            return self._authenticate_client_locked(
+            self._refusal = None
+            success, permissions = self._authenticate_client_locked(
                 client_identity,
                 shared_secret,
                 password,
@@ -775,6 +814,7 @@ class ACL:
                 target_identity_name=target_identity_name,
                 target_identity_config=target_identity_config,
             )
+            return success, permissions, None if success else self._refusal
 
     def _authenticate_client_locked(
         self,
@@ -810,6 +850,7 @@ class ACL:
                 logger.error(
                     f"Room server '{target_identity_name}' has no passwords configured! Set admin_password and/or guest_password in settings."
                 )
+                self._refusal = REFUSED_NO_PASSWORDS
                 return False, 0
         else:
             # Repeater uses global passwords from its own security section
@@ -842,9 +883,11 @@ class ACL:
                 open_guest = not is_room_server and not guest_pwd
                 if not (self.allow_read_only or open_guest):
                     logger.info("Blank password, sender not in ACL and read-only disabled")
+                    self._refusal = REFUSED_GUESTS
                     return False, 0
                 client = self._put_client(client_identity, evicted, keep_grants=True)
                 if client is None:
+                    self._refusal = REFUSED_FULL
                     return False, 0
                 client.permissions = PERM_ACL_GUEST
                 if self.allow_read_only:
@@ -859,6 +902,7 @@ class ACL:
 
             if self._is_replay(client, timestamp):
                 self._undo_put(pub_key, is_new, evicted)
+                self._refusal = REFUSED_REPLAY
                 return False, 0
             self._commit_evictions(evicted)
             self._touch_client_session(client, shared_secret, timestamp, sync_since=sync_since)
@@ -880,6 +924,7 @@ class ACL:
                 "Set your own admin password (web console, or config.yaml) to allow admin logins.",
                 target_identity_name or "repeater",
             )
+            self._refusal = REFUSED_DEFAULT_PASSWORD
             return False, 0
         if admin_pwd and password == admin_pwd:
             permissions = PERM_ACL_ADMIN
@@ -895,6 +940,7 @@ class ACL:
             )
         else:
             logger.info(f"Invalid password for '{target_identity_name or 'unknown'}'")
+            self._refusal = REFUSED_BAD_PASSWORD
             return False, 0
 
         is_new = pub_key not in self.clients
@@ -902,12 +948,14 @@ class ACL:
             client_identity, evicted, admin_grant=permissions == PERM_ACL_ADMIN
         )
         if client is None:
+            self._refusal = REFUSED_FULL
             return False, 0
         if is_new:
             logger.info(f"Added new client {pub_key[:6].hex()}...")
 
         if self._is_replay(client, timestamp):
             self._undo_put(pub_key, is_new, evicted)
+            self._refusal = REFUSED_REPLAY
             return False, 0
         self._touch_client_session(client, shared_secret, timestamp, sync_since=sync_since)
         client.permissions &= ~PERM_ACL_ROLE_MASK

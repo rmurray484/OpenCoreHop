@@ -15,6 +15,7 @@ from openhop_core.node.handlers.text import TextMessageHandler
 from openhop_core.protocol import CryptoUtils, Identity
 
 from .acl import PERM_ACL_GUEST, PERM_ACL_ROLE_MASK, is_admin_permissions
+from .login_guard import heard_from_packet
 from .mesh_cli import MeshCLI
 from .room_server import RoomServer
 
@@ -158,9 +159,13 @@ class TextHelper:
         config_manager=None,
         sqlite_handler=None,
         send_advert_callback=None,
+        access_guard=None,
     ):
 
         self.identity_manager = identity_manager
+        # OpenCoreHop: the access log (handler_helpers/login_guard.py), which notes
+        # each console command sent by radio and who sent it.
+        self.access_guard = access_guard
         self.packet_injector = packet_injector
         self.log_fn = log_fn or logger.info
         self.acl_dict = acl_dict or {}  # Per-identity ACLs keyed by hash_byte
@@ -621,6 +626,14 @@ class TextHelper:
                                 logger.warning(
                                     f"Room '{identity_name}': CLI command denied from 0x{src_hash:02X} (not admin)"
                                 )
+                                if not is_retry:
+                                    self._log_command(
+                                        dest_hash,
+                                        sender_client,
+                                        packet,
+                                        _command_for_log(message_text)[0],
+                                        refused=True,
+                                    )
                                 return
 
                             # Get sender's full pubkey
@@ -649,6 +662,9 @@ class TextHelper:
                             logged_command, logged_reply = _command_for_log(message_text, reply)
                             logger.info(
                                 f"Room '{identity_name}': CLI command from 0x{src_hash:02X}: {logged_command[:50]} -> {logged_reply[:100]}"
+                            )
+                            self._log_command(
+                                dest_hash, sender_client, packet, logged_command, logged_reply
                             )
 
                             # Send reply back to sender
@@ -744,6 +760,14 @@ class TextHelper:
                             f"CLI command denied from 0x{src_hash:02X} (not admin): "
                             f"{_command_for_log(message_text)[0][:50]}"
                         )
+                        if not is_retry:
+                            self._log_command(
+                                dest_hash,
+                                sender_client,
+                                packet,
+                                _command_for_log(message_text)[0],
+                                refused=True,
+                            )
                         return
 
                     # Get client for full public key
@@ -769,6 +793,7 @@ class TextHelper:
                     logger.info(
                         f"CLI command from 0x{src_hash:02X}: {logged_command[:50]} -> {logged_reply[:100]}"
                     )
+                    self._log_command(dest_hash, sender_client, packet, logged_command, logged_reply)
 
                     # Send reply back to sender
                     handler_info = self.handlers.get(dest_hash)
@@ -783,6 +808,26 @@ class TextHelper:
 
                 except Exception as e:
                     logger.error(f"Error processing CLI command: {e}", exc_info=True)
+
+    def _log_command(
+        self, dest_hash: int, sender_client, packet, command: str, reply: str = "", refused=False
+    ) -> None:
+        """Note a console command in the device's access log. ``command`` and ``reply`` are masked already."""
+        info = self.handlers.get(dest_hash)
+        if self.access_guard is None or info is None or sender_client is None:
+            return
+        try:
+            self.access_guard.record_command(
+                info["identity"].get_public_key().hex(),
+                sender_client.id.get_public_key(),
+                command,
+                reply,
+                refused=refused,
+                role=sender_client.role_name(),
+                heard=heard_from_packet(packet),
+            )
+        except Exception as e:
+            logger.error(f"Could not note a command in the access log: {e}")
 
     async def _send_packet(self, packet, wait_for_ack: bool = False):
 

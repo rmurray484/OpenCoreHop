@@ -138,6 +138,27 @@ repeater:
     # Allow a blank-password guest login even when guest_password is set
     allow_read_only: false
 
+    # Limit on login attempts by radio, for the repeater and for each room
+    # server, each one counted apart. MeshCore itself has none: a wrong
+    # password gets no reply and a client may try as many as it likes.
+    # Every login, refusal and block is written to the device's access log
+    # (Sessions page of the web console), where a block can be lifted.
+    # login_guard:
+    #   enabled: true
+    #   # A key that fails this many logins within the window is ignored for
+    #   # block_seconds: its requests are not examined, right password or not.
+    #   max_failures: 5
+    #   window_seconds: 600
+    #   block_seconds: 900
+    #   # A new key costs nothing to make, so failures also count for the
+    #   # device as a whole: after this many, whoever sent them, it examines
+    #   # one password per brake_interval_seconds for brake_seconds.
+    #   brake_failures: 10
+    #   brake_interval_seconds: 20
+    #   brake_seconds: 900
+    # A key that already holds admin rights on the device is never slowed
+    # or blocked. A ban (web console) holds until lifted, limit on or off.
+
     # JWT secret key for signing tokens (auto-generated if not provided)
     # Generate with: python -c "import secrets; print(secrets.token_hex(32))"
     jwt_secret: ""

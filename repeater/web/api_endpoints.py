@@ -238,6 +238,11 @@ POLICY_GROUP_KINDS = {
 # POST   /api/acl_remove_client {"client_pubkey": "...", "identity_name": "repeater"} - Remove client from ACL
 # POST   /api/acl_set_permissions {"identity_name": "repeater", "client_pubkey": "...", "permissions": 3} - Add/change an ACL entry
 # GET    /api/acl_stats - Overall ACL statistics
+# GET    /api/access_guard?identity_name=repeater - Keys each device holds off (blocked, banned), slow-down
+# GET    /api/access_log?identity_name=repeater&limit=100 - A device's access log, newest first
+# POST   /api/access_unblock {"identity_name": "repeater", "client_pubkey": "..."} - Lift a block or a ban
+# POST   /api/access_ban {"identity_name": "repeater", "client_pubkey": "...", "reason": "..."} - Ban a key
+# POST   /api/access_release_brake {"identity_name": "repeater"} - End a device's slow-down
 
 # Room Server
 # GET    /api/room_messages?room_name=General&limit=50&offset=0&since_timestamp=X - Get messages from room
@@ -8385,6 +8390,280 @@ class APIEndpoints:
             raise
         except Exception as e:
             logger.error(f"Error setting ACL permissions: {e}")
+            return self._error(e)
+
+    # ------------------------------------------------------------------
+    # OpenCoreHop: the access log and the login guard of each hosted device
+    # (handler_helpers/login_guard.py)
+    # ------------------------------------------------------------------
+
+    def _access_device(self, identity_name):
+        """(guard, name, type, identity, acl) of the named device; ValueError says why not."""
+        login_helper = getattr(self.daemon_instance, "login_helper", None)
+        guard = getattr(login_helper, "guard", None)
+        if guard is None:
+            raise ValueError("Login helper not available")
+        if not identity_name:
+            raise ValueError("Missing required field: identity_name")
+        for name, identity_type, identity, acl in self._acl_owners():
+            if name == identity_name:
+                return guard, name, identity_type, identity, acl
+        raise ValueError(f"Identity '{identity_name}' not found")
+
+    @staticmethod
+    def _access_client_key(data) -> bytes:
+        value = (data or {}).get("client_pubkey")
+        if not value:
+            raise ValueError("Missing required field: client_pubkey")
+        try:
+            key = bytes.fromhex(str(value))
+        except ValueError:
+            raise ValueError("Invalid client_pubkey format (must be hex string)") from None
+        if len(key) != 32:
+            raise ValueError("client_pubkey must be a full public key (64 hex characters)")
+        return key
+
+    @staticmethod
+    def _web_user() -> str:
+        user = getattr(cherrypy.request, "user", None)
+        if isinstance(user, dict) and user.get("username"):
+            return str(user["username"])
+        return "web"
+
+    def _access_names(self, pubkeys) -> dict:
+        """``{pubkey_hex: name}`` for the keys of an access log.
+
+        Nodes the repeater or a companion heard, then the devices this node hosts
+        itself: a companion hosted here logs in to the rooms next to it without the
+        radio ever hearing it, so no advert names it.
+        """
+        keys = {str(key).lower() for key in pubkeys if key}
+        names = {
+            key: info["name"] for key, info in self._node_names(keys).items() if info.get("name")
+        }
+        missing = keys - set(names)
+        by_type = getattr(
+            getattr(self.daemon_instance, "identity_manager", None), "get_identities_by_type", None
+        )
+        if missing and callable(by_type):
+            try:
+                for identity_type in ("companion", "room_server"):
+                    for name, identity, config in by_type(identity_type):
+                        key = identity.get_public_key().hex()
+                        if key in missing:
+                            # The name it advertises, as for a node heard by radio.
+                            settings = (config or {}).get("settings") or {}
+                            names[key] = settings.get("node_name") or name
+            except Exception as e:
+                logger.debug(f"Could not list hosted identities for names: {e}")
+        return names
+
+    def _guard_status(self, guard, name, identity_type, identity) -> dict:
+        status = guard.status(identity.get_public_key().hex()) or {
+            "enabled": guard.settings.enabled,
+            "held": [],
+            "brake": {"active": False},
+            "settings": {},
+        }
+        names = self._access_names(entry["client_pubkey"] for entry in status["held"])
+        for entry in status["held"]:
+            entry["client_name"] = names.get(entry["client_pubkey"])
+        return {"identity_name": name, "identity_type": identity_type, **status}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def access_guard(self, identity_name=None):
+        """
+        GET /api/access_guard?identity_name=repeater - Who each device holds off now
+
+        For each hosted device (or the one named): the keys it ignores, blocked
+        for a while after too many failed logins or banned by an operator, and
+        whether the device is slowed down. A key that fails ``max_failures``
+        logins in ``window_seconds`` is ignored for ``block_seconds``; after
+        ``brake_failures`` failures from any keys the device examines one
+        password per ``brake_interval_seconds`` for ``brake_seconds``.
+        """
+        self._set_cors_headers()
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        try:
+            login_helper = getattr(self.daemon_instance, "login_helper", None)
+            guard = getattr(login_helper, "guard", None)
+            if guard is None:
+                return self._error("Login helper not available")
+            owners = self._acl_owners()
+            if identity_name and not any(name == identity_name for name, *_ in owners):
+                return self._error(f"Identity '{identity_name}' not found")
+            devices = [
+                self._guard_status(guard, name, identity_type, identity)
+                for name, identity_type, identity, _acl in owners
+                if not identity_name or name == identity_name
+            ]
+            return self._success({"devices": devices})
+        except Exception as e:
+            logger.error(f"Error reading the login guard: {e}")
+            return self._error(e)
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def access_log(self, identity_name=None, limit=100, before_id=None):
+        """
+        GET /api/access_log?identity_name=repeater&limit=100&before_id=1234
+
+        A device's access log, newest first: logins, refusals, blocks, bans and
+        the console commands sent to it by radio, each with who sent it and how
+        it arrived. ``before_id`` continues from the last line of an earlier page.
+        """
+        self._set_cors_headers()
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        try:
+            try:
+                _guard, name, _type, identity, _acl = self._access_device(identity_name)
+                limit = max(1, min(int(limit), 500))
+                before_id = int(before_id) if before_id not in (None, "") else None
+            except ValueError as e:
+                return self._error(e)
+            storage = getattr(
+                getattr(self.daemon_instance, "repeater_handler", None), "storage", None
+            )
+            store = getattr(storage, "sqlite_handler", None)
+            if store is None:
+                return self._error("Storage not available")
+            # One line more than asked says whether there is another page.
+            rows = store.get_access_log(identity.get_public_key().hex(), limit + 1, before_id)
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            names = self._access_names(row["client_pubkey"] for row in rows)
+            entries = [
+                {
+                    "id": row["id"],
+                    "timestamp": row["timestamp"],
+                    "event": row["event"],
+                    "via": row["via"],
+                    "client_pubkey": row["client_pubkey"],
+                    "client_name": names.get(row["client_pubkey"] or ""),
+                    "actor": row["actor"],
+                    "role": row["role"],
+                    "detail": row["detail"],
+                    "rssi": row["rssi"],
+                    "snr": row["snr"],
+                    "hops": row["hops"],
+                    "route": row["route"],
+                    # The name the device had when the line was written.
+                    "identity_label": row["identity_label"],
+                }
+                for row in rows
+            ]
+            return self._success(
+                {"identity_name": name, "entries": entries, "has_more": has_more}
+            )
+        except Exception as e:
+            logger.error(f"Error reading the access log: {e}")
+            return self._error(e)
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in()
+    def access_unblock(self):
+        """
+        POST /api/access_unblock - Lift a block or a ban
+
+        Body: {"identity_name": "repeater", "client_pubkey": "<64 hex>"}
+        """
+        self._set_cors_headers()
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        try:
+            self._require_post()
+            data = cherrypy.request.json or {}
+            try:
+                guard, name, _type, identity, _acl = self._access_device(data.get("identity_name"))
+                client_key = self._access_client_key(data)
+            except ValueError as e:
+                return self._error(e)
+            if not guard.unblock(identity.get_public_key().hex(), client_key, self._web_user()):
+                return self._error(f"That key is neither blocked nor banned on '{name}'")
+            logger.info(f"Lifted the hold on {client_key[:6].hex()}... on '{name}'")
+            return self._success({"identity_name": name}, message="Key released")
+        except cherrypy.HTTPError:
+            raise
+        except Exception as e:
+            logger.error(f"Error lifting a block: {e}")
+            return self._error(e)
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in()
+    def access_ban(self):
+        """
+        POST /api/access_ban - Ignore a key on a device until an operator lifts it
+
+        Body: {"identity_name": "repeater", "client_pubkey": "<64 hex>", "reason": "..."}
+
+        The key's session and its stored access-list entry on that device are
+        removed, so a ban also ends what it was allowed before.
+        """
+        self._set_cors_headers()
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        try:
+            self._require_post()
+            data = cherrypy.request.json or {}
+            try:
+                guard, name, _type, identity, acl = self._access_device(data.get("identity_name"))
+                client_key = self._access_client_key(data)
+            except ValueError as e:
+                return self._error(e)
+            reason = str(data.get("reason") or "").strip()[:200]
+            if not guard.ban(
+                identity.get_public_key().hex(), client_key, reason, self._web_user()
+            ):
+                return self._error(f"'{name}' is not guarded")
+            from repeater.handler_helpers.acl import ACLStoreError
+
+            session_error = None
+            try:
+                acl.remove_client(client_key)
+            except ACLStoreError as e:
+                # Banned all the same: the guard ignores the key whatever the list says.
+                session_error = str(e)
+            logger.info(f"Banned {client_key[:6].hex()}... on '{name}'")
+            return self._success(
+                {"identity_name": name, "session_error": session_error}, message="Key banned"
+            )
+        except cherrypy.HTTPError:
+            raise
+        except Exception as e:
+            logger.error(f"Error banning a key: {e}")
+            return self._error(e)
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in()
+    def access_release_brake(self):
+        """
+        POST /api/access_release_brake - Let a slowed-down device examine every login again
+
+        Body: {"identity_name": "repeater"}
+        """
+        self._set_cors_headers()
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        try:
+            self._require_post()
+            data = cherrypy.request.json or {}
+            try:
+                guard, name, _type, identity, _acl = self._access_device(data.get("identity_name"))
+            except ValueError as e:
+                return self._error(e)
+            if not guard.release_brake(identity.get_public_key().hex(), self._web_user()):
+                return self._error(f"'{name}' is not slowed down")
+            return self._success({"identity_name": name}, message="Device released")
+        except cherrypy.HTTPError:
+            raise
+        except Exception as e:
+            logger.error(f"Error releasing a slowed-down device: {e}")
             return self._error(e)
 
     @cherrypy.expose

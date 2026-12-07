@@ -3664,6 +3664,176 @@ paths:
                             clients:
                               type: integer
 
+  /access_guard:
+    get:
+      tags: [ACL]
+      summary: Keys each device holds off, and whether it is slowed down
+      description: |
+        The limit on login attempts by radio, per hosted device (the repeater and
+        each room server, counted apart). A key that fails `max_failures` logins
+        within `window_seconds` is ignored for `block_seconds`: its requests are
+        not examined, right password or not. After `brake_failures` failures from
+        any keys, the device examines one password per `brake_interval_seconds`
+        for `brake_seconds`. A key holding admin rights on the device is never
+        slowed or blocked. A ban holds until lifted.
+      parameters:
+        - name: identity_name
+          in: query
+          schema:
+            type: string
+          description: '"repeater" or a room server''s name. Omitted, every guarded device is listed.'
+      responses:
+        '200':
+          description: Guard state per device
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      devices:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/AccessGuardDevice'
+
+  /access_log:
+    get:
+      tags: [ACL]
+      summary: A device's access log
+      description: |
+        Logins, refusals, blocks, bans and the console commands sent by radio,
+        newest first, each with who sent it and how it arrived. A request the
+        guard ignored leaves no line of its own: the block or the slow-down that
+        ignored it says how many there were. Lines are kept 90 days.
+      parameters:
+        - name: identity_name
+          in: query
+          required: true
+          schema:
+            type: string
+          description: '"repeater" or a room server''s name'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+            minimum: 1
+            maximum: 500
+        - name: before_id
+          in: query
+          schema:
+            type: integer
+          description: Continue from the last line of an earlier page (its id)
+      responses:
+        '200':
+          description: Access log lines
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      identity_name:
+                        type: string
+                      has_more:
+                        type: boolean
+                        description: Older lines remain; ask again with before_id
+                      entries:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/AccessLogEntry'
+
+  /access_unblock:
+    post:
+      tags: [ACL]
+      summary: Lift a block or a ban
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identity_name, client_pubkey]
+              properties:
+                identity_name:
+                  type: string
+                  example: "repeater"
+                client_pubkey:
+                  type: string
+                  pattern: '^[0-9a-fA-F]{64}$'
+      responses:
+        '200':
+          description: The key is examined again
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  /access_ban:
+    post:
+      tags: [ACL]
+      summary: Ban a key on a device
+      description: |
+        The device ignores the key until the ban is lifted, across restarts, and
+        whether the limit on attempts is enabled or not. The key's session and its
+        stored access-list entry on that device are removed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identity_name, client_pubkey]
+              properties:
+                identity_name:
+                  type: string
+                  example: "repeater"
+                client_pubkey:
+                  type: string
+                  pattern: '^[0-9a-fA-F]{64}$'
+                reason:
+                  type: string
+                  maxLength: 200
+      responses:
+        '200':
+          description: Key banned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
+  /access_release_brake:
+    post:
+      tags: [ACL]
+      summary: End a device's slow-down
+      description: The device examines every login request again; the count of failures starts over.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identity_name]
+              properties:
+                identity_name:
+                  type: string
+                  example: "repeater"
+      responses:
+        '200':
+          description: Device released
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+
   /room_messages:
     get:
       tags: [Room Server]
@@ -6526,6 +6696,146 @@ components:
               additionalProperties:
                 type: string
               description: Reason per setting that was not applied; "save" for a failed config save
+
+    AccessGuardDevice:
+      type: object
+      properties:
+        identity_name:
+          type: string
+        identity_type:
+          type: string
+          enum: [repeater, room_server]
+        enabled:
+          type: boolean
+          description: False when the limit is switched off (repeater.security.login_guard.enabled); bans still hold
+        held:
+          type: array
+          description: Keys the device ignores now, most recent first
+          items:
+            type: object
+            properties:
+              client_pubkey:
+                type: string
+              client_name:
+                type: string
+                nullable: true
+                description: The name the key advertises, when it was heard
+              kind:
+                type: string
+                enum: [blocked, banned]
+              reason:
+                type: string
+              by:
+                type: string
+                nullable: true
+                description: The console user who banned the key
+              since:
+                type: number
+                description: Unix time
+              until:
+                type: number
+                nullable: true
+                description: Unix time the block ends; null for a ban
+              ignored:
+                type: integer
+                description: Requests from the key that were not examined since
+              last_attempt:
+                type: number
+                nullable: true
+        brake:
+          type: object
+          properties:
+            active:
+              type: boolean
+            since:
+              type: number
+              nullable: true
+            until:
+              type: number
+              nullable: true
+            ignored:
+              type: integer
+            interval_seconds:
+              type: integer
+        settings:
+          type: object
+          properties:
+            max_failures:
+              type: integer
+            window_seconds:
+              type: integer
+            block_seconds:
+              type: integer
+            brake_failures:
+              type: integer
+            brake_seconds:
+              type: integer
+            brake_interval_seconds:
+              type: integer
+
+    AccessLogEntry:
+      type: object
+      properties:
+        id:
+          type: integer
+        timestamp:
+          type: number
+          description: Unix time
+        event:
+          type: string
+          enum:
+            - login
+            - login_refused
+            - blocked
+            - block_ended
+            - brake_on
+            - brake_off
+            - banned
+            - unblocked
+            - command
+            - command_refused
+        via:
+          type: string
+          enum: [radio, web]
+        client_pubkey:
+          type: string
+          nullable: true
+          description: Who, by radio
+        client_name:
+          type: string
+          nullable: true
+        actor:
+          type: string
+          nullable: true
+          description: Who, from the web console
+        role:
+          type: string
+          nullable: true
+          description: The role granted by a login, or held by who sent a command
+        detail:
+          type: string
+          nullable: true
+          description: |
+            For login_refused, why: bad_password, default_password, guests_refused,
+            replay, acl_full or no_passwords. For a command, its text and reply with
+            any password masked. Otherwise a sentence.
+        rssi:
+          type: integer
+          nullable: true
+          description: Signal level of the request, when the radio received it
+        snr:
+          type: number
+          nullable: true
+        hops:
+          type: integer
+          nullable: true
+        route:
+          type: string
+          nullable: true
+          enum: [flood, direct, null]
+        identity_label:
+          type: string
+          description: The device's name when the line was written
 
     SuccessResponse:
       type: object

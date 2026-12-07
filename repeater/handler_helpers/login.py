@@ -12,6 +12,8 @@ from openhop_core.node.handlers.anon_request import AnonRateLimiter, AnonRequest
 from openhop_core.node.handlers.login_server import LoginServerHandler
 from openhop_core.protocol.constants import PAYLOAD_TYPE_ANON_REQ
 
+from .login_guard import GuardSettings, LoginGuard, current_packet, heard_from_packet
+
 logger = logging.getLogger("LoginHelper")
 
 
@@ -43,6 +45,10 @@ class LoginHelper:
         # Shared across all identities so the node's total anon-reply rate is
         # bounded (mirrors firmware anon_limiter: ~4 requests / 2 min).
         self.anon_limiter = AnonRateLimiter()
+        # OpenCoreHop: the limit on login attempts and the access log, per device.
+        self.guard = LoginGuard(
+            store=sqlite_handler, settings=GuardSettings.from_config(self.config)
+        )
 
     def _track_task(self, task: asyncio.Task) -> None:
         self._pending_tasks.add(task)
@@ -182,11 +188,29 @@ class LoginHelper:
             self._repeater_acl = identity_acl
         logger.info(f"Created ACL for {identity_type} '{name}': hash=0x{hash_byte:02X}")
 
+        from repeater.handler_helpers.acl import role_name as acl_role_name
+
+        device_key = identity.get_public_key().hex()
+        self.guard.register_device(device_key, name, identity_type)
+
         # Create auth callback that uses this identity's ACL
         def auth_callback_with_context(
             client_identity, shared_secret, password, timestamp, sync_since=None
         ):
-            success, permissions = identity_acl.authenticate_client(
+            # OpenCoreHop: the guard first. A key it holds off is not examined,
+            # right password or not; the sender gets what a wrong password gets
+            # on any MeshCore device: no reply.
+            client_key = bytes(client_identity.get_public_key())
+            known = identity_acl.get_client(client_key)
+            holds_admin = known is not None and known.is_admin()
+            ignored = self.guard.admit(device_key, client_key, timestamp, holds_admin)
+            if ignored is not None:
+                logger.debug(
+                    f"Login from {client_key[:6].hex()} to '{name}' not examined: {ignored}"
+                )
+                return False, 0
+
+            success, permissions, refusal = identity_acl.authenticate_client_explained(
                 client_identity=client_identity,
                 shared_secret=shared_secret,
                 password=password,
@@ -197,6 +221,16 @@ class LoginHelper:
                 # The registered type is authoritative: a room config without a
                 # "type" key must not authenticate as a repeater.
                 target_identity_config={**config, "type": identity_type},
+            )
+            packet = current_packet.get()
+            self.guard.record_login(
+                device_key,
+                client_key,
+                success=success,
+                refusal=refusal,
+                role=acl_role_name(permissions) if success else None,
+                holds_admin=holds_admin,
+                heard=heard_from_packet(packet) if packet is not None else None,
             )
             if success and identity_type == "room_server" and self.sqlite_handler is not None:
                 try:
@@ -295,6 +329,8 @@ class LoginHelper:
             bool(security.get("allow_read_only", False)),
         )
 
+        self.guard.settings = GuardSettings.from_config(cfg)
+
         logger.info("Refreshed repeater ACL security settings from config")
         return True
 
@@ -375,7 +411,13 @@ class LoginHelper:
                 # this identity. Otherwise the dest hash collided with ours but the
                 # ANON_REQ is not really for us — do not consume it, so the engine
                 # can still forward/re-flood it (#353).
-                result = await handler(packet)
+                # The access log notes how the request arrived (signal, hops): the
+                # core hands the auth callback the credentials, not the packet.
+                token = current_packet.set(packet)
+                try:
+                    result = await handler(packet)
+                finally:
+                    current_packet.reset(token)
                 if not result.authenticated:
                     logger.debug(
                         f"ANON_REQ dest 0x{dest_hash:02X} did not decrypt for a local "
@@ -463,15 +505,18 @@ class LoginHelper:
             live = self._live_acl_for_store_key(old_pubkey_hex)
         if live is not None:
             live.move_store(new_pubkey_hex, label, commit)
-            return
-        move_identity_acl(
-            self.sqlite_handler,
-            old_pubkey_hex,
-            new_pubkey_hex,
-            acl_identity_label(old_name, "room_server"),
-            label,
-            commit,
-        )
+        else:
+            move_identity_acl(
+                self.sqlite_handler,
+                old_pubkey_hex,
+                new_pubkey_hex,
+                acl_identity_label(old_name, "room_server"),
+                label,
+                commit,
+            )
+        # After the access list moved (and the config was saved): the room's
+        # access log and its bans follow it to the new key and name.
+        self.guard.move_device(old_pubkey_hex, new_pubkey_hex, new_name)
 
     def forget_identity_acl(self, name: str, pubkey_hex: str) -> int:
         """Drop a deleted identity's stored ACL, and stop its live ACL writing it back."""
@@ -485,6 +530,7 @@ class LoginHelper:
         if live is not None:
             live.detach_store()
             self._drop_acl(live)
+        self.guard.forget_device(pubkey_hex, delete_bans=True)
         if self.sqlite_handler is None:
             return 0
         # Every key: a rekey whose cleanup failed left rows under this label at
@@ -511,6 +557,9 @@ class LoginHelper:
         for acl in {a for a in listed if a.identity_pubkey_hex == pubkey.hex()}:
             acl.detach_store()
             self._drop_acl(acl)
+        # Its stored bans stay: a room given a new key takes them along
+        # (move_room_acl), and a deleted one has them removed (forget_identity_acl).
+        self.guard.forget_device(pubkey.hex())
         return removed
 
     def _drop_acl(self, acl, keep_name: str = None) -> None:

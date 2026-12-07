@@ -55,6 +55,11 @@ RADIO_PACKET_RATES_QUERY = (
 # no loss: the packet was for this node, had no hop left, had been heard already,
 # was a trace that ended here, asked not to be repeated, or was another node's to
 # relay. The same list is written out in each query below, which stay fixed text.
+# The access log (who logged in to each hosted device, who was refused) is kept
+# this long, and never more than this many lines.
+ACCESS_LOG_DAYS = 90
+ACCESS_LOG_MAX_ROWS = 20000
+
 NOT_A_LOSS = (
     "Delivered locally",
     "Zero-hop or last hop",
@@ -1242,6 +1247,48 @@ class SQLiteHandler:
                 if "last_login" not in columns:
                     conn.execute("ALTER TABLE acl_entries ADD COLUMN last_login REAL")
                     logger.info("Added last_login column to acl_entries table")
+
+                # OpenCoreHop: who came in, who was refused, who was held off and
+                # what was asked, per hosted device (handler_helpers/login_guard.py).
+                # ``identity_pubkey`` is the device; ``client_pubkey`` who by radio,
+                # ``actor`` who from the web console. Signal columns are NULL where
+                # nothing was measured.
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS access_log (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        timestamp REAL NOT NULL,
+                        identity_pubkey TEXT NOT NULL,
+                        identity_label TEXT NOT NULL,
+                        event TEXT NOT NULL,
+                        via TEXT NOT NULL,
+                        client_pubkey TEXT,
+                        actor TEXT,
+                        role TEXT,
+                        detail TEXT,
+                        rssi INTEGER,
+                        snr REAL,
+                        hops INTEGER,
+                        route TEXT
+                    )
+                """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_access_log_identity "
+                    "ON access_log(identity_pubkey, id)"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS access_bans (
+                        identity_pubkey TEXT NOT NULL,
+                        client_pubkey TEXT NOT NULL,
+                        reason TEXT,
+                        created_at REAL NOT NULL,
+                        created_by TEXT,
+                        PRIMARY KEY (identity_pubkey, client_pubkey)
+                    )
+                """
+                )
 
                 conn.commit()
                 logger.info(f"SQLite database initialized: {self.sqlite_path}")
@@ -4383,6 +4430,20 @@ class SQLiteHandler:
 
                 conn.commit()
 
+                # The access log keeps longer than packets (who logged in three weeks
+                # ago is the question it answers), and is capped in rows whatever its
+                # age: a device under attack writes a few lines a minute.
+                conn.execute(
+                    "DELETE FROM access_log WHERE timestamp < ?",
+                    (time.time() - ACCESS_LOG_DAYS * 24 * 3600,),
+                )
+                conn.execute(
+                    "DELETE FROM access_log WHERE id <= "
+                    "(SELECT COALESCE(MAX(id), 0) FROM access_log) - ?",
+                    (ACCESS_LOG_MAX_ROWS,),
+                )
+                conn.commit()
+
                 # After the commit, so a database that lacks the table cannot cost
                 # the packet pruning above.
                 if companion_events_days is not None:
@@ -5268,6 +5329,134 @@ class SQLiteHandler:
         except Exception as e:
             logger.debug(f"Could not look up node names: {e}")
         return found
+
+    # Access log and bans (handler_helpers/login_guard.py)
+    #
+    # Like the ACL methods below, these raise on a database error: the guard
+    # decides what a failed write means (a line of log lost, or a ban refused).
+    def add_access_event(
+        self,
+        timestamp: float,
+        identity_pubkey: str,
+        identity_label: str,
+        event: str,
+        via: str,
+        client_pubkey: Optional[str] = None,
+        actor: Optional[str] = None,
+        role: Optional[str] = None,
+        detail: Optional[str] = None,
+        rssi: Optional[int] = None,
+        snr: Optional[float] = None,
+        hops: Optional[int] = None,
+        route: Optional[str] = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO access_log (timestamp, identity_pubkey, identity_label, event, via,
+                                        client_pubkey, actor, role, detail, rssi, snr, hops, route)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    float(timestamp),
+                    identity_pubkey.lower(),
+                    identity_label,
+                    event,
+                    via,
+                    client_pubkey.lower() if client_pubkey else None,
+                    actor,
+                    role,
+                    detail or None,
+                    rssi,
+                    snr,
+                    hops,
+                    route,
+                ),
+            )
+
+    def get_access_log(
+        self, identity_pubkey: str, limit: int = 100, before_id: Optional[int] = None
+    ) -> List[Dict]:
+        """A device's access log, newest first; ``before_id`` continues an earlier page."""
+        limit = max(1, min(int(limit), 500))
+        query = "SELECT * FROM access_log WHERE identity_pubkey = ?"
+        params: list = [identity_pubkey.lower()]
+        if before_id is not None:
+            query += " AND id < ?"
+            params.append(int(before_id))
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(query, params)]
+
+    def load_access_bans(self, identity_pubkey: str) -> List[Dict]:
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT client_pubkey, reason, created_at, created_by FROM access_bans "
+                "WHERE identity_pubkey = ?",
+                (identity_pubkey.lower(),),
+            )
+            return [dict(row) for row in rows]
+
+    def upsert_access_ban(
+        self,
+        identity_pubkey: str,
+        client_pubkey: str,
+        reason: str,
+        created_at: float,
+        created_by: Optional[str],
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO access_bans (identity_pubkey, client_pubkey, reason, created_at, created_by)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(identity_pubkey, client_pubkey) DO UPDATE SET
+                    reason = excluded.reason,
+                    created_at = excluded.created_at,
+                    created_by = excluded.created_by
+                """,
+                (identity_pubkey.lower(), client_pubkey.lower(), reason, float(created_at), created_by),
+            )
+
+    def delete_access_ban(self, identity_pubkey: str, client_pubkey: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM access_bans WHERE identity_pubkey = ? AND client_pubkey = ?",
+                (identity_pubkey.lower(), client_pubkey.lower()),
+            )
+
+    def delete_access_bans(self, identity_pubkey: str) -> None:
+        """A deleted device's bans. Its log is left to age out: it says what happened."""
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM access_bans WHERE identity_pubkey = ?", (identity_pubkey.lower(),)
+            )
+
+    def move_access_identity(
+        self, old_identity_pubkey: str, new_identity_pubkey: str, identity_label: str
+    ) -> None:
+        """A device's new key: its log and its bans follow. The log keeps the names it was written under."""
+        old_key, new_key = old_identity_pubkey.lower(), new_identity_pubkey.lower()
+        if old_key == new_key:
+            return
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE access_log SET identity_pubkey = ? WHERE identity_pubkey = ?",
+                (new_key, old_key),
+            )
+            # A key banned on both (the new key was a device's before) keeps one row.
+            conn.execute(
+                "DELETE FROM access_bans WHERE identity_pubkey = ? AND client_pubkey IN "
+                "(SELECT client_pubkey FROM access_bans WHERE identity_pubkey = ?)",
+                (old_key, new_key),
+            )
+            conn.execute(
+                "UPDATE access_bans SET identity_pubkey = ? WHERE identity_pubkey = ?",
+                (new_key, old_key),
+            )
 
     # ACL persistence methods
     #
