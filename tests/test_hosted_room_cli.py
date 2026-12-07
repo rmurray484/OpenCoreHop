@@ -286,7 +286,7 @@ def test_a_room_writes_its_own_settings_only():
         ("set flood.advert.interval abc", "Error: interval range is 3-168 hours"),
         # As a real room: no value at all is an unknown setting, and comes back whole.
         ("set name", "unknown config: name"),
-        ("set unknown.thing 1", "unknown config: unknown.thing 1"),
+        ("set unknown.thing 1", "unknown config: unknown.thing"),
         ("set name Room:A", "Error, bad chars"),
         ("set name ", "Error: name cannot be empty"),
         ("set name " + "x" * 32, "Error: name too long (max 31 bytes)"),
@@ -543,7 +543,7 @@ LIKE_A_REAL_ROOM = [
     ("discover.neighbors x", "Unknown command"),
     ("nonsense", "Unknown command"),
     ("get nope", "??: nope"),
-    ("set nope 12", "unknown config: nope 12"),
+    ("set nope 12", "unknown config: nope"),
     ("set name", "unknown config: name"),
     ("set name Room:x", "Error, bad chars"),
     ("set name Room B", "OK"),

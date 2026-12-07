@@ -668,6 +668,11 @@ class RepeaterDaemon:
                     node_type=2,
                     log_fn=logger.info,
                     debug_log_fn=logger.debug,
+                    # OpenCoreHop: like MeshCore's repeater, no answer while repeat is off.
+                    forwarding_enabled=lambda: (
+                        str(self.config.get("repeater", {}).get("mode", "forward")).lower()
+                        == "forward"
+                    ),
                 )
                 logger.info("Discovery processing helper initialized")
             else:

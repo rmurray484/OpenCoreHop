@@ -15,6 +15,13 @@ from typing import Any, Callable, Optional
 
 from openhop_core.node.handlers.control import ControlHandler
 
+# OpenCoreHop: MeshCore's repeater answers a discovery request only while it repeats
+# (!_prefs.disable_fwd) and at most 4 times in 120 s (discover_limiter(4, 120)), in 1.18.0
+# as in 1.19.0. Without the first, a node set to listen still transmitted; without the
+# second, anyone in range could make a node transmit as often as they asked.
+DISCOVERY_MAX_RESPONSES = 4
+DISCOVERY_RESPONSE_WINDOW_S = 120.0
+
 logger = logging.getLogger("DiscoveryHelper")
 
 # Default upper bound (ms) for the randomized pre-send jitter applied to node
@@ -132,6 +139,10 @@ class DiscoveryHelper:
         log_fn=None,
         debug_log_fn=None,
         response_jitter_ms: int = DEFAULT_DISCOVERY_RESPONSE_JITTER_MS,
+        forwarding_enabled: Optional[Callable[[], bool]] = None,
+        max_responses: int = DISCOVERY_MAX_RESPONSES,
+        response_window_s: float = DISCOVERY_RESPONSE_WINDOW_S,
+        clock: Callable[[], float] = time.monotonic,
     ):
         """
         Initialize the discovery helper.
@@ -151,6 +162,14 @@ class DiscoveryHelper:
         self.packet_injector = packet_injector  # Function to inject packets into router
         self.node_type = node_type
         self.response_jitter_ms = max(0, int(response_jitter_ms))
+        # Says whether this node repeats right now; None = not told, answers as before.
+        self._forwarding_enabled = forwarding_enabled
+        self._max_responses = int(max_responses)
+        self._response_window_s = float(response_window_s)
+        self._clock = clock
+        self._limit_lock = threading.Lock()
+        self._window_start: Optional[float] = None
+        self._window_count = 0
 
         # Create ControlHandler internally as a parsing utility
         self.control_handler = ControlHandler(
@@ -455,6 +474,12 @@ class DiscoveryHelper:
                 logger.debug("Filter doesn't match, ignoring")
                 return
 
+            if not self._repeats_now():
+                logger.debug("Repeat is off: discovery request not answered")
+                return
+            if not self._response_allowed():
+                return
+
             logger.info("Sending response...")
 
             if self.local_identity:
@@ -464,6 +489,39 @@ class DiscoveryHelper:
 
         except Exception as e:
             logger.error(f"Error handling request: {e}")
+
+    def _repeats_now(self) -> bool:
+        """False when this node is set not to repeat; a mode that cannot be read counts as off."""
+        if self._forwarding_enabled is None:
+            return True
+        try:
+            return bool(self._forwarding_enabled())
+        except Exception as exc:  # noqa: BLE001 - not knowing is no reason to transmit
+            logger.debug("Repeat mode unreadable, discovery request not answered: %s", exc)
+            return False
+
+    def _response_allowed(self) -> bool:
+        """Firmware's RateLimiter: up to max_responses answers per window, counted from the first."""
+        if self._max_responses <= 0:
+            return True
+        now = self._clock()
+        with self._limit_lock:
+            if (
+                self._window_start is not None
+                and now < self._window_start + self._response_window_s
+            ):
+                self._window_count += 1
+                if self._window_count <= self._max_responses:
+                    return True
+                if self._window_count == self._max_responses + 1:
+                    logger.info(
+                        "Discovery requests are no longer answered: %d answers in %d s already",
+                        self._max_responses,
+                        int(self._response_window_s),
+                    )
+                return False
+            self._window_start, self._window_count = now, 1
+            return True
 
     def _is_own_request(self, tag) -> bool:
         """True when `tag` is the tag of a discovery session this node started."""

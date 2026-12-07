@@ -1067,8 +1067,14 @@ class MeshCLI:
 
     @classmethod
     def _unknown_config(cls, text: str) -> str:
-        """Firmware's answer to a setting it does not know: the text back, value included."""
-        return "unknown config: " + text.strip()[: cls._UNKNOWN_CONFIG_CHARS]
+        """The answer to a setting this node does not know: its name back, never what follows.
+
+        Firmware sends the whole text back, value included. A password typed after a misspelt
+        name ("set guest.passwordx ...") would then come back in the reply, and from there
+        into whatever shows or keeps replies. Only the name is repeated.
+        """
+        words = text.strip().split(None, 1)
+        return "unknown config: " + (words[0] if words else "")[: cls._UNKNOWN_CONFIG_CHARS]
 
     # ---- Airtime: firmware's `af` and `dutycycle`, this node's duty cycle ----
     #

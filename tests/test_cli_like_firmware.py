@@ -173,9 +173,9 @@ LIKE_A_REAL_REPEATER = [
     # Listed on the serial port only: over the mesh, "acl" is not a setting.
     ("get acl", "??: acl"),
     # Taken on the serial port only.
-    ("set freq 915.0", "unknown config: freq 915.0"),
+    ("set freq 915.0", "unknown config: freq"),
     # An unknown setting comes back whole, value included.
-    ("set nope 12", "unknown config: nope 12"),
+    ("set nope 12", "unknown config: nope"),
     ("set name", "unknown config: name"),
     ("set name a:b", "Error, bad chars"),
     # Off when the value starts with "off"; on for anything else.
@@ -231,7 +231,7 @@ LIKE_A_REAL_REPEATER = [
     ("get multi.acks", "> 0"),
     # A board without the amplifier does not know its settings.
     ("get radio.fem.rxgain", "??: radio.fem.rxgain"),
-    ("set radio.fem.rxgain on", "unknown config: radio.fem.rxgain on"),
+    ("set radio.fem.rxgain on", "unknown config: radio.fem.rxgain"),
     ("get radio.fem.txgain", "??: radio.fem.txgain"),
     # What a real repeater says of hardware it does not have.
     ("get bridge.type", "> none"),
@@ -417,7 +417,7 @@ def test_af_goes_live_through_the_duty_cycle_section():
 def test_set_freq_is_taken_on_the_local_console_only():
     cli, config, manager = _cli()
 
-    assert cli.handle_command(b"", "set freq 433.0", True) == "unknown config: freq 433.0"
+    assert cli.handle_command(b"", "set freq 433.0", True) == "unknown config: freq"
     assert config["radio"]["frequency"] == 910525000
     manager.save_to_file.assert_not_called()
 

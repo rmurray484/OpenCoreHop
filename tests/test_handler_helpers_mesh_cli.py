@@ -277,7 +277,7 @@ def test_cmd_set_updates_and_validation_errors():
     assert cli._cmd_set("radio 900 250 4 6") == "Error, invalid radio params"
 
     # set freq is the local console's only, as firmware's serial port.
-    assert cli._cmd_set("freq 868.5") == "unknown config: freq 868.5"
+    assert cli._cmd_set("freq 868.5") == "unknown config: freq"
     assert cfg["radio"]["frequency"] == 900000000
     assert cli._cmd_set("freq 868.5", local=True) == "OK - reboot to apply"
     assert cfg["radio"]["frequency"] == 868500000
@@ -314,7 +314,7 @@ def test_cmd_set_updates_and_validation_errors():
 
     assert cli._cmd_set("bad") == "unknown config: bad"
     assert cli._cmd_set("tx nope") == "Error: TX power must be a whole number of dBm"
-    assert cli._cmd_set("unknown.key 1") == "unknown config: unknown.key 1"
+    assert cli._cmd_set("unknown.key 1") == "unknown config: unknown.key"
 
 
 def test_cmd_set_txdelay_writes_delays_section():
@@ -952,7 +952,7 @@ def test_fem_partial_capability_board():
     cli, cfg, mgr = _kiss_cli(radio)
     assert cli._cmd_get("radio.fem.rxgain") == "> off"
     assert cli._cmd_get("radio.fem.txgain") == "??: radio.fem.txgain"
-    assert cli._cmd_set("radio.fem.txgain on") == "unknown config: radio.fem.txgain on"
+    assert cli._cmd_set("radio.fem.txgain on") == "unknown config: radio.fem.txgain"
     assert "fem_tx_gain" not in cfg.get("kiss", {})
 
 
@@ -1225,3 +1225,35 @@ def test_ver_survives_a_core_without_a_version(monkeypatch):
     monkeypatch.delattr(openhop_core, "__version__", raising=False)
     cli = MeshCLI("/tmp/cfg.yaml", _base_config(), _cfg_mgr(), identity_type="repeater")
     assert cli.handle_command(b"\x00" * 32, "ver", True).endswith("(core vunknown)")
+
+
+def test_what_follows_a_misspelt_setting_name_is_never_sent_back():
+    """OpenCoreHop: firmware echoes the whole text; a password typed after a typo must not return."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    config = {
+        "repeater": {
+            "node_name": "T",
+            "mode": "forward",
+            "security": {"admin_password": "a-real-admin-password", "guest_password": ""},
+        },
+        "radio": {
+            "frequency": 910525000,
+            "bandwidth": 62500,
+            "spreading_factor": 7,
+            "coding_rate": 5,
+        },
+    }
+    manager = SimpleNamespace(
+        save_to_file=MagicMock(return_value=True), live_update_daemon=MagicMock()
+    )
+    cli = MeshCLI("/nonexistent/config.yaml", config, manager)
+    for typed in (
+        "set guest.passwordx hunter2-secret",
+        "set passwordx hunter2-secret",
+        "set admin.pasword hunter2-secret and more",
+    ):
+        reply = cli.handle_command(b"", typed, True)
+        assert reply == "unknown config: " + typed.split()[1]
+        assert "hunter2" not in reply
