@@ -2010,8 +2010,15 @@ class MeshCLI:
         try:
             import time
 
-            # MeshCore keeps as neighbours the repeaters heard zero-hop.
-            neighbors = self._zero_hop_repeaters(self.storage_handler.get_neighbors() or {})
+            # MeshCore keeps as neighbours the repeaters heard zero-hop, and a
+            # repeater is never its own neighbour.
+            neighbors = {
+                pubkey: info
+                for pubkey, info in self._zero_hop_repeaters(
+                    self.storage_handler.get_neighbors() or {}
+                ).items()
+                if not self._is_local_pubkey(str(pubkey))
+            }
             current_time = int(time.time())
             newest_first = sorted(
                 neighbors.items(), key=lambda item: item[1].get("last_seen") or 0, reverse=True

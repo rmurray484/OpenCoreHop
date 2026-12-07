@@ -85,9 +85,13 @@ class ProtocolRequestHelper:
             REQ_TYPE_GET_STATUS: self._make_handle_get_status(hash_byte, identity_type),
             REQ_TYPE_GET_TELEMETRY_DATA: self._handle_get_telemetry,
             REQ_TYPE_GET_ACCESS_LIST: self._make_handle_get_access_list(identity_acl),
-            REQ_TYPE_GET_NEIGHBOURS: self._handle_get_neighbours,
-            REQ_TYPE_GET_OWNER_INFO: self._handle_get_owner_info,
         }
+        if identity_type != "room_server":
+            # A repeater's own requests. Firmware's room server knows neither,
+            # and a room hosted here answered them with the node's neighbours
+            # and the node's name and owner.
+            request_handlers[REQ_TYPE_GET_NEIGHBOURS] = self._make_handle_get_neighbours(identity)
+            request_handlers[REQ_TYPE_GET_OWNER_INFO] = self._handle_get_owner_info
 
         # Create core handler
         handler = ProtocolRequestHandler(
@@ -547,7 +551,16 @@ class ProtocolRequestHelper:
         logger.debug("GET_ACCESS_LIST: returning %d entries", len(result) // 7)
         return bytes(result)
 
-    def _handle_get_neighbours(self, client, timestamp: int, req_data: bytes):
+    def _make_handle_get_neighbours(self, identity):
+        """The neighbour list of one identity, which is never among its own neighbours."""
+        own_key = bytes(identity.get_public_key()).hex().lower()
+
+        def handle(client, timestamp: int, req_data: bytes):
+            return self._handle_get_neighbours(client, timestamp, req_data, own_key=own_key)
+
+        return handle
+
+    def _handle_get_neighbours(self, client, timestamp: int, req_data: bytes, own_key=None):
         """Return paginated, sorted neighbour list.
 
         Matches C++ simple_repeater handleRequest REQ_TYPE_GET_NEIGHBOURS.
@@ -585,6 +598,9 @@ class ProtocolRequestHelper:
             is_repeater = bool(info.get("is_repeater", False))
             zero_hop = bool(info.get("zero_hop", False))
             if not (is_repeater and zero_hop):
+                continue
+            if own_key and str(pubkey_hex).lower() == own_key:
+                # Firmware ignores its own advert: a repeater is not its own neighbour.
                 continue
 
             last_seen = info.get("last_seen", 0) or 0

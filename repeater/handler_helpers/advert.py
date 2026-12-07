@@ -41,6 +41,27 @@ TIER_MULTIPLIERS = {
 class AdvertHelper:
     """Helper class for processing advertisement packets in the repeater."""
 
+    def _forget_own_advert(self) -> None:
+        """A node is never its own neighbour.
+
+        Its own adverts are ignored as they come, but a row can be there from
+        before: a database kept from the days another device carried this
+        identity. It then showed in the console, in ``neighbors`` and in what
+        the node told whoever asked for its neighbours. Firmware ignores its own
+        advert and keeps its neighbours in memory only: a real repeater cannot
+        list itself.
+        """
+        delete = getattr(self.storage, "delete_neighbors", None)
+        if not self.local_identity or not callable(delete):
+            return
+        try:
+            removed = delete(self.local_identity.get_public_key().hex())
+        except Exception as e:
+            logger.warning("Could not remove this node's own advert from its neighbours: %s", e)
+            return
+        if isinstance(removed, int) and removed > 0:
+            logger.info("Removed this node's own advert from its neighbours")
+
     def __init__(self, local_identity, storage, config=None, log_fn=None):
         """
         Initialize the advert helper.
@@ -59,6 +80,8 @@ class AdvertHelper:
 
         # Cache for tracking known neighbors (avoid repeated database queries)
         self._known_neighbors = set()
+
+        self._forget_own_advert()
 
         repeater_cfg = self.config.get("repeater", {})
 

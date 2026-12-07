@@ -14,7 +14,7 @@ import asyncio
 import re
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from openhop_core import LocalIdentity
@@ -728,3 +728,122 @@ async def test_advert_zerohop_sends_the_advert_no_repeater_relays(monkeypatch):
 )
 def test_only_the_space_that_separates_an_empty_value_is_kept(typed, routed):
     assert MeshCLI._tidy(typed) == routed
+
+
+# --------------------------------------------------------------------------
+# A repeater is never its own neighbour.
+# --------------------------------------------------------------------------
+
+
+def _advert(handler, pubkey, is_repeater=True, zero_hop=True):
+    handler.store_advert(
+        {
+            "pubkey": pubkey,
+            "node_name": pubkey[:4],
+            "is_repeater": is_repeater,
+            "route_type": 1,
+            "contact_type": "repeater" if is_repeater else "companion",
+            "zero_hop": zero_hop,
+            "rssi": -50,
+            "snr": 5.0,
+        }
+    )
+
+
+def test_a_node_forgets_its_own_advert_when_it_starts(tmp_path):
+    """A row kept from the days another device carried this identity."""
+    from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+    from repeater.handler_helpers.advert import AdvertHelper
+
+    handler = SQLiteHandler(tmp_path)
+    node = LocalIdentity()
+    own = node.get_public_key().hex()
+    other = "ab" * 32
+    _advert(handler, own)
+    _advert(handler, other)
+    _advert(handler, "cd" * 32, is_repeater=False)
+    assert own in handler.get_neighbors()
+
+    AdvertHelper(local_identity=node, storage=handler, config={"repeater": {}})
+
+    assert set(handler.get_neighbors()) == {other, "cd" * 32}
+    # Nothing to forget the next time, and no storage is no error.
+    AdvertHelper(local_identity=node, storage=handler, config={"repeater": {}})
+    AdvertHelper(local_identity=node, storage=None, config={"repeater": {}})
+    assert set(handler.get_neighbors()) == {other, "cd" * 32}
+
+
+def test_neighbors_never_lists_the_node_itself(monkeypatch):
+    node = LocalIdentity()
+    own = node.get_public_key().hex()
+    cli, _, _ = _cli(identity=node)
+    heard = {
+        own: {"is_repeater": True, "zero_hop": True, "last_seen": 990, "snr": 12.0},
+        "aa11bb22" + "00" * 28: {"is_repeater": True, "zero_hop": True, "last_seen": 900, "snr": 8},
+    }
+    cli.storage_handler = SimpleNamespace(get_neighbors=lambda: heard)
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+
+    assert cli._cmd_neighbors() == "AA11BB22:100:32"
+
+    cli.storage_handler = SimpleNamespace(get_neighbors=lambda: {own: heard[own]})
+    assert cli._cmd_neighbors() == "-none-"
+
+
+def test_asked_for_its_neighbours_a_repeater_never_names_itself():
+    from repeater.handler_helpers.protocol_request import ProtocolRequestHelper
+
+    node = LocalIdentity()
+    own = node.get_public_key().hex()
+    heard = {
+        own: {"is_repeater": True, "zero_hop": True, "last_seen": time.time() - 5, "snr": 12.0},
+        "aa" * 32: {"is_repeater": True, "zero_hop": True, "last_seen": time.time() - 9, "snr": 8},
+    }
+    helper = ProtocolRequestHelper(
+        identity_manager=MagicMock(),
+        packet_injector=AsyncMock(),
+        neighbor_tracker=SimpleNamespace(storage=SimpleNamespace(get_neighbors=lambda: heard)),
+    )
+    # version 0, up to 10 entries, offset 0, newest first, 4-byte key prefixes
+    request = bytes([0, 10]) + (0).to_bytes(2, "little") + bytes([0, 4]) + b"\x00" * 4
+
+    reply = helper._make_handle_get_neighbours(node)(None, 0, request)
+
+    total, listed = int.from_bytes(reply[:2], "little"), int.from_bytes(reply[2:4], "little")
+    assert (total, listed) == (1, 1)
+    assert reply[4:8] == bytes.fromhex("aa" * 4)
+
+
+def test_a_hosted_room_answers_only_the_requests_a_real_room_server_knows():
+    """Firmware's room server has no neighbour list and no owner request. A room
+    hosted here answered both with the node's neighbours, name and owner."""
+    from openhop_core.node.handlers.protocol_request import (
+        REQ_TYPE_GET_ACCESS_LIST,
+        REQ_TYPE_GET_STATUS,
+        REQ_TYPE_GET_TELEMETRY_DATA,
+    )
+
+    from repeater.handler_helpers import protocol_request
+    from repeater.handler_helpers.protocol_request import ProtocolRequestHelper
+
+    node, room = LocalIdentity(), LocalIdentity()
+    while room.get_public_key()[0] == node.get_public_key()[0]:
+        room = LocalIdentity()
+    acls = {node.get_public_key()[0]: MagicMock(), room.get_public_key()[0]: MagicMock()}
+    helper = ProtocolRequestHelper(
+        identity_manager=MagicMock(), packet_injector=AsyncMock(), acl_dict=acls
+    )
+    seen = {}
+    real = protocol_request.ProtocolRequestHandler
+
+    def recording(**kwargs):
+        seen[kwargs["local_identity"]] = set(kwargs["request_handlers"])
+        return real(**kwargs)
+
+    with patch.object(protocol_request, "ProtocolRequestHandler", side_effect=recording):
+        helper.register_identity("repeater", node, identity_type="repeater")
+        helper.register_identity("room-a", room, identity_type="room_server")
+
+    room_requests = {REQ_TYPE_GET_STATUS, REQ_TYPE_GET_TELEMETRY_DATA, REQ_TYPE_GET_ACCESS_LIST}
+    assert seen[room] == room_requests
+    assert seen[node] > room_requests and len(seen[node]) == 5

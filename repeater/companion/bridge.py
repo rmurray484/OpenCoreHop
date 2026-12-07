@@ -197,6 +197,34 @@ class RepeaterCompanionBridge(CompanionBridge):
             if callable(on_send_confirmed):
                 on_send_confirmed(self._record_ack)
 
+    # -- what a companion hosted here is not ---------------------------------------------
+    #
+    # OpenCoreHop, compared with MeshCore's companion firmware 1.18.0 on a real board.
+
+    def get_custom_vars(self) -> dict[str, str]:
+        """No custom variable: they are a board's sensor settings, and there is no board."""
+        return {}
+
+    def set_custom_var(self, name: str, value: str) -> bool:
+        """Refuse every custom variable, as firmware refuses one it does not know.
+
+        Firmware's companion takes only what its sensors expose (``gps`` on a
+        board that has one) and answers ERR_CODE_ILLEGAL_ARG for any other name.
+        Whatever name came was kept and listed here: an app then showed settings
+        for hardware that is not there.
+        """
+        return False
+
+    async def send_logout(self, pub_key: bytes) -> bool:
+        """Nothing goes on the air at a logout.
+
+        Firmware's companion frees its own connection slot (stopConnection) and
+        sends nothing; the frame server has already done the same. The core went
+        on to build a "logout" text for the server, which no MeshCore server
+        knows, and failed on the way with an error in the journal at every logout.
+        """
+        return True
+
     # -- a contact asks this companion for its telemetry ---------------------------------
     #
     # OpenCoreHop. The core hands a companion its messages, adverts, paths and
