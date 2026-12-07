@@ -92,7 +92,11 @@ class LoginHelper:
                 "max_clients": settings.get("max_clients", 50),
                 "admin_password": admin_password,
                 "guest_password": guest_password,
-                "allow_read_only": settings.get("allow_read_only", True),
+                # OpenCoreHop: guests are let in when the operator says so, as on a
+                # repeater and as firmware's room server starts (allow.read.only off).
+                # A room whose settings said nothing used to let any blank password
+                # read it.
+                "allow_read_only": settings.get("allow_read_only", False),
             }
         else:
             # Repeater uses security from repeater.security in config

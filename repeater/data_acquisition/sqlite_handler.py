@@ -40,17 +40,64 @@ RADIO_PACKET_RATES_QUERY = (
     "GROUP BY bucket_ts, rx_radio_id, transmitted, tx_radio_id, tx_radio_ids"
 )
 
+# OpenCoreHop: what the radio heard, and what this node sent of its own.
+#
+# A row of ``packets`` is either a packet the radio received, which carries a
+# signal level, or one this node made itself: its adverts, its replies, what the
+# rooms and companions it hosts send, what they hand each other without a radio.
+# The second kind was counted as received ("RX Packets") and, once sent, as
+# relayed ("Forward"): on a quiet node most of both figures were the node
+# talking. The counts below keep the two apart. In the queries, a heard packet is
+# ``rssi < 0``: a reception always has a level, and neither NULL nor 0 is one.
+#
+# A heard packet that is not relayed is a loss only when a rule of this node
+# refused it (a loop, a hop limit, a region, the duty cycle...). These reasons are
+# no loss: the packet was for this node, had no hop left, had been heard already,
+# was a trace that ended here, asked not to be repeated, or was another node's to
+# relay. The same list is written out in each query below, which stay fixed text.
+NOT_A_LOSS = (
+    "Delivered locally",
+    "Zero-hop or last hop",
+    "Duplicate",
+    "trace_received",
+    "Marked do not retransmit",
+    "Direct: not for us",
+)
+
+
+
+def was_heard(record: dict) -> bool:
+    """True for a packet the radio received: it carries a signal level."""
+    rssi = record.get("rssi")
+    return isinstance(rssi, (int, float)) and not isinstance(rssi, bool) and rssi < 0
+
+
+def is_loss(record: dict) -> bool:
+    """True for a heard packet that a rule of this node refused to relay."""
+    reason = record.get("drop_reason")
+    return bool(
+        was_heard(record) and not record.get("transmitted") and reason and reason not in NOT_A_LOSS
+    )
+
+
 # One pass for both the legacy packet_stats totals and the per-radio breakdown.
 # INDEXED BY for the same reason as the packet_types query in get_packet_stats.
 PACKET_STATS_BY_RADIO_QUERY = """
     SELECT
         rx_radio_id, transmitted, tx_radio_id, tx_radio_ids,
         COUNT(*) AS n,
+        SUM(CASE WHEN rssi < 0 THEN 1 ELSE 0 END) AS heard,
         SUM(is_duplicate) AS duplicates,
-        SUM(CASE WHEN transmitted = 0 AND drop_reason IS NOT NULL
-                 AND drop_reason NOT IN ('Delivered locally', 'Zero-hop or last hop') THEN 1 ELSE 0 END) AS real_drops,
-        SUM(rssi) AS rssi_sum, COUNT(rssi) AS rssi_n,
-        SUM(snr) AS snr_sum, COUNT(snr) AS snr_n,
+        SUM(CASE WHEN rssi < 0 AND is_duplicate = 1 THEN 1 ELSE 0 END) AS heard_duplicates,
+        SUM(CASE WHEN rssi < 0 AND transmitted = 0 AND drop_reason IS NOT NULL
+                 AND drop_reason NOT IN (
+                     'Delivered locally', 'Zero-hop or last hop', 'Duplicate',
+                     'trace_received', 'Marked do not retransmit', 'Direct: not for us'
+                 ) THEN 1 ELSE 0 END) AS real_drops,
+        SUM(CASE WHEN rssi < 0 THEN rssi END) AS rssi_sum,
+        COUNT(CASE WHEN rssi < 0 THEN rssi END) AS rssi_n,
+        SUM(CASE WHEN rssi < 0 THEN snr END) AS snr_sum,
+        COUNT(CASE WHEN rssi < 0 THEN snr END) AS snr_n,
         SUM(score) AS score_sum, COUNT(score) AS score_n,
         SUM(payload_length) AS payload_sum, COUNT(payload_length) AS payload_n,
         SUM(tx_delay_ms) AS delay_sum, COUNT(tx_delay_ms) AS delay_n
@@ -611,13 +658,15 @@ def _mean(total: float, count: int) -> Optional[float]:
 
 
 def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]:
-    """Fold ``PACKET_STATS_BY_RADIO_QUERY`` groups into legacy totals and per-radio stats.
+    """Fold ``PACKET_STATS_BY_RADIO_QUERY`` groups into the node totals and per-radio stats.
 
-    The legacy totals keep their meaning: every row counts once, and a relay sent
-    on both radios is one transmitted packet. Per radio, ``transmissions`` counts
-    physical sends, so that relay is one transmission on each radio.
+    The totals are those of a single-radio node (see ``get_packet_stats``): a
+    packet heard counts once, and a relay sent on both radios is one forwarded
+    packet. Per radio, ``transmissions`` counts physical sends, so that relay is
+    one transmission on each radio.
     """
     total = transmitted_total = dropped_total = 0
+    rows_total = forwarded_total = own_total = duplicates_total = 0
     sums = {name: [0.0, 0] for name in ("rssi", "snr", "score", "payload", "delay")}
     per_radio = {
         radio_id: {
@@ -635,11 +684,16 @@ def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]
 
     for row in groups:
         n = int(row["n"])
+        heard = int(row["heard"] or 0)
         transmitted = bool(row["transmitted"])
-        total += n
+        rows_total += n
+        total += heard
+        duplicates_total += int(row["heard_duplicates"] or 0)
         if transmitted:
             transmitted_total += n
-        # Packets delivered to one of this node's own identities are not drops.
+            forwarded_total += heard
+            own_total += n - heard
+        # Heard, not relayed, and refused by a rule of this node (see NOT_A_LOSS).
         drops = int(row["real_drops"] or 0)
         dropped_total += drops
         for name, pair in sums.items():
@@ -674,9 +728,14 @@ def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]
     stats = {
         # SUM() over an empty window is NULL; keep reporting it the same way.
         "total_packets": total,
-        "transmitted_packets": transmitted_total if total else None,
-        "dropped_packets": dropped_total if total else None,
-        "delivered_local_packets": total - transmitted_total - dropped_total if total else None,
+        "transmitted_packets": transmitted_total if rows_total else None,
+        "forwarded_packets": forwarded_total,
+        "own_packets": own_total,
+        "duplicate_packets": duplicates_total,
+        "dropped_packets": dropped_total if rows_total else None,
+        "delivered_local_packets": (
+            total - forwarded_total - dropped_total if rows_total else None
+        ),
         "avg_rssi": _mean(*sums["rssi"]),
         "avg_snr": _mean(*sums["snr"]),
         "avg_score": _mean(*sums["score"]),
@@ -2858,6 +2917,14 @@ class SQLiteHandler:
     def get_packet_stats(self, hours: int = 24, radio_profiles: Optional[list] = None) -> dict:
         """Packet counts and averages over the last ``hours``.
 
+        ``total_packets`` is what the radio heard, ``forwarded_packets`` what was
+        heard and then relayed, ``own_packets`` what this node sent of its own
+        (adverts, replies, its rooms' and companions' sends), and
+        ``transmitted_packets`` every packet it put on the air: the last two
+        added. ``dropped_packets`` are heard packets a rule of this node refused
+        to relay; ``delivered_local_packets`` the heard ones that were not
+        relayed and are no loss. Signal averages are those of heard packets.
+
         With two or more radio profiles the answer also carries ``radios``
         (receptions, duplicates, drops and physical transmissions per radio) and
         ``unattributed_rx_count`` / ``unattributed_tx_count``, computed in the same
@@ -2884,14 +2951,28 @@ class SQLiteHandler:
                     stats = conn.execute(
                         """
                         SELECT
-                            COUNT(*) as total_packets,
+                            COALESCE(SUM(CASE WHEN rssi < 0 THEN 1 ELSE 0 END), 0) as total_packets,
                             SUM(transmitted) as transmitted_packets,
-                            SUM(CASE WHEN transmitted = 0 AND drop_reason IS NOT NULL
-                                     AND drop_reason NOT IN ('Delivered locally', 'Zero-hop or last hop') THEN 1 ELSE 0 END) as dropped_packets,
-                            SUM(CASE WHEN transmitted = 0 AND (drop_reason IS NULL
-                                     OR drop_reason IN ('Delivered locally', 'Zero-hop or last hop')) THEN 1 ELSE 0 END) as delivered_local_packets,
-                            AVG(rssi) as avg_rssi,
-                            AVG(snr) as avg_snr,
+                            COALESCE(SUM(CASE WHEN rssi < 0 AND transmitted = 1
+                                     THEN 1 ELSE 0 END), 0) as forwarded_packets,
+                            COALESCE(SUM(CASE WHEN transmitted = 1 AND (rssi IS NULL OR rssi >= 0)
+                                     THEN 1 ELSE 0 END), 0) as own_packets,
+                            COALESCE(SUM(CASE WHEN rssi < 0 AND is_duplicate = 1
+                                     THEN 1 ELSE 0 END), 0) as duplicate_packets,
+                            SUM(CASE WHEN rssi < 0 AND transmitted = 0 AND drop_reason IS NOT NULL
+                                     AND drop_reason NOT IN (
+                                         'Delivered locally', 'Zero-hop or last hop', 'Duplicate',
+                                         'trace_received', 'Marked do not retransmit',
+                                         'Direct: not for us'
+                                     ) THEN 1 ELSE 0 END) as dropped_packets,
+                            SUM(CASE WHEN rssi < 0 AND transmitted = 0 AND (drop_reason IS NULL
+                                     OR drop_reason IN (
+                                         'Delivered locally', 'Zero-hop or last hop', 'Duplicate',
+                                         'trace_received', 'Marked do not retransmit',
+                                         'Direct: not for us'
+                                     )) THEN 1 ELSE 0 END) as delivered_local_packets,
+                            AVG(CASE WHEN rssi < 0 THEN rssi END) as avg_rssi,
+                            AVG(CASE WHEN rssi < 0 THEN snr END) as avg_snr,
                             AVG(score) as avg_score,
                             AVG(payload_length) as avg_payload_length,
                             AVG(tx_delay_ms) as avg_tx_delay
@@ -2911,7 +2992,7 @@ class SQLiteHandler:
                     """
                     SELECT type, COUNT(*) as count
                     FROM packets INDEXED BY idx_packets_timestamp
-                    WHERE timestamp > ?
+                    WHERE timestamp > ? AND rssi < 0
                     GROUP BY type
                     ORDER BY count DESC
                 """,
@@ -2922,7 +3003,8 @@ class SQLiteHandler:
                     """
                     SELECT drop_reason, COUNT(*) as count
                     FROM packets INDEXED BY idx_packets_timestamp
-                    WHERE timestamp > ? AND transmitted = 0 AND drop_reason IS NOT NULL
+                    WHERE timestamp > ? AND rssi < 0
+                      AND transmitted = 0 AND drop_reason IS NOT NULL
                     GROUP BY drop_reason
                     ORDER BY count DESC
                 """,
@@ -2932,6 +3014,9 @@ class SQLiteHandler:
                 result = {
                     "total_packets": stats["total_packets"],
                     "transmitted_packets": stats["transmitted_packets"],
+                    "forwarded_packets": stats["forwarded_packets"],
+                    "own_packets": stats["own_packets"],
+                    "duplicate_packets": stats["duplicate_packets"],
                     "dropped_packets": stats["dropped_packets"],
                     "delivered_local_packets": stats["delivered_local_packets"],
                     "avg_rssi": round(stats["avg_rssi"] or 0, 1),
@@ -3043,9 +3128,14 @@ class SQLiteHandler:
                     aggregate_query = """
                     SELECT
                         CAST(timestamp / ? AS INTEGER) * ? AS bucket_ts,
-                        COUNT(*) AS rx_count,
+                        SUM(CASE WHEN rssi < 0 THEN 1 ELSE 0 END) AS rx_count,
                         SUM(CASE WHEN transmitted = 1 THEN 1 ELSE 0 END) AS tx_count,
-                        SUM(CASE WHEN transmitted = 0 THEN 1 ELSE 0 END) AS drop_count,
+                        SUM(CASE WHEN rssi < 0 AND transmitted = 0 AND drop_reason IS NOT NULL
+                                 AND drop_reason NOT IN (
+                                     'Delivered locally', 'Zero-hop or last hop', 'Duplicate',
+                                     'trace_received', 'Marked do not retransmit',
+                                     'Direct: not for us'
+                                 ) THEN 1 ELSE 0 END) AS drop_count,
                         MAX(rssi) AS avg_rssi,
                         MAX(snr) AS avg_snr,
                         MAX(length) AS avg_length,
@@ -3059,9 +3149,14 @@ class SQLiteHandler:
                     aggregate_query = """
                     SELECT
                         CAST(timestamp / ? AS INTEGER) * ? AS bucket_ts,
-                        COUNT(*) AS rx_count,
+                        SUM(CASE WHEN rssi < 0 THEN 1 ELSE 0 END) AS rx_count,
                         SUM(CASE WHEN transmitted = 1 THEN 1 ELSE 0 END) AS tx_count,
-                        SUM(CASE WHEN transmitted = 0 THEN 1 ELSE 0 END) AS drop_count,
+                        SUM(CASE WHEN rssi < 0 AND transmitted = 0 AND drop_reason IS NOT NULL
+                                 AND drop_reason NOT IN (
+                                     'Delivered locally', 'Zero-hop or last hop', 'Duplicate',
+                                     'trace_received', 'Marked do not retransmit',
+                                     'Direct: not for us'
+                                 ) THEN 1 ELSE 0 END) AS drop_count,
                         MIN(rssi) AS avg_rssi,
                         MIN(snr) AS avg_snr,
                         MIN(length) AS avg_length,
@@ -3075,9 +3170,14 @@ class SQLiteHandler:
                     aggregate_query = """
                     SELECT
                         CAST(timestamp / ? AS INTEGER) * ? AS bucket_ts,
-                        COUNT(*) AS rx_count,
+                        SUM(CASE WHEN rssi < 0 THEN 1 ELSE 0 END) AS rx_count,
                         SUM(CASE WHEN transmitted = 1 THEN 1 ELSE 0 END) AS tx_count,
-                        SUM(CASE WHEN transmitted = 0 THEN 1 ELSE 0 END) AS drop_count,
+                        SUM(CASE WHEN rssi < 0 AND transmitted = 0 AND drop_reason IS NOT NULL
+                                 AND drop_reason NOT IN (
+                                     'Delivered locally', 'Zero-hop or last hop', 'Duplicate',
+                                     'trace_received', 'Marked do not retransmit',
+                                     'Direct: not for us'
+                                 ) THEN 1 ELSE 0 END) AS drop_count,
                         AVG(rssi) AS avg_rssi,
                         AVG(snr) AS avg_snr,
                         AVG(length) AS avg_length,
@@ -3103,7 +3203,7 @@ class SQLiteHandler:
                         END AS type_bucket,
                         COUNT(*) AS count
                     FROM packets INDEXED BY idx_packets_timestamp
-                    WHERE timestamp >= ? AND timestamp <= ?
+                    WHERE timestamp >= ? AND timestamp <= ? AND rssi < 0
                     GROUP BY bucket_ts, type_bucket
                     ORDER BY bucket_ts ASC, type_bucket ASC
                     """,
@@ -3782,34 +3882,38 @@ class SQLiteHandler:
 
                 # See get_packet_stats: force the timestamp range scan so the
                 # windowed GROUP BY doesn't degrade into a full-table scan.
+                # What the radio heard, and apart from it what this node sent
+                # of its own: its adverts would otherwise lead the mix.
                 type_rows = conn.execute(
                     """
-                    SELECT type, COUNT(*) as count
+                    SELECT type, rssi < 0 AS heard, COUNT(*) as count
                     FROM packets INDEXED BY idx_packets_timestamp
-                    WHERE timestamp > ?
-                    GROUP BY type
+                    WHERE timestamp > ? AND (rssi < 0 OR transmitted = 1)
+                    GROUP BY type, heard
                 """,
                     (cutoff,),
                 ).fetchall()
 
                 type_counts = {}
-                other_count = 0
+                own_counts = {}
                 for row in type_rows:
                     pkt_type = int(row["type"])
                     count = int(row["count"])
+                    counts = type_counts if row["heard"] else own_counts
                     if pkt_type <= 15:
                         type_name = packet_type_names.get(pkt_type, f"Type {pkt_type}")
-                        type_counts[type_name] = count
                     else:
-                        other_count += count
-
-                if other_count > 0:
-                    type_counts["Other Types (>15)"] = other_count
+                        type_name = "Other Types (>15)"
+                    counts[type_name] = counts.get(type_name, 0) + count
 
                 result = {
                     "hours": hours,
                     "packet_type_totals": type_counts,
                     "total_packets": sum(type_counts.values()),
+                    "originated": {
+                        "packet_type_totals": own_counts,
+                        "total_packets": sum(own_counts.values()),
+                    },
                     "period": f"{hours} hours",
                     "data_source": "sqlite",
                 }
@@ -3823,9 +3927,10 @@ class SQLiteHandler:
     def get_route_stats(self, hours: int = 24, radio_profiles: Optional[list] = None) -> dict:
         """Packet counts per route type over the last ``hours``.
 
-        With two or more radio profiles the answer also carries ``radios`` (the
-        route mix of each radio's receptions), ``originated`` (packets this node
-        sent itself, which no radio received) and ``unattributed_count``.
+        The mix is that of the packets the radio heard; ``originated`` is the
+        mix of what this node sent itself, which no radio received. With two or
+        more radio profiles the answer also carries ``radios`` (the route mix of
+        each radio's receptions) and ``unattributed_count``.
         """
         try:
             cutoff = time.time() - (hours * 3600)
@@ -3834,18 +3939,26 @@ class SQLiteHandler:
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
 
+                own_rows = []
                 if not resolver.multi:
                     route_rows = conn.execute(
                         """
-                        SELECT route, COUNT(*) as count
+                        SELECT route, rssi < 0 AS heard, COUNT(*) as count
                         FROM packets
-                        WHERE timestamp > ?
-                        GROUP BY route
+                        WHERE timestamp > ? AND (rssi < 0 OR transmitted = 1)
+                        GROUP BY route, heard
                     """,
                         (cutoff,),
                     ).fetchall()
                     grouped = [
-                        (int(row["route"]), None, None, int(row["count"])) for row in route_rows
+                        (int(row["route"]), None, None, int(row["count"]))
+                        for row in route_rows
+                        if row["heard"]
+                    ]
+                    own_rows = [
+                        (int(row["route"]), int(row["count"]))
+                        for row in route_rows
+                        if not row["heard"]
                     ]
                 else:
                     route_rows = conn.execute(
@@ -3870,13 +3983,16 @@ class SQLiteHandler:
             counts: dict = {}
             per_radio: dict = {radio_id: {} for radio_id in resolver.order}
             originated: dict = {}
+            for route_type, count in own_rows:
+                originated[route_type] = originated.get(route_type, 0) + count
             unattributed = 0
             for route_type, rx_radio_id, transmitted, count in grouped:
+                if resolver.multi and transmitted and rx_radio_id is None:
+                    # Sent by this node itself: no radio received it.
+                    originated[route_type] = originated.get(route_type, 0) + count
+                    continue
                 counts[route_type] = counts.get(route_type, 0) + count
                 if not resolver.multi:
-                    continue
-                if transmitted and rx_radio_id is None:
-                    originated[route_type] = originated.get(route_type, 0) + count
                     continue
                 radio_id = resolver.resolve(rx_radio_id)
                 if radio_id is None:
@@ -3892,6 +4008,10 @@ class SQLiteHandler:
                 "period": f"{hours} hours",
                 "data_source": "sqlite",
             }
+            result["originated"] = {
+                "route_totals": route_totals(originated),
+                "total_packets": sum(originated.values()),
+            }
             if resolver.multi:
                 result["radios"] = [
                     {
@@ -3901,10 +4021,6 @@ class SQLiteHandler:
                     }
                     for radio_id in resolver.order
                 ]
-                result["originated"] = {
-                    "route_totals": route_totals(originated),
-                    "total_packets": sum(originated.values()),
-                }
                 result["unattributed_count"] = unattributed
             return result
 

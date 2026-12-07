@@ -756,7 +756,32 @@ def test_get_metrics_data_returns_aligned_buckets_and_equal_length_arrays(tmp_pa
             "snr": 5.0,
             "score": 0.2,
             "transmitted": False,
+            "drop_reason": "Max flood hops limit reached (16/16)",
             "packet_hash": "metrics-1",
+        },
+        {
+            # Sent by this node itself: on the air, never received.
+            "timestamp": 63,
+            "type": 4,
+            "route": 2,
+            "length": 15,
+            "rssi": None,
+            "snr": None,
+            "transmitted": True,
+            "packet_hash": "metrics-own",
+        },
+        {
+            # Heard, not relayed, no loss: it ended here.
+            "timestamp": 122,
+            "type": 2,
+            "route": 2,
+            "length": 30,
+            "rssi": -75,
+            "snr": 9.0,
+            "score": 0.8,
+            "transmitted": False,
+            "drop_reason": "Delivered locally",
+            "packet_hash": "metrics-4",
         },
         {
             "timestamp": 62,
@@ -799,8 +824,9 @@ def test_get_metrics_data_returns_aligned_buckets_and_equal_length_arrays(tmp_pa
     for values in out["packet_types"].values():
         assert len(values) == expected_length
 
-    assert out["metrics"]["rx_count"] == [2, 1, 0]
-    assert out["metrics"]["tx_count"] == [1, 1, 0]
+    # Received: what the radio heard. Sent: all of it, the node's own included.
+    assert out["metrics"]["rx_count"] == [2, 2, 0]
+    assert out["metrics"]["tx_count"] == [2, 1, 0]
     assert out["metrics"]["drop_count"] == [1, 0, 0]
     assert out["metrics"]["avg_length"] == [15.0, 30.0, None]
     assert out["metrics"]["neighbor_count"] == [None, None, None]

@@ -143,17 +143,22 @@ def test_bridge_packet_stats_keep_the_legacy_totals(bridge_db):
         assert bridge[key] == value, key
     # One transmitted packet per relay, however many radios carried it.
     assert bridge["transmitted_packets"] == 2
+    # Of those two, one was heard and relayed, the other this node's own.
+    assert bridge["forwarded_packets"] == 1 and bridge["own_packets"] == 1
+    # Four packets heard; the one made here is not among them.
+    assert bridge["total_packets"] == 4 and bridge["avg_rssi"] == -85.0
 
 
 def test_bridge_packet_stats_break_down_per_radio(bridge_db):
     stats = bridge_db.get_packet_stats(hours=24, radio_profiles=BRIDGE)
     local, link = stats["radios"]
 
+    # Neither is a loss: one was another node's to relay, the other heard already.
     assert local == {
         "radio_id": "local",
         "received": 2,
         "duplicates": 0,
-        "dropped": 1,
+        "dropped": 0,
         "transmissions": 2,
         "avg_rssi": -75.0,
         "avg_snr": 9.0,
@@ -162,7 +167,7 @@ def test_bridge_packet_stats_break_down_per_radio(bridge_db):
         "radio_id": "link",
         "received": 1,
         "duplicates": 1,
-        "dropped": 1,
+        "dropped": 0,
         "transmissions": 2,
         "avg_rssi": -100.0,
         "avg_snr": -2.0,
@@ -193,7 +198,9 @@ def test_bridge_packet_stats_on_an_empty_window_match_legacy(handler):
 def test_single_radio_route_stats_are_unchanged(bridge_db):
     single = bridge_db.get_route_stats(hours=24, radio_profiles=SINGLE)
     assert single == bridge_db.get_route_stats(hours=24)
-    assert single["route_totals"] == {"Flood": 3, "Direct": 2}
+    # What the radio heard; what the node sent of its own is apart.
+    assert single["route_totals"] == {"Flood": 3, "Direct": 1}
+    assert single["originated"] == {"route_totals": {"Direct": 1}, "total_packets": 1}
     assert "radios" not in single
 
 
@@ -374,11 +381,16 @@ def test_tracker_lists_a_radio_no_longer_configured_after_the_configured_ones():
 
 
 def test_packets_delivered_locally_are_not_counted_as_dropped(handler):
-    """A packet for one of this node's own identities was delivered, not dropped."""
+    """A packet for one of this node's own identities was delivered, not dropped.
+
+    Nor is a copy heard again a loss; a packet a rule of this node refused is.
+    """
     _store(handler, drop_reason="Delivered locally")
     _store(handler)  # older rows from record_packet_only carry no reason
     _store(handler, drop_reason="Duplicate", is_duplicate=True)
+    _store(handler, drop_reason="FLOOD loop detected (minimal)")
     stats = handler.get_packet_stats(hours=24)
     assert stats["dropped_packets"] == 1
-    assert stats["delivered_local_packets"] == 2
+    assert stats["delivered_local_packets"] == 3
+    assert stats["duplicate_packets"] == 1
 

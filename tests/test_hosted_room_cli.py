@@ -207,7 +207,7 @@ def test_password_changes_the_room_and_never_the_node():
     assert _node_part(config) == before  # the repeater's password, and room-b, as they were
     manager.save_to_file.assert_called_once()
     manager.live_update_daemon.assert_not_called()  # nothing of the node is re-applied
-    acl.update_settings.assert_called_once_with(50, "NEW-ROOM", "ROOM-A-GUEST", True)
+    acl.update_settings.assert_called_once_with(50, "NEW-ROOM", "ROOM-A-GUEST", False)
     # As on the node's console, "password" with nothing after it is no command.
     assert cli.handle_command(b"k" * 32, "password   ", is_admin=True) == "Unknown command"
     assert config["identities"]["room_servers"][0]["settings"]["admin_password"] == "NEW-ROOM"
@@ -221,7 +221,7 @@ def test_a_room_reads_its_own_settings_not_the_repeaters():
     assert ask("get lat") == "> 48.5"
     assert ask("get lon") == "> -67.5"
     assert ask("get guest.password") == "> ROOM-A-GUEST"
-    assert ask("get allow.read.only") == "> on"  # a room's default
+    assert ask("get allow.read.only") == "> off"  # guests are let in when the operator says so
     assert ask("get owner.info") == "> "
     assert ask("get advert.interval") == "> 0"
     assert ask("get flood.advert.interval") == "> 0"
@@ -689,3 +689,34 @@ async def test_a_rooms_adverts_flood_or_stay_with_direct_neighbours(tmp_path):
 
     assert reply_zero == "OK - zerohop advert sent" and reply_flood == "OK - Advert sent"
     assert sorted(packet.is_route_flood() for packet in sent) == [False, True]
+
+
+# --------------------------------------------------------------------------
+# Guests are let in when the operator says so.
+# --------------------------------------------------------------------------
+
+
+def test_a_room_whose_settings_say_nothing_lets_no_blank_password_in(tmp_path):
+    """As a repeater, and as firmware's room server starts: allow.read.only off."""
+    room, stranger, reader = _distinct(3)
+    config = _config()
+    room_entry = config["identities"]["room_servers"][0]
+    assert "allow_read_only" not in room_entry["settings"]
+    login = LoginHelper(
+        identity_manager=MagicMock(),
+        packet_injector=AsyncMock(return_value=True),
+        sqlite_handler=SQLiteHandler(tmp_path),
+    )
+    login.register_identity("room-a", room, identity_type="room_server", config=room_entry)
+    acl = login.acls[room.get_public_key()[0]]
+    stamp = int(time.time())
+
+    assert acl.allow_read_only is False
+    ok, _ = _login(acl, room_entry, room, stranger, "", stamp)
+    assert not ok
+    # Its own password still opens it, and the switch opens it to readers.
+    ok, permissions = _login(acl, room_entry, room, stranger, "ROOM-A-GUEST", stamp + 1)
+    assert ok and permissions & 0x03 == 2  # read and write
+    acl.update_settings(acl.max_clients, "ROOM-A-ADMIN", "ROOM-A-GUEST", True)
+    ok, permissions = _login(acl, room_entry, room, reader, "", stamp + 2)
+    assert ok and permissions & 0x03 == 0  # a guest: read only

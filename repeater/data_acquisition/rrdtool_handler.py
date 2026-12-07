@@ -3,6 +3,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from repeater.data_acquisition.sqlite_handler import is_loss, was_heard
+
 try:
     import rrdtool
 
@@ -113,10 +115,20 @@ class RRDToolHandler:
         try:
             # Count before the skip below: a packet that gets no write of its
             # own still has to show in the next one.
+            #
+            # OpenCoreHop: received is what the radio heard, sent is everything
+            # put on the air, dropped is what a rule of this node refused (see
+            # sqlite_handler.NOT_A_LOSS). Every record used to count as received,
+            # the node's own sends included, and every record not sent as dropped.
             pkt_type = int(record.get("type", 0))
-            self._totals["rx_count"] += 1
-            self._totals["tx_count" if record.get("transmitted") else "drop_count"] += 1
-            self._totals[f"type_{pkt_type}" if 0 <= pkt_type <= 15 else "type_other"] += 1
+            heard = was_heard(record)
+            if heard:
+                self._totals["rx_count"] += 1
+                self._totals[f"type_{pkt_type}" if 0 <= pkt_type <= 15 else "type_other"] += 1
+            if record.get("transmitted"):
+                self._totals["tx_count"] += 1
+            elif is_loss(record):
+                self._totals["drop_count"] += 1
 
             timestamp = int(record.get("timestamp", time.time()))
 

@@ -809,19 +809,46 @@ paths:
                     properties:
                       total_packets:
                         type: integer
+                        description: >-
+                          Packets the radio heard. What this node sent of its own
+                          (adverts, replies, its rooms' and companions' sends) is
+                          not among them.
                       transmitted_packets:
                         type: integer
                         nullable: true
                         description: >-
                           Packets this node transmitted, counted once per packet however
-                          many radios sent it.
+                          many radios sent it: forwarded_packets plus own_packets.
+                      forwarded_packets:
+                        type: integer
+                        description: Packets heard and then relayed.
+                      own_packets:
+                        type: integer
+                        description: >-
+                          Packets this node made and sent itself, which no radio
+                          received.
+                      duplicate_packets:
+                        type: integer
+                        description: Copies of a packet the radio had heard already.
                       dropped_packets:
                         type: integer
                         nullable: true
+                        description: >-
+                          Packets heard and not relayed because a rule of this node
+                          refused them (a loop, a hop limit, a region, the duty
+                          cycle). A packet that was for this node, had no hop left,
+                          was heard already or was another node's to relay is not
+                          among them.
+                      delivered_local_packets:
+                        type: integer
+                        nullable: true
+                        description: Packets heard, not relayed, and no loss.
                       avg_rssi:
                         type: number
+                        description: Of the packets heard.
                       avg_snr:
                         type: number
+                        description: Of the packets heard.
                       avg_score:
                         type: number
                       avg_payload_length:
@@ -1385,7 +1412,7 @@ paths:
                         type: object
                         description: >-
                           Packets this node sent itself, which no radio received.
-                          Multi-radio nodes only.
+                          They are not in route_totals.
                         properties:
                           route_totals:
                             $ref: '#/components/schemas/RouteTotals'

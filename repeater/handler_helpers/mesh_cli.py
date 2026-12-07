@@ -416,7 +416,7 @@ class MeshCLI:
                 getattr(acl, "max_clients", settings.get("max_clients", 50)),
                 settings.get("admin_password") or None,
                 settings.get("guest_password") or None,
-                bool(settings.get("allow_read_only", True)),
+                bool(settings.get("allow_read_only", False)),
             )
         daemon = getattr(self.config_manager, "daemon", None)
         named = getattr(getattr(daemon, "identity_manager", None), "named_identities", None)
@@ -542,7 +542,7 @@ class MeshCLI:
         if param == "guest.password":
             return f"> {settings.get('guest_password') or ''}"
         if param == "allow.read.only":
-            return f"> {'on' if settings.get('allow_read_only', True) else 'off'}"
+            return f"> {'on' if settings.get('allow_read_only', False) else 'off'}"
         if param == "owner.info":
             # Stored with line breaks; firmware gives the "|" back.
             owner_info = str(settings.get("owner_info", "") or "")
