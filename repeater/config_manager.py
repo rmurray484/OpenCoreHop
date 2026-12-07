@@ -36,12 +36,27 @@ class ConfigManager:
 
     def _get_live_radio_snapshot(self) -> Dict[str, Any]:
         radio_cfg = self.config.get("radio", {}) or {}
+        # OpenCoreHop: what goes to the radio while it runs is what goes to it when
+        # it starts (config.py): the configured power, kept within what the chip
+        # takes. A KISS modem answers "OK" to a power its chip refuses.
+        from repeater import tx_power as _tx_power
+
+        asked = int(radio_cfg.get("tx_power", 0) or 0)
+        power = _tx_power.applied_dbm(asked, self.config)
+        if power != asked:
+            logger.warning(
+                "radio.tx_power is %d dBm but this radio takes %d to %d: %d dBm is applied",
+                asked,
+                _tx_power.CHIP_MIN_DBM,
+                _tx_power.limit_dbm(self.config),
+                power,
+            )
         return {
             "frequency": int(radio_cfg.get("frequency", 0) or 0),
             "bandwidth": int(radio_cfg.get("bandwidth", 0) or 0),
             "spreading_factor": int(radio_cfg.get("spreading_factor", 0) or 0),
             "coding_rate": int(radio_cfg.get("coding_rate", 0) or 0),
-            "tx_power": int(radio_cfg.get("tx_power", 0) or 0),
+            "tx_power": power,
         }
 
     def _sync_repeater_handler_radio_config(self, radio_cfg: Dict[str, Any]) -> None:

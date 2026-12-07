@@ -5126,7 +5126,7 @@ class APIEndpoints:
 
         POST /api/update_radio_config
         Body: {
-            "tx_power": 22,              # TX power in dBm (2-30)
+            "tx_power": 22,              # TX power in dBm (what the radio chip takes)
             "frequency": 869618000,      # Frequency in Hz (100-1000 MHz)
             "bandwidth": 62500,          # Bandwidth in Hz (valid: 7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250, 500 kHz)
             "spreading_factor": 8,       # Spreading factor (5-12)
@@ -5223,11 +5223,26 @@ class APIEndpoints:
                         self.config["radio"] = {}
                     self.config["radio"][key] = value
 
-            # Update TX power (up to 30 dBm for high-power radios)
+            # Update TX power
             if "tx_power" in data:
-                power = int(data["tx_power"])
-                if power < 2 or power > 30:
-                    return self._error("TX power must be 2-30 dBm")
+                # OpenCoreHop: the rule of the radio's own console (tx_power.py). A
+                # power the chip would refuse is not stored: a KISS modem answers
+                # "OK" whatever it is asked and the chip keeps the power it had,
+                # while everything here would show the new figure (3 December 2026).
+                from repeater import tx_power as _tx_power
+
+                board = self.config
+                if target_entry is not None:
+                    try:
+                        from repeater.config import _merge_radio_entry
+
+                        board = _merge_radio_entry(self.config, target_entry)
+                    except Exception:
+                        board = self.config
+                refused = _tx_power.refusal(data["tx_power"], board)
+                if refused:
+                    return self._error(f"TX power: {refused}")
+                power = int(str(data["tx_power"]).strip())
                 _set_radio_param("tx_power", power)
                 applied.append(f"power={power}dBm")
 
