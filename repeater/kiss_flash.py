@@ -30,7 +30,11 @@ ESPTOOL_FALLBACKS = ("/opt/esptool/bin/esptool.py",)
 # 921600 is what esptool suggests, but on a Raspberry Pi 3 with a CP2102 bridge
 # a read at that speed stops after two seconds with "Corrupt data" (seen
 # 2026-12-01). 460800 reads and writes the whole 8 MB without fault there.
-FLASH_BAUD = 460800
+# Another host may not hold 460800 with the same bridge: a Mac reading a Heltec V3
+# got "Corrupt data" at once, and a clean read at 230400 (seen 2026-12-07). So a step
+# that fails is tried again at the next speed, and the time it is given grows as the
+# speed drops.
+FLASH_BAUDS = (460800, 230400, 115200)
 # What esptool starts at before it changes speed; used to wake the board up.
 WAKE_BAUD = 115200
 BACKUP_TIMEOUT_S = 900
@@ -234,6 +238,11 @@ def backup_path(directory: Path, now: Optional[float] = None) -> Path:
     return directory / f"modem-{stamp}.bin"
 
 
+def _time_allowed(seconds: int, baud: int) -> int:
+    """The time a step gets at this speed: what it gets at full speed, stretched."""
+    return int(seconds * FLASH_BAUDS[0] / baud)
+
+
 def run_flash(
     radio,
     build: dict,
@@ -256,7 +265,12 @@ def run_flash(
         port = getattr(radio, "port", None)
         if not port:
             raise RuntimeError("The modem's serial port is unknown.")
-        base = tool + ["--chip", build["chip"], "--port", str(port), "--baud", str(FLASH_BAUD)]
+        # Speeds still to try, fastest first. One that failed is not used again: the
+        # write starts at the speed the backup was read at.
+        speeds = list(FLASH_BAUDS)
+
+        def esptool(baud: int) -> List[str]:
+            return tool + ["--chip", build["chip"], "--port", str(port), "--baud", str(baud)]
 
         state.note(f"Releasing {port}")
         radio.disconnect()
@@ -271,25 +285,46 @@ def run_flash(
             # The image holds the modem's private key: readable by the service only.
             os.close(os.open(backup_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
             state.note(f"Saving the whole board to {backup_file}")
-            code = runner(base + ["read_flash", "0", "ALL", str(backup_file)], BACKUP_TIMEOUT_S, state)
-            if code != 0 or backup_file.stat().st_size < build["offset"] + build["size"]:
-                try:
-                    backup_file.unlink()
-                except OSError:
-                    pass
-                backup_file = None
-                raise RuntimeError("The backup failed; nothing was written to the board.")
+            while True:
+                baud = speeds[0]
+                code = runner(
+                    esptool(baud) + ["read_flash", "0", "ALL", str(backup_file)],
+                    _time_allowed(BACKUP_TIMEOUT_S, baud),
+                    state,
+                )
+                if code == 0 and backup_file.stat().st_size >= build["offset"] + build["size"]:
+                    break
+                speeds.pop(0)
+                if not speeds:
+                    try:
+                        backup_file.unlink()
+                    except OSError:
+                        pass
+                    backup_file = None
+                    raise RuntimeError("The backup failed; nothing was written to the board.")
+                state.note(
+                    f"The board could not be read at {baud} baud; reading it again at {speeds[0]} "
+                    f"baud, which takes about {FLASH_BAUDS[0] // speeds[0]} times as long as usual."
+                )
             _prune_backups(backup_dir)
 
         state.step("flashing")
         state.note(f"Writing build {build['build']} for {build['board']}")
-        code = runner(
-            base + ["write_flash", hex(build["offset"]), str(build["path"])], WRITE_TIMEOUT_S, state
-        )
-        if code != 0:
-            raise RuntimeError(
-                f"esptool stopped with status {code}. The board may need to be flashed again."
+        while True:
+            baud = speeds[0]
+            code = runner(
+                esptool(baud) + ["write_flash", hex(build["offset"]), str(build["path"])],
+                _time_allowed(WRITE_TIMEOUT_S, baud),
+                state,
             )
+            if code == 0:
+                break
+            speeds.pop(0)
+            if not speeds:
+                raise RuntimeError(
+                    f"esptool stopped with status {code}. The board may need to be flashed again."
+                )
+            state.note(f"Writing at {baud} baud failed; writing again at {speeds[0]} baud.")
     except Exception as exc:  # noqa: BLE001 - reported to the operator
         error = str(exc) or type(exc).__name__
         # With what esptool last said, so that the cause is in the journal and not

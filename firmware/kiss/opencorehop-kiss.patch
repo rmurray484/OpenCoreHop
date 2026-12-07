@@ -1,5 +1,5 @@
 diff --git a/docs/kiss_modem_protocol.md b/docs/kiss_modem_protocol.md
-index 5075cf4c..c079d366 100644
+index 12a57105..66ad573b 100644
 --- a/docs/kiss_modem_protocol.md
 +++ b/docs/kiss_modem_protocol.md
 @@ -125,6 +125,9 @@ MeshCore-specific functionality uses the standard KISS SetHardware command. The
@@ -269,7 +269,7 @@ index 4d9cdbdb..62351f73 100644
    if (!_getRxBoostedGainCallback) {
      writeHardwareError(HW_ERR_UNSUPPORTED);
 diff --git a/examples/kiss_modem/KissModem.h b/examples/kiss_modem/KissModem.h
-index bee41634..18f8fc0a 100644
+index bee41634..f99aa39e 100644
 --- a/examples/kiss_modem/KissModem.h
 +++ b/examples/kiss_modem/KissModem.h
 @@ -69,6 +69,9 @@
@@ -298,7 +298,7 @@ index bee41634..18f8fc0a 100644
 +// Second byte of the GetVersion reply. Stock MeshCore always sends 0 there; a
 +// vendor build numbers its releases so a host can tell which build is running.
 +#ifndef KISS_VENDOR_BUILD
-+#define KISS_VENDOR_BUILD 3
++#define KISS_VENDOR_BUILD 4
 +#endif
  
  typedef void (*SetRadioCallback)(float freq, float bw, uint8_t sf, uint8_t cr);

@@ -42,6 +42,20 @@
       "sha256": "9906c0600e43522dc37be5ed5998ff0c0928b37d7ae99f009bf71d5f875f53d9",
       "changes": "Band sweep: the modem can step its receiver across a range of frequencies and report the level on each",
       "tested": "2026-12-01, Heltec V3 over CP2102: identity key kept; 902-928 MHz swept in 4.8 s, receiver back on its channel"
+    },
+    {
+      "board": "Heltec V3",
+      "environment": "Heltec_v3_kiss_modem",
+      "chip": "esp32s3",
+      "kiss_version": 2,
+      "build": 4,
+      "meshcore_commit": "a2921870",
+      "file": "builds/opencorehop-kiss-heltec-v3-b4.bin",
+      "offset": "0x10000",
+      "size": 588400,
+      "sha256": "f2d51ff0a5b450377d8d6e1c709e5a15970a923d8d6d5669f68398260bb0adc3",
+      "changes": "The same modem on MeshCore 1.19.0: nothing changed in the KISS modem or the radio code between the earlier base and that release",
+      "tested": "2026-12-07, Heltec V3 over CP2102: identity key kept; first answer 0.7 s after reset (5.7 s with stock 1.19.0); no 0 dBm noise floor in 150 s of polling (4 with stock); CAD and band sweep answer; a real packet received"
     }
   ]
 }

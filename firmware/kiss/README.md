@@ -9,13 +9,23 @@ It is MeshCore's own `examples/kiss_modem` with a small patch. MeshCore is MIT l
 
 ## What the patch changes
 
-Base: MeshCore `dev`, commit `ae283810` (KISS firmware version 2: adjustable AGC reset
-interval, external front-end controls, boosted RX gain).
+Base: MeshCore **1.19.0** (tag `companion-v1.19.0`, commit `a2921870`, 3 December 2026),
+whose KISS modem is firmware version 2: adjustable AGC reset interval, external front-end
+controls, boosted RX gain. Builds 1 to 3 were made on MeshCore `dev` at `ae283810`
+(22 November); MeshCore changed nothing in the KISS modem or in the radio code between
+that commit and 1.19.0, so the patch applies to both as it is.
+
+Stock MeshCore 1.19.0 still has the two defects that items 1 and 3 remove. Measured on a
+Heltec V3 on 7 December 2026: the first answer comes 5.7 s after a reset (0.7 s with this
+patch), and a host that polls the noise floor reads 0 dBm right after each AGC reset,
+every 32 s by default (never with this patch).
 
 1. **The noise floor is never reported as 0.** The firmware resets the receiver's AGC
-   every 30 s and cleared the noise floor while it gathered 64 new samples. After a few
-   hours on our board the 0 stayed for good. The modem now always answers with the last
-   complete average.
+   at a fixed interval (30 s when this patch was first made, 32 s by default in 1.19.0)
+   and clears the noise floor while it gathers 64 new samples. The 0 lasts well under a
+   tenth of a second, but a host that polls on a fixed period can fall in step with the
+   reset: on 24 November 2026 our node, polling every 30 s, read 0 dBm 116 times in a
+   row (58 minutes). The modem now always answers with the last complete average.
 2. **Noise floor diagnostics.** 20 bytes follow the 12 standard bytes of the GetStats
    reply (hosts that do not know them ignore them): AGC resets, completed averages,
    milliseconds since the last one, sample count, radio state, receiving flag, value
@@ -45,12 +55,14 @@ interval, external front-end controls, boosted RX gain).
    confirmation. On our bench it showed two steady levels at exact multiples of 12 MHz,
    which we take for the electronics next to the radio rather than transmitters.
 
+7. **On MeshCore 1.19.0** (build 4). The same changes, carried onto the 1.19.0 release.
+
 ## Build
 
 ```bash
 git clone https://github.com/meshcore-dev/MeshCore.git
 cd MeshCore
-git checkout ae283810
+git checkout companion-v1.19.0
 git apply /path/to/OpenCoreHop/firmware/kiss/opencorehop-kiss.patch
 pio run -e Heltec_v3_kiss_modem      # Heltec V3
 pio run -e heltec_v4_kiss_modem      # Heltec V4
@@ -79,6 +91,10 @@ esptool.py --chip esp32s3 --port /dev/ttyUSB0 --baud 460800 write_flash 0x10000 
 Stop the repeater service first, and keep a full backup of the board
 (`esptool.py read_flash 0 ALL backup.bin`) before the first flash. That backup holds the
 modem's private key: keep it to yourself.
+
+If esptool stops with "Corrupt data", lower `--baud`: on a Mac, a Heltec V3 that could not
+be read at 460800 was read without fault at 230400. The console's KISS Modem page does
+this by itself: a read or a write that fails is done again at 230400, then at 115200.
 
 ## Builds
 

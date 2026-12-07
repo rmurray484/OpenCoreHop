@@ -60,6 +60,31 @@ def _runner(codes=(0, 0), fill=None):
     return run
 
 
+def _speed(command):
+    return int(command[command.index("--baud") + 1])
+
+
+def _link(reads_from=460800, writes_from=460800, fill=None):
+    """A serial link that only holds some speeds: faster ones fail, as esptool reports it."""
+    calls, timeouts = [], []
+
+    def run(command, timeout, state):
+        calls.append(command)
+        timeouts.append(timeout)
+        if "read_flash" in command:
+            if _speed(command) > reads_from:
+                return 2
+            with open(command[-1], "wb") as handle:
+                handle.write(fill)
+            return 0
+        if "write_flash" in command:
+            return 2 if _speed(command) > writes_from else 0
+        return 0
+
+    run.calls, run.timeouts = calls, timeouts
+    return run
+
+
 def test_shipped_catalogue_matches_its_images():
     builds = kf.load_catalogue()
     assert builds, "the program ships at least one KISS build"
@@ -122,15 +147,18 @@ def test_flash_releases_port_backs_up_writes_and_reconnects(tmp_path):
 def test_failed_backup_writes_nothing_and_reconnects(tmp_path):
     build = _catalogue(tmp_path)[0]
     radio, state = _Radio(), kf.FlashState()
-    runner = _runner(codes=(2,))
+    runner = _runner(codes=(2, 2, 2))
     state.begin()
     kf.run_flash(radio, build, ["esptool"], state, backup_dir=tmp_path / "b", runner=runner, pause=lambda s: None)
     assert not any("write_flash" in call for call in runner.calls)
+    # Every speed was tried for the backup, fastest first, before giving up.
+    assert [_speed(call) for call in runner.calls[:3]] == [460800, 230400, 115200]
+    assert all("read_flash" in call for call in runner.calls[:3])
     # esptool leaves the board in its programming mode after an error: it is woken up,
     # by a command that writes nothing, before the service talks to it again.
-    assert len(runner.calls) == 2
-    assert runner.calls[1][-3:] == ["--after", "hard_reset", "read_mac"]
-    assert runner.calls[1][runner.calls[1].index("--baud") + 1] == "115200"
+    assert len(runner.calls) == 4
+    assert runner.calls[3][-3:] == ["--after", "hard_reset", "read_mac"]
+    assert _speed(runner.calls[3]) == 115200
     assert radio.events == ["disconnect", "connect"]
     assert "backup failed" in state.snapshot()["error"]
     assert list((tmp_path / "b").glob("*.bin")) == []
@@ -163,11 +191,114 @@ def test_write_failure_is_reported_and_link_restored(tmp_path):
     build = _catalogue(tmp_path)[0]
     radio, state = _Radio(), kf.FlashState()
     state.begin()
-    runner = _runner(codes=(1,))
+    runner = _runner(codes=(1, 1, 1))
     kf.run_flash(radio, build, ["esptool"], state, runner=runner, pause=lambda s: None)
     assert radio.events == ["disconnect", "connect"]
     assert "status 1" in state.snapshot()["error"]
+    assert [_speed(call) for call in runner.calls[:3]] == [460800, 230400, 115200]
+    assert all("write_flash" in call for call in runner.calls[:3])
+    assert len(runner.calls) == 4
     assert runner.calls[-1][-3:] == ["--after", "hard_reset", "read_mac"]
+
+
+def test_a_board_that_cannot_be_read_fast_is_saved_slower(tmp_path):
+    # Seen on a Mac with a Heltec V3: "Corrupt data" at 460800, a clean read at 230400.
+    # Without the slower try the only way through was to give up the backup.
+    build = _catalogue(tmp_path)[0]
+    radio, state = _Radio(), kf.FlashState()
+    runner = _link(reads_from=230400, fill=bytes(0x10000 + len(IMAGE)))
+    backups = tmp_path / "backups"
+    state.begin()
+    kf.run_flash(
+        radio,
+        build,
+        ["esptool"],
+        state,
+        backup_dir=backups,
+        read_build=lambda r: 1,
+        runner=runner,
+        pause=lambda s: None,
+    )
+    assert [("read_flash" in call, _speed(call)) for call in runner.calls] == [
+        (True, 460800),
+        (True, 230400),
+        (False, 230400),  # the write does not go back to a speed that just failed
+    ]
+    assert "write_flash" in runner.calls[2]
+    snap = state.snapshot()
+    assert snap["error"] is None
+    assert snap["last_result"]["running_build"] == 1
+    saved = list(backups.glob("modem-*.bin"))
+    assert len(saved) == 1 and saved[0].stat().st_size == 0x10000 + len(IMAGE)
+    assert stat.S_IMODE(saved[0].stat().st_mode) == 0o600
+    assert any(
+        "could not be read at 460800 baud" in line and "230400" in line for line in snap["log"]
+    )
+    # The operator is told how much longer the slower read is.
+    assert any("about 2 times as long as usual" in line for line in snap["log"])
+
+
+def test_a_write_that_fails_is_done_again_slower(tmp_path):
+    # A write that stops half way leaves the board without a program: the same thing a
+    # person would do next is done at once, rather than leaving the modem dead.
+    build = _catalogue(tmp_path)[0]
+    radio, state = _Radio(), kf.FlashState()
+    runner = _link(writes_from=115200)
+    state.begin()
+    kf.run_flash(
+        radio, build, ["esptool"], state, read_build=lambda r: 1, runner=runner, pause=lambda s: None
+    )
+    assert [_speed(call) for call in runner.calls] == [460800, 230400, 115200]
+    # No wake-up call at the end: the last write succeeded.
+    assert all("write_flash" in call for call in runner.calls)
+    snap = state.snapshot()
+    assert snap["error"] is None and snap["last_result"]["running_build"] == 1
+    assert sum("writing again at" in line for line in snap["log"]) == 2
+
+
+def test_a_slower_try_is_given_more_time(tmp_path):
+    build = _catalogue(tmp_path)[0]
+    radio, state = _Radio(), kf.FlashState()
+    runner = _link(reads_from=115200, fill=bytes(0x10000 + len(IMAGE)))
+    state.begin()
+    kf.run_flash(
+        radio,
+        build,
+        ["esptool"],
+        state,
+        backup_dir=tmp_path / "b",
+        read_build=lambda r: 1,
+        runner=runner,
+        pause=lambda s: None,
+    )
+    assert runner.timeouts == [
+        kf.BACKUP_TIMEOUT_S,
+        kf.BACKUP_TIMEOUT_S * 2,
+        kf.BACKUP_TIMEOUT_S * 4,
+        kf.WRITE_TIMEOUT_S * 4,
+    ]
+    assert state.snapshot()["error"] is None
+
+
+def test_full_speed_changes_nothing(tmp_path):
+    # Where 460800 holds, the commands and the time they get are what they always were.
+    build = _catalogue(tmp_path)[0]
+    radio, state = _Radio(), kf.FlashState()
+    runner = _link(fill=bytes(0x10000 + len(IMAGE)))
+    state.begin()
+    kf.run_flash(
+        radio,
+        build,
+        ["esptool"],
+        state,
+        backup_dir=tmp_path / "b",
+        read_build=lambda r: 1,
+        runner=runner,
+        pause=lambda s: None,
+    )
+    assert [_speed(call) for call in runner.calls] == [460800, 460800]
+    assert runner.timeouts == [kf.BACKUP_TIMEOUT_S, kf.WRITE_TIMEOUT_S]
+    assert not any("again" in line for line in state.snapshot()["log"])
 
 
 def test_a_successful_flash_needs_no_wake_up(tmp_path):
