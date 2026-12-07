@@ -118,17 +118,17 @@ NODE_COMMANDS = [
     "start ota",
     "clear stats",
     "region load x",
-    "neighbors",
     "neighbor.remove all",
-    "discover.neighbors",
     "discover.scopes",
     "tempradio 915 250 11 5 10",
     "log start",
-    "set repeat off",
+    "gps on",
     "set radio 915 250 11 5",
+    "set radio 915.0,250,11,5",
     "set freq 915",
     "set tx 2",
     "set af 9",
+    "set dutycycle 10",
     "set flood.max 1",
     "set path.hash.mode 2",
     "set loop.detect strict",
@@ -141,27 +141,53 @@ NODE_COMMANDS = [
     "set radio.fem.rxgain on",
     "set radio.fem.txgain on",
     "set radio.rxgain off",
-    "get af",
-    "get repeat",
     "get flood.max",
     "get rxdelay",
-    "get agc.reset.interval",
-    "get radio.fem.rxgain",
+    "get txdelay",
+    "get path.hash.mode",
+    "get loop.detect",
+    "get multi.acks",
 ]
 
 
-@pytest.mark.parametrize("command", NODE_COMMANDS)
-def test_a_room_refuses_what_belongs_to_the_node(command):
+# What a real room server answers for itself, and a hosted room answers the same
+# without touching the node: a room relays nothing and keeps no neighbours.
+ANSWERED_AS_A_REAL_ROOM = [
+    ("neighbors", "not supported"),
+    ("discover.neighbors", "Unknown command"),
+    ("get repeat", "> off"),
+    ("set repeat off", "OK - repeat is now OFF"),
+    ("set repeat on", "ERR - repeat now deprecated"),
+    ("set repeat maybe", "ERR - repeat now deprecated"),
+    ("powersaving", "off"),
+    ("sensor list", "no custom var"),
+    ("get bridge.type", "> none"),
+    ("set prv.key " + "5A" * 64, "Error: unsupported"),
+    # The radio it transmits with: read, as a real room reads its own; never written.
+    ("get af", "> 15.6667"),
+    ("get dutycycle", "> 6.0%"),
+    ("get int.thresh", "> 0"),
+    ("get radio.fem.rxgain", "??: radio.fem.rxgain"),
+    ("get radio.rxgain", "Error: unsupported"),
+    ("get agc.reset.interval", "Error: unsupported"),
+]
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [(command, REFUSED) for command in NODE_COMMANDS] + ANSWERED_AS_A_REAL_ROOM,
+)
+def test_a_room_never_touches_what_belongs_to_the_node(command, expected):
     cli, config, manager = _room_cli()
-    before = _node_part(config)
+    before = copy.deepcopy(config)
     with (
         patch("repeater.service_utils.restart_service") as restart,
         patch("repeater.service_utils.stop_http_server") as stop_http,
         patch("repeater.service_utils.start_http_server") as start_http,
     ):
         reply = cli.handle_command(b"k" * 32, command, is_admin=True)
-    assert reply == REFUSED, reply
-    assert _node_part(config) == before
+    assert reply == expected, reply
+    assert config == before  # the node, the other room, and this room too
     assert not restart.called and not stop_http.called and not start_http.called
     manager.save_to_file.assert_not_called()
     manager.live_update_daemon.assert_not_called()
@@ -200,6 +226,8 @@ def test_a_room_reads_its_own_settings_not_the_repeaters():
     assert ask("get advert.interval") == "> 0"
     assert ask("get flood.advert.interval") == "> 0"
     assert ask("get role") == "> room_server"
+    assert ask("get repeat") == "> off"  # a room relays nothing
+    assert ask("get public.key") == "Error: Identity not available"  # no identity in this bench
     # The radio is shared: a room reports it and cannot change it.
     assert ask("get radio") == "> 910.525,62.5,7,5"
     assert ask("get freq") == "> 910.525"
@@ -249,24 +277,56 @@ def test_a_room_writes_its_own_settings_only():
     [
         ("set lat 91", "Error: lat must be -90 to 90"),
         ("set lon -181", "Error: lon must be -180 to 180"),
-        ("set lat north", None),
-        ("set allow.read.only maybe", "Error: must be on or off"),
+        ("set lat north", "Error: lat must be -90 to 90"),
+        ("set lon 180.1", "Error: lon must be -180 to 180"),
         ("set advert.interval 30", "Error: interval range is 60-240 minutes"),
+        ("set advert.interval abc", "Error: interval range is 60-240 minutes"),
         ("set advert.interval 90", "Error: whole hours only on a hosted room (60, 120, 180, 240)"),
         ("set flood.advert.interval 2", "Error: interval range is 3-168 hours"),
-        ("set name", "Error: Missing value"),
-        ("set unknown.thing 1", "unknown config: unknown.thing"),
+        ("set flood.advert.interval abc", "Error: interval range is 3-168 hours"),
+        # As a real room: no value at all is an unknown setting, and comes back whole.
+        ("set name", "unknown config: name"),
+        ("set unknown.thing 1", "unknown config: unknown.thing 1"),
+        ("set name Room:A", "Error, bad chars"),
+        ("set name ", "Error: name cannot be empty"),
+        ("set name " + "x" * 32, "Error: name too long (max 31 bytes)"),
     ],
 )
 def test_a_bad_value_changes_nothing(command, reply):
     cli, config, manager = _room_cli()
     before = copy.deepcopy(config)
     answer = cli.handle_command(b"k" * 32, command, is_admin=True)
-    assert answer.startswith("Error") or answer.startswith("unknown config")
-    if reply is not None:
-        assert answer == reply
+    assert answer == reply
+    assert "could not convert" not in answer and "invalid literal" not in answer
     assert config == before
     manager.save_to_file.assert_not_called()
+
+
+def test_a_room_takes_firmwares_looser_forms():
+    """On when the value starts with "on"; an empty value clears the guest password."""
+    acl = MagicMock()
+    acl.max_clients = 50
+    cli, config, _ = _room_cli(acl=acl)
+    ask = lambda text: cli.handle_command(b"k" * 32, text, is_admin=True)  # noqa: E731
+    room = config["identities"]["room_servers"][0]["settings"]
+
+    assert ask("set allow.read.only maybe") == "OK"
+    assert room["allow_read_only"] is False
+    assert ask("set allow.read.only onx") == "OK"
+    assert room["allow_read_only"] is True
+
+    assert ask("set guest.password") == "unknown config: guest.password"
+    assert room["guest_password"] == "ROOM-A-GUEST"
+    assert ask("set guest.password ") == "OK"
+    assert room["guest_password"] == ""
+    assert ask("get guest.password") == "> "
+    # The room's logins are told: no guest password any more.
+    assert acl.update_settings.call_args.args == (50, "ROOM-A-ADMIN", None, True)
+
+    assert ask("set owner.info Somebody|Somewhere") == "OK"
+    assert ask("get owner.info") == "> Somebody|Somewhere"
+    assert ask("set owner.info ") == "OK"
+    assert ask("get owner.info") == "> "
 
 
 def test_a_failed_save_leaves_the_room_as_it_was():
@@ -333,6 +393,9 @@ def test_room_help_fits_one_packet_and_names_no_node_command():
         ("get guest.password", "> hunter2", ("get guest.password", "> ***")),
         ("set name Room", "OK", ("set name Room", "OK")),
         ("get name", "> Room", ("get name", "> Room")),
+        # What a room is told is not for the journal either.
+        ("room.post hunter2 is the word", "OK", ("room.post (19 chars)", "OK")),
+        ("set prv.key hunter2", "Error: unsupported", ("set prv.key ***", "Error: unsupported")),
     ],
 )
 def test_no_password_reaches_the_log(command, reply, logged):
@@ -458,3 +521,171 @@ async def test_over_the_air_a_room_admin_changes_the_room_and_nothing_else(tmp_p
     assert "TAKEN" not in journal and "ROOM-A-GUEST" not in journal
     assert "password ***" in journal
     assert "PIRATE" in journal  # a command that carries no secret is still traced
+
+
+# --------------------------------------------------------------------------
+# As a real room server answers: read off MeshCore's room server 1.18.0 on a
+# Heltec V3 (serial port) and checked in firmware's source.
+# --------------------------------------------------------------------------
+
+# (command sent over the air, what a real room server answers)
+LIKE_A_REAL_ROOM = [
+    ("get role", "> room_server"),
+    ("01|get role", "01|> room_server"),
+    ("get repeat", "> off"),
+    ("set repeat on", "ERR - repeat now deprecated"),
+    ("set repeat off", "OK - repeat is now OFF"),
+    ("room.post", "ERR empty message"),
+    ("room.post ", "ERR empty message"),
+    ("room.post The gate closes at nine", "OK"),
+    ("get acl", "??: acl"),
+    ("neighbors", "not supported"),
+    ("discover.neighbors x", "Unknown command"),
+    ("nonsense", "Unknown command"),
+    ("get nope", "??: nope"),
+    ("set nope 12", "unknown config: nope 12"),
+    ("set name", "unknown config: name"),
+    ("set name Room:x", "Error, bad chars"),
+    ("set name Room B", "OK"),
+    ("get name", "> Room B"),
+    ("set guest.password", "unknown config: guest.password"),
+    ("set guest.password ", "OK"),
+    ("get guest.password", "> "),
+    ("set allow.read.only onx", "OK"),
+    ("get allow.read.only", "> on"),
+    ("set owner.info a|b", "OK"),
+    ("get owner.info", "> a|b"),
+    ("set owner.info ", "OK"),
+    ("get owner.info", "> "),
+    ("set lat 48.5", "OK"),
+    ("get lat", "> 48.5"),
+    ("set advert.interval 30", "Error: interval range is 60-240 minutes"),
+    ("set flood.advert.interval 2", "Error: interval range is 3-168 hours"),
+    ("get bridge.type", "> none"),
+    ("get bootloader.ver", "Error: unsupported"),
+    ("get pwrmgt.support", "> unsupported"),
+    ("powersaving", "off"),
+    ("sensor list", "no custom var"),
+    ("sensor get x", "null"),
+    ("setperm abc", "Err - bad params"),
+]
+
+
+@pytest.mark.asyncio
+async def test_over_the_air_a_hosted_room_answers_as_a_real_room_server(tmp_path, monkeypatch):
+    room, admin = _distinct(2)
+    config = _config()
+    room_entry = config["identities"]["room_servers"][0]
+    before = _node_part(config)
+    manager = _manager()
+    db = SQLiteHandler(tmp_path)
+    injector = AsyncMock(return_value=True)
+
+    replies = []
+    build = PacketBuilder.create_datagram
+
+    def recording(*args, **kwargs):
+        # Reply plaintext: 4 bytes of timestamp, 1 of flags, then the text.
+        replies.append(kwargs["plaintext"][5:].decode("utf-8"))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(PacketBuilder, "create_datagram", staticmethod(recording))
+    real_sleep = asyncio.sleep
+
+    async def no_wait(_seconds):  # a reply leaves 600 ms after its command; not here
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", no_wait)
+
+    login = LoginHelper(identity_manager=MagicMock(), packet_injector=injector, sqlite_handler=db)
+    login.register_identity("room-a", room, identity_type="room_server", config=room_entry)
+    acl = login.acls[room.get_public_key()[0]]
+    stamp = int(time.time())
+    ok, _ = _login(acl, room_entry, room, admin, "ROOM-A-ADMIN", stamp)
+    assert ok
+
+    text = TextHelper(
+        identity_manager=MagicMock(),
+        packet_injector=injector,
+        acl_dict=login.acls,
+        config_path=str(tmp_path / "config.yaml"),
+        config=config,
+        config_manager=manager,
+        sqlite_handler=db,
+    )
+    text.register_identity("room-a", room, identity_type="room_server", radio_config=room_entry)
+    served = text.room_servers[room.get_public_key()[0]]
+
+    async def ask(command):
+        nonlocal stamp
+        stamp += 1
+        seen = len(replies)
+        packet, _crc = PacketBuilder.create_text_message(
+            _Dest(room.get_public_key()),
+            admin,
+            command,
+            0,
+            "direct",
+            None,
+            TXT_TYPE_CLI_DATA,
+            stamp,
+        )
+        await text.process_text_packet(packet)
+        assert len(replies) == seen + 1, f"no reply to {command!r}"
+        return replies[-1]
+
+    for command, real_reply in LIKE_A_REAL_ROOM:
+        assert await ask(command) == real_reply, command
+    # Capitals, as firmware's toHex.
+    assert await ask("get public.key") == "> " + room.get_public_key().hex().upper()
+
+    # room.post: one post, in the room's own name, for everyone in the room.
+    posts = db.get_room_messages(f"0x{room.get_public_key()[0]:02X}", limit=10, offset=0)
+    assert [post["message_text"] for post in posts] == ["The gate closes at nine"]
+    assert posts[0]["author_pubkey"] == room.get_public_key().hex()
+    assert served.num_posted == 1
+
+    # The room changed as asked; the node and the other room did not move.
+    settings = room_entry["settings"]
+    assert settings["node_name"] == "Room B" and settings["guest_password"] == ""
+    assert settings["allow_read_only"] is True and settings["latitude"] == 48.5
+    assert _node_part(config) == before
+    manager.live_update_daemon.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_rooms_adverts_flood_or_stay_with_direct_neighbours(tmp_path):
+    from repeater.handler_helpers.room_server import RoomServer
+
+    room = LocalIdentity()
+    config = _config()
+    sent = []
+
+    async def injector(packet, **kwargs):
+        sent.append(packet)
+        return True
+
+    server = RoomServer(
+        room.get_public_key()[0],
+        "room-a",
+        room,
+        SQLiteHandler(tmp_path),
+        injector,
+        MagicMock(),
+        config_path=str(tmp_path / "config.yaml"),
+        config=config,
+        config_manager=_manager(),
+    )
+    real_sleep = asyncio.sleep
+    with patch("asyncio.sleep", new=AsyncMock()):
+        reply_zero = await asyncio.to_thread(
+            server.cli.handle_command, b"k" * 32, "advert.zerohop", True
+        )
+        reply_flood = await asyncio.to_thread(server.cli.handle_command, b"k" * 32, "advert", True)
+        for _ in range(100):
+            if len(sent) == 2:
+                break
+            await real_sleep(0.01)
+
+    assert reply_zero == "OK - zerohop advert sent" and reply_flood == "OK - Advert sent"
+    assert sorted(packet.is_route_flood() for packet in sent) == [False, True]

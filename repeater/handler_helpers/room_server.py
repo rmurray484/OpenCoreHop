@@ -131,8 +131,8 @@ class RoomServer:
         self.acl = acl
 
         # Create send_advert callback for this room server
-        async def send_room_advert():
-            """Send advertisement for this specific room server."""
+        async def send_room_advert(kind: str = "flood"):
+            """Send this room's advert: flooded, or ("direct") to direct neighbours only."""
             if not packet_injector or not local_identity:
                 logger.error(
                     f"Room '{room_name}': Cannot send advert - missing injector or identity"
@@ -174,7 +174,7 @@ class RoomServer:
                     feature1=0,
                     feature2=0,
                     flags=flags,
-                    route_type="flood",
+                    route_type="direct" if kind == "direct" else "flood",
                 )
 
                 # Send via packet injector
@@ -184,13 +184,23 @@ class RoomServer:
                     return False
 
                 logger.info(
-                    f"Room '{room_name}': Sent flood advert '{node_name}' at ({latitude:.6f}, {longitude:.6f})"
+                    f"Room '{room_name}': Sent {'zero-hop' if kind == 'direct' else 'flood'} "
+                    f"advert '{node_name}' at ({latitude:.6f}, {longitude:.6f})"
                 )
                 return True
 
             except Exception as e:
                 logger.error(f"Room '{room_name}': Failed to send advert: {e}", exc_info=True)
                 return False
+
+        async def post_as_room(text: str) -> bool:
+            """``room.post``: a post in the room's own name, as firmware's addSystemPost."""
+            return await self.add_post(
+                client_pubkey=local_identity.get_public_key(),
+                message_text=text,
+                sender_timestamp=int(time.time()),
+                allow_server_author=True,
+            )
 
         # Initialize CLI handler for room server commands
         self.cli = None
@@ -209,6 +219,7 @@ class RoomServer:
                 acl=acl,
                 # Its console answers for this room's own settings only.
                 identity_name=room_name,
+                post_callback=post_as_room,
             )
             logger.info(f"Room '{room_name}': Initialized CLI handler with identity and storage")
 

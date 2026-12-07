@@ -26,6 +26,7 @@ class MeshCLI:
         storage_handler=None,
         acl=None,
         identity_name: Optional[str] = None,
+        post_callback: Optional[Callable] = None,
     ):
 
         self.config_path = Path(config_path)
@@ -40,6 +41,8 @@ class MeshCLI:
         self.storage_handler = storage_handler
         # This identity's ACL, for setperm and get acl.
         self.acl = acl
+        # A room's own way to post in its own name (``room.post``).
+        self.post_callback = post_callback
 
         # Store event loop reference for thread-safe scheduling
         import asyncio
@@ -252,7 +255,7 @@ class MeshCLI:
             return self._cmd_password(command)
         elif command == "clear stats":
             return self._cmd_clear_stats()
-        elif command == "ver":
+        elif command.startswith("ver"):
             return self._cmd_version()
 
         # ACL commands. Firmware handles these before the common CLI, and
@@ -336,19 +339,15 @@ class MeshCLI:
         "start ota",
         "clear stats",
         "region",
-        "neighbors",
         "neighbor.remove",
-        "discover.",
+        "discover.scopes",
         "tempradio ",
-        "sensor ",
         "gps",
         "log ",
         "stats-",
     )
     _NODE_ONLY_PARAMS = frozenset(
         {
-            "af",
-            "dutycycle",
             "repeat",
             "flood.max",
             "path.hash.mode",
@@ -357,6 +356,17 @@ class MeshCLI:
             "txdelay",
             "direct.txdelay",
             "multi.acks",
+        }
+    )
+    # The radio a room transmits with: read from the shared radio, as a real
+    # room server reads its own, and never written from a room.
+    _ROOM_RADIO_PARAMS = frozenset(
+        {
+            "radio",
+            "freq",
+            "tx",
+            "af",
+            "dutycycle",
             "int.thresh",
             "agc.reset.interval",
             "radio.fem.rxgain",
@@ -364,11 +374,9 @@ class MeshCLI:
             "radio.rxgain",
         }
     )
-    # Read from the shared radio, never written from a room.
-    _ROOM_RADIO_PARAMS = frozenset({"radio", "freq", "tx"})
 
     _ROOM_AIR_HELP = (
-        "get <p>, set <p> <v>, password <new>, advert, clock, ver, setperm. "
+        "get <p>, set <p> <v>, password <pw>, room.post <text>, advert, ver, setperm. "
         "p: name lat lon guest.password allow.read.only owner.info "
         "(flood.)advert.interval"
     )
@@ -442,26 +450,36 @@ class MeshCLI:
         """One command sent to a hosted room: its own settings, or a refusal."""
         if command == "help" or command.startswith("help "):
             return self._room_help(local=local)
+        if command == "advert.zerohop" or command.startswith("advert.zerohop "):
+            return self._cmd_advert(zero_hop=True)
         if command == "advert":
             return self._cmd_advert()
         if command.startswith("clock"):
             return self._cmd_clock(command)
         if command.startswith("time "):
             return self._cmd_time(command)
-        if command == "ver":
+        if command.startswith("ver"):
             return self._cmd_version()
         if command.startswith("setperm "):
             return self._cmd_setperm(command)
         if command == "get acl":
-            if not local:
-                return "Error: Use 'get acl' via serial console only"
-            return self._cmd_get_acl()
+            # Listed on firmware's serial port only; over the mesh it is no setting.
+            return self._cmd_get_acl() if local else "??: acl"
+        if command.startswith("room.post"):
+            return self._room_post(command[len("room.post") :])
         if command.startswith("password "):
             return self._room_password(command)
         if command.startswith("get "):
             return self._room_get(command[4:])
         if command.startswith("set "):
             return self._room_set(command[4:])
+        # What firmware's room server answers for what a room does not have.
+        if command.startswith("neighbors"):
+            return "not supported"
+        if command.startswith("powersaving"):
+            return self._cmd_powersaving(command)
+        if command.startswith("sensor "):
+            return self._cmd_sensor(command)
         if command.startswith(self._NODE_ONLY_COMMANDS):
             logger.warning(
                 "Room '%s': refused a command that belongs to the node: %s",
@@ -479,10 +497,12 @@ class MeshCLI:
             "A hosted room answers for its own settings only.\n"
             "  get|set name, lat, lon, guest.password, allow.read.only, owner.info,\n"
             "          advert.interval (minutes, whole hours), flood.advert.interval (hours)\n"
-            "  get radio, freq, tx, public.key, role   (read only)\n"
+            "  get radio, freq, tx, af, dutycycle, radio.rxgain   (the shared radio: read only)\n"
+            "  get public.key, role, repeat\n"
             "  password <new>     Change this room's admin password\n"
             "  setperm <key> <n>  Grant or remove access to this room\n"
-            "  advert, clock, ver\n"
+            "  room.post <text>   Post in the room's own name, to everyone in it\n"
+            "  advert, advert.zerohop, clock, ver\n"
             "The radio, the relay and the service belong to the node: use its console."
         )
 
@@ -502,8 +522,13 @@ class MeshCLI:
         param = param.strip()
         if param in ("public.key", "role") or param in self._ROOM_RADIO_PARAMS:
             return self._cmd_get(param)
+        if param == "repeat":
+            # A room relays nothing, hosted or not: firmware's room server says the same.
+            return "> off"
         if param in self._NODE_ONLY_PARAMS:
             return self.HOSTED_ROOM_REFUSAL
+        if param in self._NO_HARDWARE_GET:
+            return self._NO_HARDWARE_GET[param]
         settings = self._room_settings()
         if settings is None:
             return "Error: room settings unavailable"
@@ -511,15 +536,17 @@ class MeshCLI:
             name = settings.get("node_name") or settings.get("room_name") or self.identity_name
             return f"> {name}"
         if param == "lat":
-            return f"> {settings.get('latitude', 0.0)}"
+            return f"> {self._decimal(settings.get('latitude', 0.0))}"
         if param == "lon":
-            return f"> {settings.get('longitude', 0.0)}"
+            return f"> {self._decimal(settings.get('longitude', 0.0))}"
         if param == "guest.password":
             return f"> {settings.get('guest_password') or ''}"
         if param == "allow.read.only":
             return f"> {'on' if settings.get('allow_read_only', True) else 'off'}"
         if param == "owner.info":
-            return f"> {settings.get('owner_info', '')}"
+            # Stored with line breaks; firmware gives the "|" back.
+            owner_info = str(settings.get("owner_info", "") or "")
+            return f"> {owner_info.replace(chr(13), '').replace(chr(10), '|')}"
         if param == "advert.interval":
             return f"> {self._room_hours(settings, 'direct_advert_interval_hours') * 60}"
         if param == "flood.advert.interval":
@@ -534,59 +561,88 @@ class MeshCLI:
             return 0
 
     def _room_set(self, param: str) -> str:
-        parts = param.split(None, 1)
-        if len(parts) < 2:
-            return "Error: Missing value"
-        key, value = parts[0], parts[1]
+        key, separator, value = param.partition(" ")
+        value = value.strip()
+        if not separator:
+            # "set name": no value at all, a setting firmware does not know.
+            return self._unknown_config(param)
+        if key == "repeat":
+            # Firmware's room server no longer takes "set repeat on". Off is
+            # what a room is: nothing to change.
+            if value.lower().startswith("off"):
+                return "OK - repeat is now OFF"
+            return "ERR - repeat now deprecated"
         if key in self._NODE_ONLY_PARAMS or key in self._ROOM_RADIO_PARAMS:
             logger.warning(
                 "Room '%s': refused 'set %s', a setting of the node", self.identity_name, key
             )
             return self.HOSTED_ROOM_REFUSAL
+        if key in ("prv.key", "adc.multiplier"):
+            # As on the node's console: the value is not echoed.
+            return "Error: unsupported"
         settings = self._room_settings()
         if settings is None:
             return "Error: room settings unavailable"
-        try:
-            if key == "name":
-                name = value.strip()
-                if not name:
-                    return "Error: Missing value"
-                target, stored = "node_name", name
-            elif key == "lat":
-                target, stored = "latitude", float(value)
-                if not -90.0 <= stored <= 90.0:
-                    return "Error: lat must be -90 to 90"
-            elif key == "lon":
-                target, stored = "longitude", float(value)
-                if not -180.0 <= stored <= 180.0:
-                    return "Error: lon must be -180 to 180"
-            elif key == "guest.password":
-                target, stored = "guest_password", value
-            elif key == "allow.read.only":
-                if value.lower() not in ("on", "off"):
-                    return "Error: must be on or off"
-                target, stored = "allow_read_only", value.lower() == "on"
-            elif key == "owner.info":
-                target, stored = "owner_info", value.replace("|", "\n")
-            elif key == "advert.interval":
-                mins = int(value)
-                if mins != 0 and (mins < 60 or mins > 240):
-                    return "Error: interval range is 60-240 minutes"
-                if mins % 60:
-                    return "Error: whole hours only on a hosted room (60, 120, 180, 240)"
-                target, stored = "direct_advert_interval_hours", mins // 60
-            elif key == "flood.advert.interval":
-                hours = int(value)
-                if hours != 0 and (hours < 3 or hours > 168):
-                    return "Error: interval range is 3-168 hours"
-                target, stored = "flood_advert_interval_hours", hours
-            else:
-                return f"unknown config: {key}"
-        except ValueError as e:
-            return f"Error: invalid value - {e}"
+        if key == "name":
+            problem = self._name_problem(value)
+            if problem:
+                return problem
+            target, stored = "node_name", value
+        elif key in ("lat", "lon"):
+            limit = 90.0 if key == "lat" else 180.0
+            number = self._number(value)
+            if number is None or not -limit <= number <= limit:
+                return f"Error: {key} must be -{limit:g} to {limit:g}"
+            target, stored = ("latitude" if key == "lat" else "longitude"), number
+        elif key == "guest.password":
+            # An empty value clears it, as firmware.
+            target, stored = "guest_password", value
+        elif key == "allow.read.only":
+            # Firmware: on when the value starts with "on", off for anything else.
+            target, stored = "allow_read_only", value.lower().startswith("on")
+        elif key == "owner.info":
+            # "|" stands for a line break; an empty value clears the text.
+            target, stored = "owner_info", value.replace("|", "\n")[: self.OWNER_INFO_MAX_CHARS]
+        elif key == "advert.interval":
+            mins = self._whole(value)
+            if mins is None or mins < 0 or 0 < mins < 60 or mins > 240:
+                return "Error: interval range is 60-240 minutes"
+            if mins % 60:
+                return "Error: whole hours only on a hosted room (60, 120, 180, 240)"
+            target, stored = "direct_advert_interval_hours", mins // 60
+        elif key == "flood.advert.interval":
+            hours = self._whole(value)
+            if hours is None or hours < 0 or 0 < hours < 3 or hours > 168:
+                return "Error: interval range is 3-168 hours"
+            target, stored = "flood_advert_interval_hours", hours
+        else:
+            return self._unknown_config(param)
         if not self._room_write(settings, target, stored):
             return "Error: Failed to save config"
         return "OK"
+
+    def _room_post(self, text: str) -> str:
+        """``room.post <text>``: a post in the room's own name, pushed to everyone in it.
+
+        Firmware's room server has it (addSystemPost): an administrator's way to
+        tell the whole room something without being one of its members.
+        """
+        text = text.strip()
+        if not text:
+            return "ERR empty message"
+        loop = self._event_loop
+        if not callable(self.post_callback) or loop is None or not loop.is_running():
+            return "Error: posting not available"
+        import asyncio
+
+        try:
+            stored = asyncio.run_coroutine_threadsafe(self.post_callback(text), loop).result(
+                timeout=5
+            )
+        except Exception as e:
+            logger.error(f"Room '{self.identity_name}': room.post failed: {e}")
+            return "Error: post not stored"
+        return "OK" if stored else "Error: post not stored"
 
     # ==================== What may be written to a log ====================
 
@@ -619,6 +675,9 @@ class MeshCLI:
         elif re.match(r"set\s+prv\.key\b", lowered):
             # Firmware takes a new private key this way; someone will try it here.
             body = "set prv.key ***"
+        elif lowered.startswith("room.post"):
+            # What people are told in a room is not for the journal.
+            body = f"room.post ({len(body[len('room.post') :].strip())} chars)"
         elif re.match(r"get\s+guest\.password\s*$", lowered):
             if answer.startswith(">"):
                 answer = "> ***"
@@ -754,7 +813,7 @@ class MeshCLI:
                 "  set allow.read.only on|off  Read-only access\n"
                 "  set advert.interval <min>   60-240 minutes\n"
                 "  set flood.advert.interval <hr>  3-168 hours\n"
-                "  set flood.max <hops>   Max flood hops, 1-64 (to relay no flood: set repeat off)\n"
+                "  set flood.max <hops>   Max flood hops, 1-64 (relay no flood: set repeat off)\n"
                 "  set path.hash.mode <0-2>  Path hash mode (0=1B,1=2B,2=3B)\n"
                 "  set loop.detect <off|minimal|moderate|strict>  Flood loop detection\n"
                 "  set rxdelay <val>      RX delay base (0-20)\n"
@@ -994,6 +1053,17 @@ class MeshCLI:
         whole, decimals = divmod(abs(thousandths), 1000)
         sign = "-" if thousandths < 0 else ""
         return f"{sign}{whole}.{decimals:03d}".rstrip("0").rstrip(".")
+
+    @classmethod
+    def _name_problem(cls, name: str) -> Optional[str]:
+        """Why this name cannot be a node's or a room's, or None."""
+        if not name:
+            return "Error: name cannot be empty"
+        if any(ch in cls._NAME_FORBIDDEN for ch in name):
+            return "Error, bad chars"
+        if len(name.encode("utf-8")) > cls.NAME_MAX_BYTES:
+            return f"Error: name too long (max {cls.NAME_MAX_BYTES} bytes)"
+        return None
 
     @classmethod
     def _unknown_config(cls, text: str) -> str:
@@ -1237,12 +1307,9 @@ class MeshCLI:
                 return f"OK - {self._duty_cycle_percent():.1f}%"
 
             elif key == "name":
-                if not value:
-                    return "Error: name cannot be empty"
-                if any(ch in self._NAME_FORBIDDEN for ch in value):
-                    return "Error, bad chars"
-                if len(value.encode("utf-8")) > self.NAME_MAX_BYTES:
-                    return f"Error: name too long (max {self.NAME_MAX_BYTES} bytes)"
+                problem = self._name_problem(value)
+                if problem:
+                    return problem
                 self._set_node_name(value)
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
