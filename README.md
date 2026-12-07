@@ -1,31 +1,111 @@
 # OpenCoreHop
 
-**A MeshCore repeater for Raspberry Pi-class hardware, with a web console.** OpenCoreHop is an independent build based on
-[openHop Repeater](https://github.com/openhop-dev/openhop_repeater) (MIT). It keeps the openHop engine and adds our own fixes
-and, step by step, our own tools.
+**A MeshCore node for a Raspberry Pi-class computer, with a web console.** A small LoRa board on USB (a MeshCore KISS
+modem) is the radio. OpenCoreHop runs on the computer beside it and is, on that one radio, a repeater, as many room servers
+and companions as you need, and an MQTT observer. Each of them behaves on the air as a real MeshCore device would.
 
-*Un répéteur MeshCore pour Raspberry Pi, avec une console web. OpenCoreHop est une version indépendante, basée sur openHop
-Repeater. Elle est née dans la région YYY (Bas-Saint-Laurent et Gaspésie, Québec) pour un répéteur de terrain alimenté par
-batterie. Les signalements de bogues sont bienvenus, en français ou en anglais.*
+OpenCoreHop started from [openHop Repeater](https://github.com/openhop-dev/openhop_repeater) (MIT) and still uses its radio
+engine, `openhop_core`. It has become a tool of its own: it is developed and tested separately, and it no longer behaves as
+openHop does in the ways described on this page.
+
+*Un node MeshCore pour Raspberry Pi, avec une console web : un répéteur, des salons, des compagnons et un observateur MQTT sur
+une seule radio. Parti d'openHop Repeater, OpenCoreHop est devenu un outil à part. Il est né dans la région YYY
+(Bas-Saint-Laurent et Gaspésie, Québec) pour un répéteur de terrain alimenté par batterie. Les signalements de bogues sont
+bienvenus, en français ou en anglais.*
 
 ## Why this tool
 
-MeshCore now has a **KISS modem** firmware: a small LoRa board on USB becomes the radio of a Linux machine. openHop is the
-one real tool we found that can drive it, with a repeater, companions, rooms and an MQTT observer on a single radio. That is
-the first reason we chose it, and the setup OpenCoreHop is tested on every day.
+MeshCore has a **KISS modem** firmware: a small LoRa board on USB becomes the radio of a Linux machine. The identity of the
+node is then in the program, not in the board: a board that fails is replaced, and the node is still the same node. openHop
+is the one real tool we found that can drive such a modem, with a repeater, companions, rooms and an MQTT observer on a
+single radio. That is why we started from it, and it is the setup OpenCoreHop is tested on every day.
+
+We went our own way for a node that lives in the field: it must start and keep working without Internet, say only what it
+measured, behave as the MeshCore devices around it expect, and be safe to leave on a hill with passwords that people
+type over the radio.
+
+## What it does
+
+**Devices that behave like real ones**
+
+- The repeater, each room server and each companion the node hosts answer as MeshCore firmware 1.18.0 does: the same replies
+  to console commands, the same requests answered or left unanswered, the same refusals. They are compared, command by
+  command, with a real board running the official firmware (see *How it is tested*).
+- Each hosted device is a device of its own. A room has its own console, which reads and changes that room only, its own
+  passwords, its own access list and its own setting for guests. Guests are let in only when you say so.
+- A MeshCore repeater or room server plugged into a USB port can be imported: it runs here from then on with the same
+  identity, so nobody has to add it again.
+
+**Who gets in, and a record of it**
+
+- A limit on login attempts by radio, for the repeater and for each room, counted apart. A key that gives 5 wrong passwords
+  in 10 minutes is ignored for 15; when wrong passwords come from many keys, the device examines one password every
+  20 seconds. Asking in without a password never counts, and a key that already holds admin rights is never locked out.
+- An access log per device: who logged in, who was refused and why, who was blocked, and every console command the device
+  was sent, by radio or from the web console, with who sent it and how it arrived.
+- From the console: each device's access list, lifting a block, banning a key.
+- A node still on the published default admin password refuses admin logins by radio. The console is served over HTTPS out
+  of the box, and the configuration file, which holds keys and passwords, is closed to other accounts.
+
+**A console that says what happened**
+
+- The dashboard counts what the radio heard, apart from what the node sends itself: packets received, relayed, sent by the
+  node, and refused by one of its rules. A packet that was for the node, or had no hop left, is not a loss.
+- True values where something was measured, and nothing passed off as a measurement where it was not: what the node
+  sends itself carries no signal level, and a 0 dBm noise floor reading is treated as no reading.
+- A transmit power the radio chip would refuse is refused, not stored and shown as if it were applied.
+
+**Made for a field kit**
+
+- A KISS Modem page shows the board in service and flashes it with a build shipped in the program: no Internet needed.
+- The node starts and runs without Internet: it waits for the clock, keeps MQTT packets while a broker is unreachable,
+  serves the map tiles you put on it, and its console loads nothing from the Internet (fonts, map markers and the API
+  documentation ship with it).
+- Program and operating system updates from the console. The whole node (configuration, identities, rooms, companions,
+  messages, history) is exported from the console to one encrypted file, and restored from it on the command line.
+- Writes to the SD card are batched to spare it.
+
+**Messages and map**
+
+- A Communications page reads and sends MeshCore messages from the console, as one of the node's companions: channels,
+  direct messages and room posts.
+- Map tiles served by the node itself, for a map that works with no Internet, and a radar of the direct neighbours.
+
+## How it is tested
+
+- A real board with the official MeshCore firmware (Heltec V3; repeater, room server and companion 1.18.0) is asked the
+  same commands as the devices OpenCoreHop hosts. Each difference is either removed or kept on purpose: a hosted room
+  shares the node's radio and cannot change it, and a blank guest password means "no guests", not "open to all".
+  MeshCore 1.19.0 came out on 3 December 2026; the same comparison with it is next.
+- The whole test suite, about 4,000 tests, runs on the Raspberry Pi the node lives on. A version is published only when
+  that run has no failure.
+- Each published version is installed from scratch, then upgraded, in a throw-away container.
+- What changes on screen is looked at in a browser, on a real installation, before it is published.
 
 ## Where this is going
 
 One tool that does three things, each of which can be turned on or off:
 
-1. **Manage** the repeater (what openHop does today, with our fixes).
-2. **Map**: nodes, neighbours and contacts on an offline-capable map.
-3. **Communicate**: MeshCore messages, channels and rooms from the same screen.
+1. **Manage** the node: repeater, rooms, companions, who gets in (here today).
+2. **Map**: nodes, neighbours and contacts on an offline-capable map (begun).
+3. **Communicate**: MeshCore messages, channels and rooms from the same screen (begun).
 
-Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Extra tools are optional.
+Next on our list: accounts for the web console, with roles and the devices each one may touch.
 
-## What is different from openHop today
+## Status
 
+Early, and moving fast: several versions a week. One node is in daily service, ours (Raspberry Pi 3 Model B with a Heltec V4
+as KISS modem). Other hardware is expected to behave as it does with openHop, but we have not tested it. The version number
+(`1.1.5.devNNN`) counts our changes since openHop 1.1.4; it does not mean "a test build of openHop 1.1.5".
+
+## What is different from openHop, in detail
+
+- The repeater's console answers as a real MeshCore repeater does (firmware 1.18.0): the texts and number formats of its replies, what it refuses and how, commands taken on the serial console only. A hosted room's console answers as a real room server does (`room.post`, `get repeat`, the advert commands), and a hosted companion as a real companion (unknown custom variables refused, a logout that transmits nothing).
+- A hosted room's console reads and changes that room's own settings. It reads the radio it shares with the node without being able to change it, and answers `Error: not available on a hosted room` to what belongs to the node.
+- A room answers the requests a real room server knows (status, telemetry, access list) and no other. The node never lists itself among its own neighbours.
+- A new room lets no guest in until you say so, as the repeater does. A blank guest password means "no guests".
+- A limit on login attempts by radio and an access log, per hosted device (see *What it does*); settings under `repeater.security.login_guard`.
+- The dashboard counts what the radio heard, apart from what the node sends itself; the Packet Types chart counts every packet type; RF Health lists as causes of loss the reasons the count names.
 - Periodic adverts keep their cadence across restarts (a daemon restarted more often than the advert interval never advertised).
 - The service waits for the system clock at start, 30 s at most, so a repeater with no Internet still starts.
 - MQTT packets are kept while a broker is unreachable and sent on reconnect.
@@ -64,11 +144,6 @@ Nothing is forced on you: installed as is, OpenCoreHop behaves like openHop. Ext
 - Periodic statistics (network usage, noise floor) are written to the database in batches instead of every few seconds, to spare SD cards; `storage.write_batch_seconds` sets the pace, 0 restores a write per sample.
 - Upgrades build on disk, not in `/tmp` (a RAM disk on a small Pi).
 - No donation links. We do not ask for coffee.
-
-## Status
-
-Early. It runs every day on our own field kit (Raspberry Pi Zero 2 W with a Heltec LoRa board as a KISS modem). Other
-hardware is expected to behave as it does with openHop, but we have not tested it.
 
 ## Install
 
