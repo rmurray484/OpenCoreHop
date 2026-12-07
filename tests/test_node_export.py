@@ -36,14 +36,21 @@ def _node(tmp_path, name="a"):
 def test_a_round_trip_brings_everything_back(tmp_path):
     config, storage = _node(tmp_path, "a")
     sealed = ne.export_node(config, storage, PASSPHRASE, "Essai", "1.2.3")
-    other_config, other_storage = str(tmp_path / "b" / "etc" / "config.yaml"), str(tmp_path / "b" / "var")
+    other_config, other_storage = (
+        str(tmp_path / "b" / "etc" / "config.yaml"),
+        str(tmp_path / "b" / "var"),
+    )
     done = ne.restore_node(sealed, PASSPHRASE, other_config, other_storage)
     assert done["node_name"] == "Essai" and done["set_aside_in"] is None
     assert open(other_config).read() == open(config).read()
     assert open(os.path.join(os.path.dirname(other_config), "ntp-servers")).read() == "192.0.2.1\n"
     key = os.path.join(other_storage, ".config", "openhop_repeater", "identity.key")
     assert open(key, "rb").read() == b"cle-privee" and stat.S_IMODE(os.stat(key).st_mode) == 0o600
-    rows = sqlite3.connect(os.path.join(other_storage, "repeater.db")).execute("select texte from messages").fetchall()
+    rows = (
+        sqlite3.connect(os.path.join(other_storage, "repeater.db"))
+        .execute("select texte from messages")
+        .fetchall()
+    )
     assert rows == [("un",), ("deux",)]
     assert not os.path.exists(os.path.join(other_storage, "tiles"))  # downloaded again, not carried
     assert stat.S_IMODE(os.stat(other_config).st_mode) == 0o640
@@ -116,7 +123,21 @@ def test_the_command_line_exports_inspects_and_restores(tmp_path, capsys):
     assert ne.main(["inspect", out, "--passphrase-file", str(secret)]) == 0
     assert "storage/repeater.db" in capsys.readouterr().out
     target = tmp_path / "neuf"
-    assert ne.main(["restore", out, "--config", str(target / "config.yaml"), "--storage-dir", str(target / "var"), "--passphrase-file", str(secret)]) == 0
+    assert (
+        ne.main(
+            [
+                "restore",
+                out,
+                "--config",
+                str(target / "config.yaml"),
+                "--storage-dir",
+                str(target / "var"),
+                "--passphrase-file",
+                str(secret),
+            ]
+        )
+        == 0
+    )
     assert (target / "var" / "repeater.db").exists()
     wrong = tmp_path / "mauvaise"
     wrong.write_text("pas la bonne phrase\n")
@@ -172,12 +193,19 @@ def test_two_padlocks_of_one_passphrase_differ_and_both_work(tmp_path):
     first, second = ne.make_padlock(PASSPHRASE), ne.make_padlock(PASSPHRASE)
     assert first != second
     for padlock in (first, second):
-        assert ne.describe(ne.export_node_with_padlock(config, storage, padlock), PASSPHRASE)["files"]
+        assert ne.describe(ne.export_node_with_padlock(config, storage, padlock), PASSPHRASE)[
+            "files"
+        ]
 
 
 def test_a_damaged_padlock_or_export_is_refused(tmp_path):
     config, storage = _node(tmp_path)
-    for bad in (None, {}, {"salt": "zz", "public_key": "00"}, {"salt": "00" * 16, "public_key": "00" * 5}):
+    for bad in (
+        None,
+        {},
+        {"salt": "zz", "public_key": "00"},
+        {"salt": "00" * 16, "public_key": "00" * 5},
+    ):
         with pytest.raises(ne.ExportError):
             ne.export_node_with_padlock(config, storage, bad)
     sealed = bytearray(ne.export_node_with_padlock(config, storage, ne.make_padlock(PASSPHRASE)))
@@ -209,7 +237,11 @@ def _endpoints(tmp_path, settings):
 
     config_path, storage = _node(tmp_path, "auto")
     api = SimpleNamespace(
-        config={"repeater": {"node_name": "Essai"}, "storage": {"storage_dir": storage}, "node_export": settings},
+        config={
+            "repeater": {"node_name": "Essai"},
+            "storage": {"storage_dir": storage},
+            "node_export": settings,
+        },
         config_manager=SimpleNamespace(config_path=config_path, save_to_file=lambda: True),
     )
     return nee.NodeExportAPIEndpoints(api, start_scheduler=False), storage
@@ -220,7 +252,9 @@ def test_the_automatic_export_writes_once_then_waits_for_tomorrow(tmp_path):
 
     out = tmp_path / "partage"
     out.mkdir()
-    ep, storage = _endpoints(tmp_path, {"directory": str(out), "padlock": ne.make_padlock(PASSPHRASE), "hour": 0})
+    ep, storage = _endpoints(
+        tmp_path, {"directory": str(out), "padlock": ne.make_padlock(PASSPHRASE), "hour": 0}
+    )
     now = _time.time()
     name = ep.run_automatic(now)
     assert name and (out / name).exists()
@@ -233,7 +267,10 @@ def test_the_automatic_export_writes_once_then_waits_for_tomorrow(tmp_path):
 def test_a_share_that_is_down_is_noted_and_does_not_stop_anything(tmp_path):
     import time as _time
 
-    ep, storage = _endpoints(tmp_path, {"directory": str(tmp_path / "absent"), "padlock": ne.make_padlock(PASSPHRASE), "hour": 0})
+    ep, storage = _endpoints(
+        tmp_path,
+        {"directory": str(tmp_path / "absent"), "padlock": ne.make_padlock(PASSPHRASE), "hour": 0},
+    )
     now = _time.time()
     assert ep.run_automatic(now) is None
     assert "does not exist" in nee.read_state(storage)["last_error"]
@@ -246,7 +283,9 @@ def test_nothing_automatic_without_a_padlock_or_an_hour(tmp_path):
     out.mkdir()
     ep, _storage = _endpoints(tmp_path, {"directory": str(out), "hour": 0})
     assert ep.run_automatic() is None
-    ep, _storage = _endpoints(tmp_path / "b", {"directory": str(out), "padlock": ne.make_padlock(PASSPHRASE)})
+    ep, _storage = _endpoints(
+        tmp_path / "b", {"directory": str(out), "padlock": ne.make_padlock(PASSPHRASE)}
+    )
     assert ep.run_automatic() is None
     assert list(out.iterdir()) == []
 
@@ -255,13 +294,21 @@ def test_the_console_certificate_travels_with_the_node(tmp_path):
     config, storage = _node(tmp_path, "a")
     tls = os.path.join(os.path.dirname(config), "tls")
     os.makedirs(tls)
-    contents = {"ca.crt": b"autorite", "ca.key": b"cle de l autorite", "server.crt": b"certificat", "server.key": b"cle du serveur"}
+    contents = {
+        "ca.crt": b"autorite",
+        "ca.key": b"cle de l autorite",
+        "server.crt": b"certificat",
+        "server.key": b"cle du serveur",
+    }
     for name, data in contents.items():
         with open(os.path.join(tls, name), "wb") as f:
             f.write(data)
     sealed = ne.export_node(config, storage, PASSPHRASE, "Essai", "1.2.3")
     assert b"cle de l autorite" not in sealed  # sealed like the rest
-    other_config, other_storage = str(tmp_path / "b" / "etc" / "config.yaml"), str(tmp_path / "b" / "var")
+    other_config, other_storage = (
+        str(tmp_path / "b" / "etc" / "config.yaml"),
+        str(tmp_path / "b" / "var"),
+    )
     done = ne.restore_node(sealed, PASSPHRASE, other_config, other_storage)
     other_tls = os.path.join(os.path.dirname(other_config), "tls")
     for name, data in contents.items():
@@ -275,7 +322,10 @@ def test_the_console_certificate_travels_with_the_node(tmp_path):
 def test_a_node_without_its_own_certificate_exports_as_before(tmp_path):
     config, storage = _node(tmp_path, "a")
     sealed = ne.export_node(config, storage, PASSPHRASE, "Essai", "1.2.3")
-    other_config, other_storage = str(tmp_path / "b" / "etc" / "config.yaml"), str(tmp_path / "b" / "var")
+    other_config, other_storage = (
+        str(tmp_path / "b" / "etc" / "config.yaml"),
+        str(tmp_path / "b" / "var"),
+    )
     done = ne.restore_node(sealed, PASSPHRASE, other_config, other_storage)
     assert not any(name.startswith("config/tls/") for name in done["restored"])
     assert not os.path.exists(os.path.join(os.path.dirname(other_config), "tls"))

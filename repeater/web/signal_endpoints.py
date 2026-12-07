@@ -162,7 +162,9 @@ class SignalMonitor:
         with self._lock:
             # Slow-moving average: says how long the modem takes to answer.
             self._round_trip_ms = (
-                elapsed_ms if not self._round_trip_ms else self._round_trip_ms * 0.9 + elapsed_ms * 0.1
+                elapsed_ms
+                if not self._round_trip_ms
+                else self._round_trip_ms * 0.9 + elapsed_ms * 0.1
             )
         return int(round(value))
 

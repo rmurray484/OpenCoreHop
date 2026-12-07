@@ -1658,7 +1658,9 @@ class TestNeighbourLinkObservation:
         assert handler.neighbour_link_tracker.snapshot() == []
 
     @pytest.mark.asyncio
-    async def test_local_transmission_that_never_left_has_no_signal_and_is_not_reported(self, handler):
+    async def test_local_transmission_that_never_left_has_no_signal_and_is_not_reported(
+        self, handler
+    ):
         """A packet sent from here was never received: no RSSI/SNR. Refused by no_tx, it is not reported."""
         from repeater.data_acquisition.storage_utils import PacketRecord
 

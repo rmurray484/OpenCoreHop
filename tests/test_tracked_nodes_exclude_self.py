@@ -10,8 +10,14 @@ def _api(own):
 
 
 def test_own_identities_are_left_out_whatever_the_letter_case():
-    heard = [{"pubkey": "0ABC", "node_name": "moi"}, {"pubkey": "6eb4", "node_name": "mon salon"}, {"pubkey": "ffee", "node_name": "voisin"}]
-    assert _api({"0abc", "6EB4"})._without_own_identities(heard) == [{"pubkey": "ffee", "node_name": "voisin"}]
+    heard = [
+        {"pubkey": "0ABC", "node_name": "moi"},
+        {"pubkey": "6eb4", "node_name": "mon salon"},
+        {"pubkey": "ffee", "node_name": "voisin"},
+    ]
+    assert _api({"0abc", "6EB4"})._without_own_identities(heard) == [
+        {"pubkey": "ffee", "node_name": "voisin"}
+    ]
 
 
 def test_nothing_is_dropped_when_the_node_cannot_tell_its_identities():

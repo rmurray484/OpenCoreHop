@@ -88,7 +88,10 @@ def apply_from_config(radio, config: dict, attempts: int = 3, sleep=None) -> Opt
     for attempt in range(attempts):
         state = set_cad(radio, want)
         if state is not None:
-            logger.info("Modem CAD %s", "on: it listens before each transmission" if state["enabled"] else "off")
+            logger.info(
+                "Modem CAD %s",
+                "on: it listens before each transmission" if state["enabled"] else "off",
+            )
             return state
         (sleep or _time.sleep)(0.5)  # busy sending: try again shortly
     return None

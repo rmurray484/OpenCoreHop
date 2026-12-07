@@ -92,8 +92,8 @@ class PacketPeerResolver:
                 try:
                     public = bytes(identity.get_public_key())
                     private = bytes(identity.get_private_key())
-                except Exception:
-                    continue  # a key held by a modem cannot be used here
+                except Exception:  # nosec B112 - a key held by a modem cannot be used here
+                    continue
                 if len(public) == KEY_SIZE and private:
                     locals_.append((public, private))
         except Exception as e:
@@ -220,8 +220,8 @@ class PacketPeerResolver:
                 continue
             try:
                 plaintext = CryptoUtils.mac_then_decrypt(key[:16], key, sealed)
-            except Exception:
-                continue  # another channel with the same hash byte
+            except Exception:  # nosec B112 - another channel with the same hash byte
+                continue
             sender = _sender_name(plaintext) if payload_type == GROUP_TEXT_TYPE else None
             return name, sender
         return NO_CHANNEL

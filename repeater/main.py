@@ -880,7 +880,9 @@ class RepeaterDaemon:
                 self.link_watch = LinkWatch(
                     self.config,
                     self.discovery_helper,
-                    resolve_storage_dir(self.config, config_path=getattr(self, "config_path", None)),
+                    resolve_storage_dir(
+                        self.config, config_path=getattr(self, "config_path", None)
+                    ),
                     local_pubkey=lambda: self.local_identity.get_public_key().hex(),
                 )
                 self.link_watch.start()

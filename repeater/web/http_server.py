@@ -939,7 +939,9 @@ class HTTPStatsServer:
             cherrypy.log.error_log.setLevel(logging.ERROR)
             _quiet_clients_that_went_away(cherrypy.log.error_log)
 
-            https_port = self._start_https(thread_pool, thread_pool_max, socket_timeout, socket_queue_size)
+            https_port = self._start_https(
+                thread_pool, thread_pool_max, socket_timeout, socket_queue_size
+            )
 
             cherrypy.engine.start()
             server_url = "http://{}:{}".format(self.host, self.port)
@@ -967,7 +969,11 @@ class HTTPStatsServer:
             if not settings["enabled"] or settings["port"] == self.port:
                 return None
             if settings["certificate"] and settings["private_key"]:
-                certificate, private_key, directory = settings["certificate"], settings["private_key"], None
+                certificate, private_key, directory = (
+                    settings["certificate"],
+                    settings["private_key"],
+                    None,
+                )
             else:
                 config_path = self.config_path or os.getenv(
                     "OPENHOP_REPEATER_CONFIG", "/etc/openhop_repeater/config.yaml"
@@ -975,7 +981,9 @@ class HTTPStatsServer:
                 directory = os.path.join(os.path.dirname(config_path), "tls")
                 certificate, private_key = ensure_certificates(directory, settings["names"])
             # A port that is taken must not stop the whole web server at engine start.
-            probe = socket.socket(socket.AF_INET6 if ":" in self.host else socket.AF_INET, socket.SOCK_STREAM)
+            probe = socket.socket(
+                socket.AF_INET6 if ":" in self.host else socket.AF_INET, socket.SOCK_STREAM
+            )
             try:
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 probe.bind((self.host, settings["port"]))

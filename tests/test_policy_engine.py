@@ -836,3 +836,73 @@ def test_policy_engine_decrypt_cache_does_not_leak_across_evaluations():
     assert first.matched is False
     assert second.matched is True
     assert second.action == "drop"
+
+
+def _drop_engine(condition):
+    return PolicyEngine(
+        {
+            "enabled": True,
+            "default_action": "allow",
+            "rules": [{"id": 1, "enabled": True, "if": condition, "then": {"action": "drop"}}],
+        }
+    )
+
+
+def test_a_nested_group_is_evaluated_and_does_not_match_every_packet():
+    """OpenCoreHop: {"all": [{"any": [...]}]} dropped everything; it must read its conditions."""
+    engine = _drop_engine({"all": [{"any": [{"field": "hop_count", "op": "equals", "value": 1}]}]})
+    assert engine.evaluate(_DummyPacket(), {"hop_count": 1}).action == "drop"
+    assert engine.evaluate(_DummyPacket(), {"hop_count": 5}).action == "allow"
+
+
+def test_groups_nest_both_ways():
+    engine = _drop_engine(
+        {
+            "any": [
+                {"field": "hop_count", "op": "equals", "value": 9},
+                {
+                    "all": [
+                        {"field": "hop_count", "op": "greater_than", "value": 1},
+                        {"any": [{"field": "hop_count", "op": "equals", "value": 3}]},
+                    ]
+                },
+            ]
+        }
+    )
+    assert engine.evaluate(_DummyPacket(), {"hop_count": 9}).action == "drop"
+    assert engine.evaluate(_DummyPacket(), {"hop_count": 3}).action == "drop"
+    assert engine.evaluate(_DummyPacket(), {"hop_count": 2}).action == "allow"
+
+
+def test_an_entry_that_names_no_field_matches_nothing():
+    for odd in ({}, {"op": "equals", "value": None}, {"value": 3}, "hop_count", None, 7):
+        assert (
+            _drop_engine({"all": [odd]}).evaluate(_DummyPacket(), {"hop_count": 3}).action
+            == "allow"
+        )
+
+
+def test_a_group_with_all_and_any_needs_both():
+    engine = _drop_engine(
+        {
+            "all": [{"field": "hop_count", "op": "greater_than", "value": 1}],
+            "any": [{"field": "hop_count", "op": "equals", "value": 4}],
+        }
+    )
+    assert engine.evaluate(_DummyPacket(), {"hop_count": 4}).action == "drop"
+    assert engine.evaluate(_DummyPacket(), {"hop_count": 3}).action == "allow"
+
+
+def test_groups_nested_without_end_match_nothing():
+    deep = {"field": "hop_count", "op": "equals", "value": 1}
+    for _ in range(40):
+        deep = {"all": [deep]}
+    assert _drop_engine(deep).evaluate(_DummyPacket(), {"hop_count": 1}).action == "allow"
+
+
+def test_channel_secrets_are_found_inside_nested_groups():
+    secret = "ab" * 16
+    rules = [
+        {"if": {"all": [{"any": [{"field": "channel_hash", "op": "equals", "value": secret}]}]}}
+    ]
+    assert PolicyEngine._collect_inline_rule_channel_secrets(rules) == [secret]

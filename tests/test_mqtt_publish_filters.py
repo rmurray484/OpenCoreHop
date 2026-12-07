@@ -384,4 +384,3 @@ def test_status_is_not_buffered():
     conn._running = False
     pusher.publish_status(state="online")
     assert conn.backlog_size() == 0
-

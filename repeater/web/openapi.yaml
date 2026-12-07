@@ -5293,6 +5293,23 @@ paths:
         '200':
           description: HTML docs page
 
+  /docs_asset:
+    get:
+      tags: [System]
+      summary: Serve one of the Swagger UI files bundled with the program (OpenCoreHop)
+      description: The file name follows the path (/docs_asset/swagger-ui.css); only a fixed list of names is served.
+      parameters:
+        - name: name
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The file
+        '404':
+          description: Not one of the bundled files
+
   /api/auth/tokens:
     get:
       tags: [Authentication]
@@ -5634,6 +5651,97 @@ paths:
       responses:
         '200':
           description: Event stream
+
+  /companion/known_names:
+    get:
+      tags: [System]
+      summary: Names of the nodes the repeater has heard, by public key (OpenCoreHop)
+      responses:
+        '200':
+          description: Public key (hex) to name
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /companion/read_state:
+    get:
+      tags: [System]
+      summary: Which chat messages the console has read, per conversation (OpenCoreHop)
+      parameters:
+        - name: companion_name
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Read marks
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /companion/mark_read:
+    post:
+      tags: [System]
+      summary: Mark a conversation as read up to a message id (OpenCoreHop)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conversation, id]
+              properties:
+                conversation:
+                  type: string
+                id:
+                  type: integer
+                companion_name:
+                  type: string
+      responses:
+        '200':
+          description: Read marks after the change
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /companion/unread:
+    get:
+      tags: [System]
+      summary: Unread chat messages of every companion that keeps history (OpenCoreHop)
+      responses:
+        '200':
+          description: Unread counts
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /companion/message_acks:
+    get:
+      tags: [System]
+      summary: Delivery confirmations of sent direct messages, from a message id (OpenCoreHop)
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: integer
+        - name: companion_name
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Message id to its confirmation
+          content:
+            application/json:
+              schema:
+                type: object
 
   /update/status:
     get:

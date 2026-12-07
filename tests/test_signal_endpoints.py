@@ -150,7 +150,9 @@ def test_the_hour_keeps_the_strongest_reading_of_each_second_and_counts_levels()
     now = [7_200.0 + 59 * 60 + 30]  # minute 59 of the window is the current one
     monitor = SignalMonitor(lambda: None, rate=5, clock=lambda: now[0])
     base = (int(now[0] // 60)) * 60
-    monitor._samples.extend([(base + 3.0, -119), (base + 3.2, -64), (base + 3.4, -118), (base + 10.0, -120)])
+    monitor._samples.extend(
+        [(base + 3.0, -119), (base + 3.2, -64), (base + 3.4, -118), (base + 10.0, -120)]
+    )
     monitor._samples.append((base - 60 * 5 + 1.0, -100))  # five minutes earlier
     monitor._samples.appendleft((base - 3600 * 2, -50))  # older than the hour: ignored
     hour = monitor.hour()

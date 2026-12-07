@@ -53,7 +53,7 @@ class PluginAPIEndpoints:
             try:
                 with open(self.config_path, encoding="utf-8") as handle:
                     plugins = (yaml.safe_load(handle) or {}).get("plugins")
-            except Exception:
+            except Exception:  # nosec B110 - an unreadable file leaves what the running config says
                 pass
         return isinstance(plugins, dict) and plugins.get("enabled") is False
 

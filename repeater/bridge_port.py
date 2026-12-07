@@ -228,7 +228,9 @@ class BridgePort:
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
         if len(self._clients) >= MAX_CLIENTS:
-            logger.warning("Bridge port: %s refused, %d already connected", peer, len(self._clients))
+            logger.warning(
+                "Bridge port: %s refused, %d already connected", peer, len(self._clients)
+            )
             writer.close()
             return
         self._clients.add(writer)

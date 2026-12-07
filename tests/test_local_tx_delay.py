@@ -27,5 +27,9 @@ def test_negative_value_keeps_the_relay_delay():
 
 def test_zero_sends_at_once_and_bad_values_fall_back():
     assert _handler(0.0)._local_tx_delay(MagicMock()) == 0.0
-    assert RepeaterHandler._read_local_tx_delay_ms({"delays": {"local_tx_delay_ms": "soon"}}) == 200.0
-    assert RepeaterHandler._read_local_tx_delay_ms({"delays": {"local_tx_delay_ms": 99999}}) == 5000.0
+    assert (
+        RepeaterHandler._read_local_tx_delay_ms({"delays": {"local_tx_delay_ms": "soon"}}) == 200.0
+    )
+    assert (
+        RepeaterHandler._read_local_tx_delay_ms({"delays": {"local_tx_delay_ms": 99999}}) == 5000.0
+    )

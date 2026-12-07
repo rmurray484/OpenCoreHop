@@ -114,25 +114,39 @@ class PolicyEngine:
         if isinstance(cond, dict) and "field" in cond:
             return self._condition_matches(cond, packet, context)
 
-        if not isinstance(cond, dict):
+        return self._group_matches(cond, packet, context, 0)
+
+    # OpenCoreHop: a group may hold groups, and an entry that is neither a condition nor a
+    # group matches nothing. Before, a nested group was read as a condition with no field,
+    # "None equals None", and matched every packet: a drop rule written that way dropped
+    # everything. A group with both "all" and "any" needs both (only "all" was read).
+    _MAX_GROUP_DEPTH = 8
+
+    def _group_matches(self, group, packet, context: dict, depth: int) -> bool:
+        if not isinstance(group, dict) or depth > self._MAX_GROUP_DEPTH:
             return False
+        all_conds, any_conds = group.get("all"), group.get("any")
+        has_all, has_any = isinstance(all_conds, list), isinstance(any_conds, list)
+        if not has_all and not has_any:
+            return False
+        if has_all and not all(self._entry_matches(c, packet, context, depth) for c in all_conds):
+            return False
+        if has_any and not any(self._entry_matches(c, packet, context, depth) for c in any_conds):
+            return False
+        return True
 
-        all_conds = cond.get("all")
-        any_conds = cond.get("any")
-
-        if isinstance(all_conds, list):
-            return all(self._condition_matches(c, packet, context) for c in all_conds)
-
-        if isinstance(any_conds, list):
-            return any(self._condition_matches(c, packet, context) for c in any_conds)
-
-        return False
+    def _entry_matches(self, entry, packet, context: dict, depth: int) -> bool:
+        if isinstance(entry, dict) and "field" not in entry and ("all" in entry or "any" in entry):
+            return self._group_matches(entry, packet, context, depth + 1)
+        return self._condition_matches(entry, packet, context)
 
     def _condition_matches(self, condition: dict, packet, context: dict) -> bool:
         if not isinstance(condition, dict):
             return False
 
         field = condition.get("field")
+        if not isinstance(field, str) or not field:
+            return False  # OpenCoreHop: a condition that names no field matches nothing
         op = condition.get("op", "equals")
         try:
             expected = self._resolve_value(condition.get("value"))
@@ -519,8 +533,13 @@ class PolicyEngine:
     def _collect_inline_rule_channel_secrets(cls, rules: list) -> list[str]:
         secrets: list[str] = []
 
-        def _consume_condition(cond: Any):
+        def _consume_condition(cond: Any, depth: int = 0):
             if not isinstance(cond, dict):
+                return
+            if "field" not in cond and depth < cls._MAX_GROUP_DEPTH:
+                for key in ("all", "any"):  # OpenCoreHop: a nested group's own conditions
+                    for item in cond.get(key) if isinstance(cond.get(key), list) else []:
+                        _consume_condition(item, depth + 1)
                 return
             if cond.get("field") != "channel_hash":
                 return

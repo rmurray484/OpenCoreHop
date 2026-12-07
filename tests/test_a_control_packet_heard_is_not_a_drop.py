@@ -26,8 +26,14 @@ def a_node(discovery=None):
     daemon.repeater_handler.record_packet_only = MagicMock()
     daemon.repeater_handler.local_hash_bytes = bytes.fromhex("0abcaf")
     daemon.repeater_handler.policy_engine = None
-    for name in ("trace_helper", "advert_helper", "login_helper", "text_helper", "path_helper",
-                 "protocol_request_helper"):
+    for name in (
+        "trace_helper",
+        "advert_helper",
+        "login_helper",
+        "text_helper",
+        "path_helper",
+        "protocol_request_helper",
+    ):
         setattr(daemon, name, None)
     daemon.discovery_helper = discovery
     daemon.deliver_control_data = AsyncMock()

@@ -17,7 +17,9 @@ def _mode(path):
 
 
 def test_the_key_of_an_identity_file_is_not_written_back():
-    config = {"repeater": {"identity_file": "/x/identity.key", "identity_key": KEY, "mode": "forward"}}
+    config = {
+        "repeater": {"identity_file": "/x/identity.key", "identity_key": KEY, "mode": "forward"}
+    }
     written = config_for_disk(config)
     assert "identity_key" not in written["repeater"]
     assert written["repeater"]["mode"] == "forward"

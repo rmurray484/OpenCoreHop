@@ -12,10 +12,19 @@ def test_an_authority_and_a_certificate_are_made_once(tmp_path, monkeypatch):
     monkeypatch.setattr(tls, "local_addresses", lambda: ["127.0.0.1", "192.0.2.10"])
     directory = str(tmp_path / "tls")
     certificate, key = tls.ensure_certificates(directory, ["node.example"])
-    for name, mode in (("ca.key", 0o600), ("server.key", 0o600), ("ca.crt", 0o644), ("server.crt", 0o644)):
+    for name, mode in (
+        ("ca.key", 0o600),
+        ("server.key", 0o600),
+        ("ca.crt", 0o644),
+        ("server.crt", 0o644),
+    ):
         assert stat.S_IMODE(os.stat(os.path.join(directory, name)).st_mode) == mode
     seen = tls.describe(directory)
-    assert "node.example" in seen["names"] and "opencorehop.local" in seen["names"] and "localhost" in seen["names"]
+    assert (
+        "node.example" in seen["names"]
+        and "opencorehop.local" in seen["names"]
+        and "localhost" in seen["names"]
+    )
     assert seen["addresses"] == ["127.0.0.1", "192.0.2.10"]
     first = (seen["fingerprint_sha256"], seen["authority_fingerprint_sha256"])
     tls.ensure_certificates(directory, ["node.example"])  # nothing changed: nothing remade
@@ -28,7 +37,9 @@ def test_an_authority_and_a_certificate_are_made_once(tmp_path, monkeypatch):
     assert client.verify_mode == ssl.CERT_REQUIRED
 
 
-def test_a_new_address_or_name_renews_the_certificate_but_keeps_the_authority(tmp_path, monkeypatch):
+def test_a_new_address_or_name_renews_the_certificate_but_keeps_the_authority(
+    tmp_path, monkeypatch
+):
     monkeypatch.setattr(tls, "local_addresses", lambda: ["127.0.0.1"])
     directory = str(tmp_path / "tls")
     tls.ensure_certificates(directory)
@@ -56,9 +67,15 @@ def test_a_long_host_name_still_gets_its_certificate(tmp_path, monkeypatch):
     with open(os.path.join(directory, "ca.crt"), "rb") as f:
         authority = x509.load_pem_x509_certificate(f.read())
     name = authority.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
-    assert len(name.encode()) <= 64 and name.startswith("OpenCoreHop local authority (relay-on-the-north")
+    assert len(name.encode()) <= 64 and name.startswith(
+        "OpenCoreHop local authority (relay-on-the-north"
+    )
     seen = tls.describe(directory)
-    assert long_host in seen["names"] and f"{long_host}.local" in seen["names"] and longest in seen["names"]
+    assert (
+        long_host in seen["names"]
+        and f"{long_host}.local" in seen["names"]
+        and longest in seen["names"]
+    )
     with open(certificate, "rb") as f:
         server = x509.load_pem_x509_certificate(f.read())
     assert len(server.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value.encode()) <= 64
@@ -83,18 +100,34 @@ def test_renewal_comes_before_the_end():
 
 def test_settings_default_to_https_on_with_redirect():
     assert tls.https_settings({}) == {
-        "enabled": True, "port": 8443, "redirect": True, "certificate": None, "private_key": None, "names": [],
+        "enabled": True,
+        "port": 8443,
+        "redirect": True,
+        "certificate": None,
+        "private_key": None,
+        "names": [],
     }
-    off = tls.https_settings({"http": {"https": {"enabled": False, "port": "9443", "redirect": False}}})
+    off = tls.https_settings(
+        {"http": {"https": {"enabled": False, "port": "9443", "redirect": False}}}
+    )
     assert (off["enabled"], off["port"], off["redirect"]) == (False, 9443, False)
     assert tls.https_settings({"http": {"https": {"port": "n'importe quoi"}}})["port"] == 8443
     assert tls.https_settings({"http": {"https": {"port": 70000}}})["port"] == 8443
 
 
 def test_plain_http_is_sent_to_https_except_where_it_would_break_something():
-    go = lambda **k: https_redirect_target(**{  # noqa: E731
-        "scheme": "http", "remote_ip": "192.0.2.5", "host_header": "opencorehop.local:8000",
-        "path": "/communications", "query": "", "https_port": 8443, **k})
+    def go(**k):
+        asked = {
+            "scheme": "http",
+            "remote_ip": "192.0.2.5",
+            "host_header": "opencorehop.local:8000",
+            "path": "/communications",
+            "query": "",
+            "https_port": 8443,
+            **k,
+        }
+        return https_redirect_target(**asked)
+
     assert go() == "https://opencorehop.local:8443/communications"
     assert go(query="a=1&b=2") == "https://opencorehop.local:8443/communications?a=1&b=2"
     assert go(host_header="192.0.2.9:8000", path="") == "https://192.0.2.9:8443/"

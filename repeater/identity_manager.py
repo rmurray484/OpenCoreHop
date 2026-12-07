@@ -206,7 +206,11 @@ class IdentityManager:
 
     def identity_objects(self) -> list:
         """Every identity hosted here (repeater, rooms, companions), as identity objects."""
-        return [identity for identity, _config, _type in self.identities.values() if identity is not None]
+        return [
+            identity
+            for identity, _config, _type in self.identities.values()
+            if identity is not None
+        ]
 
     def get_identities_by_type(self, identity_type: str) -> list:
         results = []

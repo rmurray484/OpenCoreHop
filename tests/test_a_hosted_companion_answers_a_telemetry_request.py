@@ -39,8 +39,15 @@ def a_node():
     daemon.repeater_handler.record_packet_only = MagicMock()
     daemon.repeater_handler.local_hash_bytes = US
     daemon.repeater_handler.policy_engine = None
-    for name in ("trace_helper", "discovery_helper", "advert_helper", "login_helper", "text_helper",
-                 "path_helper", "protocol_request_helper"):
+    for name in (
+        "trace_helper",
+        "discovery_helper",
+        "advert_helper",
+        "login_helper",
+        "text_helper",
+        "path_helper",
+        "protocol_request_helper",
+    ):
         setattr(daemon, name, None)
     daemon.companion_bridges = {}
     daemon.dispatcher = MagicMock()
@@ -67,10 +74,14 @@ async def asked(mode, *, contact_flags=0, known=True, vitals=VITALS, timeout=3.0
     hosted.prefs.telemetry_mode_base = mode
     daemon.companion_bridges = {asker_hash: asker, hosted_hash: hosted}
     direct = dict(adv_type=1, out_path_len=0, out_path=b"")
-    asker.add_update_contact(Contact(public_key=hosted_id.get_public_key(), name="hosted", **direct))
+    asker.add_update_contact(
+        Contact(public_key=hosted_id.get_public_key(), name="hosted", **direct)
+    )
     if known:
         hosted.add_update_contact(
-            Contact(public_key=asker_id.get_public_key(), name="asker", flags=contact_flags, **direct)
+            Contact(
+                public_key=asker_id.get_public_key(), name="asker", flags=contact_flags, **direct
+            )
         )
     await router.start()
     try:
@@ -141,7 +152,10 @@ def test_a_request_that_does_not_want_the_base_telemetry_gets_nothing():
 def test_with_no_modem_figures_the_answer_is_the_voltage_floor():
     floor = encode_voltage(TELEM_CHANNEL_SELF, 0.0)
     for vitals in (None, {}, {"temperature_c": None, "supply_mv": None}, {"supply_mv": "x"}):
-        assert a_companion(TELEM_MODE_ALLOW_ALL, vitals)._answer_telemetry(a_contact(), 0, b"\x00") == floor
+        assert (
+            a_companion(TELEM_MODE_ALLOW_ALL, vitals)._answer_telemetry(a_contact(), 0, b"\x00")
+            == floor
+        )
 
 
 def test_a_getter_that_fails_never_breaks_the_answer():
@@ -151,7 +165,9 @@ def test_a_getter_that_fails_never_breaks_the_answer():
         raise RuntimeError("modem being flashed")
 
     companion.modem_vitals = broken
-    assert companion._answer_telemetry(a_contact(), 0, b"\x00") == encode_voltage(TELEM_CHANNEL_SELF, 0.0)
+    assert companion._answer_telemetry(a_contact(), 0, b"\x00") == encode_voltage(
+        TELEM_CHANNEL_SELF, 0.0
+    )
 
 
 def test_only_telemetry_is_answered_not_a_keep_alive_nor_a_status_request():
@@ -161,10 +177,14 @@ def test_only_telemetry_is_answered_not_a_keep_alive_nor_a_status_request():
     from repeater.companion.bridge import _CompanionRequestHandler
 
     inner = _CompanionRequestHandler(
-        local_identity=LocalIdentity(), contacts=None,
+        local_identity=LocalIdentity(),
+        contacts=None,
         request_handlers={0x03: companion._answer_telemetry},
     )
     contact = a_contact()
     assert asyncio.run(inner._handle_request(contact, 7, 0x02, b"")) is None  # keep-alive
     assert asyncio.run(inner._handle_request(contact, 7, 0x01, b"")) is None  # status
-    assert asyncio.run(inner._handle_request(contact, 7, 0x03, b"\x00")) == (7).to_bytes(4, "little") + EXPECTED
+    assert (
+        asyncio.run(inner._handle_request(contact, 7, 0x03, b"\x00"))
+        == (7).to_bytes(4, "little") + EXPECTED
+    )

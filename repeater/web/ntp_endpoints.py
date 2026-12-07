@@ -13,7 +13,7 @@ chrony or systemd-timesyncd, whichever the machine runs.
 import logging
 import os
 import re
-import subprocess
+import subprocess  # nosec B404 - fixed system commands, no shell
 import tempfile
 import threading
 from typing import List, Optional

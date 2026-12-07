@@ -7038,7 +7038,11 @@ class APIEndpoints:
             room_waits_for_password = identity_type == "room_server" and not (
                 new_settings.get("admin_password") or new_settings.get("guest_password")
             )
-            if identity_type == "room_server" and self.daemon_instance and not room_waits_for_password:
+            if (
+                identity_type == "room_server"
+                and self.daemon_instance
+                and not room_waits_for_password
+            ):
                 try:
                     from openhop_core import LocalIdentity
 
@@ -7129,7 +7133,11 @@ class APIEndpoints:
                 message += " Identity key was auto-generated."
 
             # A restart helps only when a live activation failed for a reason a restart fixes.
-            restart_required = not registration_success and not companion_activation_error and not room_waits_for_password
+            restart_required = (
+                not registration_success
+                and not companion_activation_error
+                and not room_waits_for_password
+            )
             return self._success(new_identity, message=message, restart_required=restart_required)
 
         except cherrypy.HTTPError:
@@ -7539,7 +7547,9 @@ class APIEndpoints:
                 )
 
             return self._success(
-                identity, message=message, restart_required=bool(needs_reload and not registration_success)
+                identity,
+                message=message,
+                restart_required=bool(needs_reload and not registration_success),
             )
 
         except cherrypy.HTTPError:
@@ -7627,7 +7637,9 @@ class APIEndpoints:
                     )
                 )
                 return self._success(
-                    {"name": resolved_name}, message=message, restart_required=not unregister_success
+                    {"name": resolved_name},
+                    message=message,
+                    restart_required=not unregister_success,
                 )
 
             # Room server path
@@ -8609,9 +8621,7 @@ class APIEndpoints:
                 }
                 for row in rows
             ]
-            return self._success(
-                {"identity_name": name, "entries": entries, "has_more": has_more}
-            )
+            return self._success({"identity_name": name, "entries": entries, "has_more": has_more})
         except Exception as e:
             logger.error(f"Error reading the access log: {e}")
             return self._error(e)
@@ -8804,6 +8814,7 @@ class APIEndpoints:
         # Find by name first
         if room_name:
             identities = identity_manager.get_identities_by_type("room_server")
+
             # By identity name first, then by the name the room shows on the mesh
             # (settings.node_name), which is the one people know it by.
             def _shown_name(config):

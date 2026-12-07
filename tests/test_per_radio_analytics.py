@@ -393,4 +393,3 @@ def test_packets_delivered_locally_are_not_counted_as_dropped(handler):
     assert stats["dropped_packets"] == 1
     assert stats["delivered_local_packets"] == 3
     assert stats["duplicate_packets"] == 1
-

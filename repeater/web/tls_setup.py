@@ -17,7 +17,7 @@ import ipaddress
 import logging
 import os
 import socket
-import subprocess
+import subprocess  # nosec B404 - fixed system commands, no shell
 from typing import List, Optional, Tuple
 
 logger = logging.getLogger("Tls")
@@ -46,7 +46,10 @@ def local_addresses() -> List[str]:
     try:
         out = subprocess.run(  # nosec B603 - fixed command, no shell
             ["/usr/sbin/ip", "-o", "addr", "show"],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
         ).stdout
         for line in out.splitlines():
             parts = line.split()
@@ -60,7 +63,9 @@ def local_addresses() -> List[str]:
     try:
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            probe.connect(("192.0.2.1", 9))  # no packet is sent: only asks which address would be used
+            probe.connect(
+                ("192.0.2.1", 9)
+            )  # no packet is sent: only asks which address would be used
             found.add(probe.getsockname()[0])
         finally:
             probe.close()
@@ -137,9 +142,15 @@ def _make_authority(directory: str) -> None:
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
         .add_extension(
             x509.KeyUsage(
-                digital_signature=True, key_cert_sign=True, crl_sign=True, content_commitment=False,
-                key_encipherment=False, data_encipherment=False, key_agreement=False,
-                encipher_only=False, decipher_only=False,
+                digital_signature=True,
+                key_cert_sign=True,
+                crl_sign=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                encipher_only=False,
+                decipher_only=False,
             ),
             critical=True,
         )
@@ -148,10 +159,18 @@ def _make_authority(directory: str) -> None:
     )
     _write(
         os.path.join(directory, "ca.key"),
-        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()),
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ),
         0o600,
     )
-    _write(os.path.join(directory, "ca.crt"), certificate.public_bytes(serialization.Encoding.PEM), 0o644)
+    _write(
+        os.path.join(directory, "ca.crt"),
+        certificate.public_bytes(serialization.Encoding.PEM),
+        0o644,
+    )
 
 
 def _make_server(directory: str, names: List[str], addresses: List[str]) -> None:
@@ -170,7 +189,9 @@ def _make_server(directory: str, names: List[str], addresses: List[str]) -> None
     ]
     certificate = (
         x509.CertificateBuilder()
-        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, _server_common_name(names))]))
+        .subject_name(
+            x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, _server_common_name(names))])
+        )
         .issuer_name(ca.subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
@@ -186,13 +207,18 @@ def _make_server(directory: str, names: List[str], addresses: List[str]) -> None
     )
     _write(
         os.path.join(directory, "server.key"),
-        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()),
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ),
         0o600,
     )
     # The authority's certificate follows: a client that trusts it can check the chain.
     _write(
         os.path.join(directory, "server.crt"),
-        certificate.public_bytes(serialization.Encoding.PEM) + ca.public_bytes(serialization.Encoding.PEM),
+        certificate.public_bytes(serialization.Encoding.PEM)
+        + ca.public_bytes(serialization.Encoding.PEM),
         0o644,
     )
 
@@ -207,7 +233,9 @@ def describe(directory: str) -> Optional[dict]:
             certificate = x509.load_pem_x509_certificates(f.read())[0]
         with open(os.path.join(directory, "ca.crt"), "rb") as f:
             ca = x509.load_pem_x509_certificate(f.read())
-        alternative = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        alternative = certificate.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        ).value
         return {
             "names": sorted(alternative.get_values_for_type(x509.DNSName)),
             "addresses": sorted(str(a) for a in alternative.get_values_for_type(x509.IPAddress)),
@@ -220,7 +248,9 @@ def describe(directory: str) -> Optional[dict]:
         return None
 
 
-def needs_renewal(current: Optional[dict], names: List[str], addresses: List[str], now: Optional[float] = None) -> bool:
+def needs_renewal(
+    current: Optional[dict], names: List[str], addresses: List[str], now: Optional[float] = None
+) -> bool:
     if current is None:
         return True
     now = _now().timestamp() if now is None else now
@@ -232,7 +262,10 @@ def needs_renewal(current: Optional[dict], names: List[str], addresses: List[str
 def ensure_certificates(directory: str, extra_names: Optional[List[str]] = None) -> Tuple[str, str]:
     """Make or renew the authority and the console's certificate. Returns (certificate, key) paths."""
     os.makedirs(directory, mode=0o750, exist_ok=True)
-    if not (os.path.isfile(os.path.join(directory, "ca.key")) and os.path.isfile(os.path.join(directory, "ca.crt"))):
+    if not (
+        os.path.isfile(os.path.join(directory, "ca.key"))
+        and os.path.isfile(os.path.join(directory, "ca.crt"))
+    ):
         _make_authority(directory)
         logger.warning("[Tls] a local authority was made for this node in %s", directory)
     names, addresses = local_names(extra_names), local_addresses()

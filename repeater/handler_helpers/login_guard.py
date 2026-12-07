@@ -214,7 +214,9 @@ class LoginGuard:
                 return
             try:
                 for row in self._store.load_access_bans(key_hex):
-                    hold = _Hold(row["created_at"], None, row.get("reason") or "", row.get("created_by"))
+                    hold = _Hold(
+                        row["created_at"], None, row.get("reason") or "", row.get("created_by")
+                    )
                     device.bans[bytes.fromhex(row["client_pubkey"])] = hold
             except Exception as e:
                 logger.error("Could not load the bans of '%s': %s", label, e)
@@ -354,7 +356,9 @@ class LoginGuard:
                     f"{self.settings.max_failures} wrong passwords in "
                     f"{_minutes(self.settings.window_seconds)}"
                 )
-                device.blocks[client_key] = _Hold(self._wall(), now + self.settings.block_seconds, reason)
+                device.blocks[client_key] = _Hold(
+                    self._wall(), now + self.settings.block_seconds, reason
+                )
                 self._log(
                     device,
                     EVENT_BLOCKED,
@@ -507,7 +511,9 @@ class LoginGuard:
             hold = _Hold(self._wall(), None, reason, by)
             if self._store is not None:
                 # Stored first: a ban that a restart would lift is not one.
-                self._store.upsert_access_ban(device.key_hex, client_key.hex(), reason, hold.since, by)
+                self._store.upsert_access_ban(
+                    device.key_hex, client_key.hex(), reason, hold.since, by
+                )
             previous = device.blocks.pop(client_key, None)
             if previous is not None:
                 hold.ignored = previous.ignored
@@ -517,9 +523,7 @@ class LoginGuard:
             self._log(device, EVENT_BANNED, client_key=client_key, actor=by, via=via, detail=reason)
             return True
 
-    def unblock(
-        self, device_key_hex: str, client_key: bytes, by: str, via: str = VIA_WEB
-    ) -> bool:
+    def unblock(self, device_key_hex: str, client_key: bytes, by: str, via: str = VIA_WEB) -> bool:
         """Lift a block or a ban. False when the key was held by neither."""
         client_key = bytes(client_key)
         with self._lock:
@@ -539,7 +543,9 @@ class LoginGuard:
             detail = f"{kind} lifted" + (
                 f"; {_requests(hold.ignored)} ignored meanwhile" if hold.ignored else ""
             )
-            self._log(device, EVENT_UNBLOCKED, client_key=client_key, actor=by, via=via, detail=detail)
+            self._log(
+                device, EVENT_UNBLOCKED, client_key=client_key, actor=by, via=via, detail=detail
+            )
             return True
 
     def release_brake(self, device_key_hex: str, by: str, via: str = VIA_WEB) -> bool:
@@ -578,7 +584,9 @@ class LoginGuard:
         self._end_brake(device)
         return False
 
-    def _end_brake(self, device: _Device, actor: Optional[str] = None, via: str = VIA_RADIO) -> None:
+    def _end_brake(
+        self, device: _Device, actor: Optional[str] = None, via: str = VIA_RADIO
+    ) -> None:
         detail = f"{_requests(device.brake_ignored)} ignored while slowed down"
         device.brake_until = 0.0
         device.brake_last_examined = None

@@ -230,7 +230,11 @@ class LinkWatch:
             sent = False
         finally:
             self._busy = False
-        row = {"t": started, "sent": sent, "nodes": sorted(answers.values(), key=lambda n: n["key"])}
+        row = {
+            "t": started,
+            "sent": sent,
+            "nodes": sorted(answers.values(), key=lambda n: n["key"]),
+        }
         self._keep(row)
         if sent:
             logger.info("Link measurement: %d repeater(s) answered", len(answers))

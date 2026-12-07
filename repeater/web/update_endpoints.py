@@ -681,7 +681,9 @@ def _compare_ahead_by(base: str, head: str, timeout: int = 10) -> int:
     when the build ships compiled web assets, and timed out on a slow link (a Pi Zero on
     Wi-Fi); this one weighs a few kilobytes.
     """
-    body = _fetch_url(f"{GITHUB_API_BASE}/compare/{base}...{head}?per_page=1&page=2", timeout=timeout)
+    body = _fetch_url(
+        f"{GITHUB_API_BASE}/compare/{base}...{head}?per_page=1&page=2", timeout=timeout
+    )
     return int(json.loads(body).get("ahead_by", 0))
 
 

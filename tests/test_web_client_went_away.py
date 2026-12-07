@@ -35,9 +35,17 @@ def test_a_client_that_went_away_is_not_reported():
 def test_every_other_error_of_the_web_server_is_still_reported():
     quiet = _ClientWentAwayFilter()
     boom = "[x] ENGINE Unhandled error while processing an incoming connection ValueError('boom')"
-    assert quiet.filter(record(boom + "\nTraceback (most recent call last):\nValueError: boom")) is True
+    assert (
+        quiet.filter(record(boom + "\nTraceback (most recent call last):\nValueError: boom"))
+        is True
+    )
     # The same cause under another heading is not ours to hide.
-    assert quiet.filter(record("[x] ENGINE Error in HTTPServer.serve\nOSError: [Errno 9] Bad file descriptor")) is True
+    assert (
+        quiet.filter(
+            record("[x] ENGINE Error in HTTPServer.serve\nOSError: [Errno 9] Bad file descriptor")
+        )
+        is True
+    )
     assert quiet.filter(record("[x] ENGINE Bus STARTED")) is True
     # A record that cannot even be formatted is let through rather than swallowed.
     assert quiet.filter(record("%d items", "not a number")) is True
@@ -54,5 +62,7 @@ def test_it_is_put_on_the_web_server_s_error_log_once():
     log.addHandler(handler)
     log.propagate = False
     log.error(SEEN_ON_A_NODE)
-    log.error("[x] ENGINE Unhandled error while processing an incoming connection ValueError('boom')")
+    log.error(
+        "[x] ENGINE Unhandled error while processing an incoming connection ValueError('boom')"
+    )
     assert len(seen) == 1 and "boom" in seen[0].getMessage()

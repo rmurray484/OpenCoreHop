@@ -183,7 +183,9 @@ def read_node(
                     "Choose its kind and read it again."
                 )
         if role not in ROLES:
-            raise ValueError(f"This is a MeshCore '{role[:30]}': only a repeater or a room server can be taken over.")
+            raise ValueError(
+                f"This is a MeshCore '{role[:30]}': only a repeater or a room server can be taken over."
+            )
         private_key = ask(port, "get prv.key") or ""
         public_key = (ask(port, "get public.key") or "").lower()
         node = {
@@ -205,7 +207,7 @@ def read_node(
     finally:
         try:
             port.close()
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # nosec B110 - a port that is already gone
             pass
 
     key = node["_private_key"]
@@ -349,7 +351,10 @@ class MeshcoreImportAPIEndpoints:
         with _lock:
             _pending = node
         logger.warning(
-            "[MeshcoreImport] read a MeshCore %s named '%s' on %s", node["role"], node["name"], wanted
+            "[MeshcoreImport] read a MeshCore %s named '%s' on %s",
+            node["role"],
+            node["name"],
+            wanted,
         )
         return self._ok({"node": public_view(node, True)})
 
@@ -397,7 +402,10 @@ class MeshcoreImportAPIEndpoints:
         if result.get("success"):
             _forget()
             logger.warning(
-                "[MeshcoreImport] MeshCore %s '%s' taken over as %s", node["role"], node["name"], target
+                "[MeshcoreImport] MeshCore %s '%s' taken over as %s",
+                node["role"],
+                node["name"],
+                target,
             )
         return result
 
@@ -431,7 +439,9 @@ class MeshcoreImportAPIEndpoints:
         }
         created = self._api.create_identity()
         if isinstance(created, dict) and created.get("success"):
-            return self._ok({"taken_over_as": "room_server", "name": node["name"], "restart_required": False})
+            return self._ok(
+                {"taken_over_as": "room_server", "name": node["name"], "restart_required": False}
+            )
         error = created.get("error") if isinstance(created, dict) else None
         return self._err(error or "The room could not be created.", 409)
 
@@ -440,7 +450,9 @@ class MeshcoreImportAPIEndpoints:
         key = previous.get("identity_key")
         if not key:
             return
-        storage = (self._api.config.get("storage") or {}).get("storage_dir") or "/var/lib/openhop_repeater"
+        storage = (self._api.config.get("storage") or {}).get(
+            "storage_dir"
+        ) or "/var/lib/openhop_repeater"
         directory = os.path.join(storage, "identity-backups")
         os.makedirs(directory, mode=0o700, exist_ok=True)
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", str(previous.get("node_name") or "repeater"))[:60]
@@ -462,7 +474,9 @@ class MeshcoreImportAPIEndpoints:
             return self._err(
                 "This repeater keeps its key in identity_file: replace that file by hand.", 409
             )
-        previous = {k: repeater.get(k) for k in ("identity_key", "node_name", "latitude", "longitude")}
+        previous = {
+            k: repeater.get(k) for k in ("identity_key", "node_name", "latitude", "longitude")
+        }
         try:
             self._keep_previous_identity(previous)
         except OSError as exc:
@@ -476,4 +490,6 @@ class MeshcoreImportAPIEndpoints:
             repeater.update(previous)
             return self._err("The configuration could not be saved; nothing was changed.", 500)
         # The identity of the repeater itself is read at start: a restart makes it effective.
-        return self._ok({"taken_over_as": "repeater", "name": node["name"], "restart_required": True})
+        return self._ok(
+            {"taken_over_as": "repeater", "name": node["name"], "restart_required": True}
+        )

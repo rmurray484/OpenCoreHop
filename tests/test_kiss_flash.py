@@ -131,7 +131,15 @@ def test_flash_releases_port_backs_up_writes_and_reconnects(tmp_path):
     )
     assert radio.events == ["disconnect", "connect"]
     read, write = runner.calls
-    assert read[:7] == ["esptool", "--chip", "esp32s3", "--port", "/dev/ttyUSB0", "--baud", "460800"]
+    assert read[:7] == [
+        "esptool",
+        "--chip",
+        "esp32s3",
+        "--port",
+        "/dev/ttyUSB0",
+        "--baud",
+        "460800",
+    ]
     assert read[7:10] == ["read_flash", "0", "ALL"]
     assert write[7:] == ["write_flash", "0x10000", str(build["path"])]
     saved = list(backups.glob("modem-*.bin"))
@@ -149,7 +157,15 @@ def test_failed_backup_writes_nothing_and_reconnects(tmp_path):
     radio, state = _Radio(), kf.FlashState()
     runner = _runner(codes=(2, 2, 2))
     state.begin()
-    kf.run_flash(radio, build, ["esptool"], state, backup_dir=tmp_path / "b", runner=runner, pause=lambda s: None)
+    kf.run_flash(
+        radio,
+        build,
+        ["esptool"],
+        state,
+        backup_dir=tmp_path / "b",
+        runner=runner,
+        pause=lambda s: None,
+    )
     assert not any("write_flash" in call for call in runner.calls)
     # Every speed was tried for the backup, fastest first, before giving up.
     assert [_speed(call) for call in runner.calls[:3]] == [460800, 230400, 115200]
@@ -169,7 +185,15 @@ def test_truncated_backup_counts_as_failed(tmp_path):
     radio, state = _Radio(), kf.FlashState()
     runner = _runner(fill=b"short")
     state.begin()
-    kf.run_flash(radio, build, ["esptool"], state, backup_dir=tmp_path / "b", runner=runner, pause=lambda s: None)
+    kf.run_flash(
+        radio,
+        build,
+        ["esptool"],
+        state,
+        backup_dir=tmp_path / "b",
+        runner=runner,
+        pause=lambda s: None,
+    )
     assert not any("write_flash" in call for call in runner.calls)
     assert runner.calls[-1][-1] == "read_mac"
     assert "backup failed" in state.snapshot()["error"]
@@ -246,7 +270,13 @@ def test_a_write_that_fails_is_done_again_slower(tmp_path):
     runner = _link(writes_from=115200)
     state.begin()
     kf.run_flash(
-        radio, build, ["esptool"], state, read_build=lambda r: 1, runner=runner, pause=lambda s: None
+        radio,
+        build,
+        ["esptool"],
+        state,
+        read_build=lambda r: 1,
+        runner=runner,
+        pause=lambda s: None,
     )
     assert [_speed(call) for call in runner.calls] == [460800, 230400, 115200]
     # No wake-up call at the end: the last write succeeded.
@@ -306,7 +336,15 @@ def test_a_successful_flash_needs_no_wake_up(tmp_path):
     radio, state = _Radio(), kf.FlashState()
     runner = _runner()
     state.begin()
-    kf.run_flash(radio, build, ["esptool"], state, read_build=lambda r: 1, runner=runner, pause=lambda s: None)
+    kf.run_flash(
+        radio,
+        build,
+        ["esptool"],
+        state,
+        read_build=lambda r: 1,
+        runner=runner,
+        pause=lambda s: None,
+    )
     assert [call[-1] for call in runner.calls if call[-1] == "read_mac"] == []
     assert state.snapshot()["error"] is None
 
@@ -315,7 +353,15 @@ def test_reconnect_is_retried_then_reported(tmp_path):
     build = _catalogue(tmp_path)[0]
     radio, state = _Radio(connect_results=[False, False, True]), kf.FlashState()
     state.begin()
-    kf.run_flash(radio, build, ["esptool"], state, read_build=lambda r: 1, runner=_runner(), pause=lambda s: None)
+    kf.run_flash(
+        radio,
+        build,
+        ["esptool"],
+        state,
+        read_build=lambda r: 1,
+        runner=_runner(),
+        pause=lambda s: None,
+    )
     assert radio.events.count("connect") == 3
     assert state.snapshot()["error"] is None
 
@@ -330,7 +376,15 @@ def test_wrong_build_after_flash_is_an_error(tmp_path):
     build = _catalogue(tmp_path)[0]
     radio, state = _Radio(), kf.FlashState()
     state.begin()
-    kf.run_flash(radio, build, ["esptool"], state, read_build=lambda r: 0, runner=_runner(), pause=lambda s: None)
+    kf.run_flash(
+        radio,
+        build,
+        ["esptool"],
+        state,
+        read_build=lambda r: 0,
+        runner=_runner(),
+        pause=lambda s: None,
+    )
     assert "build 0 instead of 1" in state.snapshot()["error"]
 
 
@@ -356,7 +410,9 @@ def test_old_backups_are_pruned(tmp_path):
 
 def test_run_tool_separates_progress_from_log(tmp_path):
     script = tmp_path / "tool.sh"
-    script.write_text('#!/bin/sh\nprintf "Connecting\\nWriting at 0x1 (10 %%)\\rWriting at 0x2 (100 %%)\\nDone\\n"\nexit 3\n')
+    script.write_text(
+        '#!/bin/sh\nprintf "Connecting\\nWriting at 0x1 (10 %%)\\rWriting at 0x2 (100 %%)\\nDone\\n"\nexit 3\n'
+    )
     script.chmod(0o755)
     state = kf.FlashState()
     assert kf._run_tool([str(script)], 20, state) == 3

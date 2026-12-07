@@ -5,7 +5,7 @@ import sqlite3
 import cherrypy
 import pytest
 
-from repeater.web.tile_endpoints import TileAPIEndpoints
+from repeater.web.tile_endpoints import TileAPIEndpoints, _Layer
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 WORLD = 20037508.342789244
@@ -28,9 +28,14 @@ def _make_gpkg(path, srs=3857, world=WORLD):
         "INSERT INTO gpkg_contents VALUES ('tuiles', 'tiles', -7700000, 6000000, -7100000, 6400000, ?)",
         (srs,),
     )
-    c.execute("INSERT INTO gpkg_tile_matrix_set VALUES ('tuiles', ?, ?, ?, ?, ?)", (srs, -world, -world, world, world))
+    c.execute(
+        "INSERT INTO gpkg_tile_matrix_set VALUES ('tuiles', ?, ?, ?, ?, ?)",
+        (srs, -world, -world, world, world),
+    )
     for z in (8, 9):
-        c.execute("INSERT INTO gpkg_tile_matrix VALUES ('tuiles', ?, ?, ?, 256, 256)", (z, 2**z, 2**z))
+        c.execute(
+            "INSERT INTO gpkg_tile_matrix VALUES ('tuiles', ?, ?, ?, 256, 256)", (z, 2**z, 2**z)
+        )
     c.execute("INSERT INTO tuiles VALUES (9, 156, 175, ?)", (PNG,))
     c.commit()
     c.close()
@@ -73,3 +78,31 @@ def test_tile_is_served_with_its_content_type(tiles):
 def test_missing_or_invalid_tiles_are_404(tiles, args):
     with pytest.raises(cherrypy.NotFound):
         tiles.default(*args)
+
+
+def _rename_tile_table(path, name):
+    c = sqlite3.connect(path)
+    for table in ("gpkg_contents", "gpkg_tile_matrix_set", "gpkg_tile_matrix"):
+        c.execute(f"UPDATE {table} SET table_name = ?", (name,))
+    c.commit()
+    c.close()
+
+
+def test_a_table_name_from_the_map_file_is_never_pasted_into_a_query(tmp_path):
+    """The tile table's name is read from the map file: a crafted one must not become SQL."""
+    crafted = tmp_path / "crafted.gpkg"
+    _make_gpkg(crafted)
+    _rename_tile_table(crafted, 'tuiles" UNION SELECT sql FROM sqlite_master --')
+    with pytest.raises(ValueError):
+        _Layer(crafted)
+
+
+def test_a_tile_table_with_a_quote_in_its_name_is_still_served(tmp_path):
+    odd = tmp_path / "odd.gpkg"
+    _make_gpkg(odd)
+    c = sqlite3.connect(odd)
+    c.execute('ALTER TABLE tuiles RENAME TO "my ""tiles"""')
+    c.commit()
+    c.close()
+    _rename_tile_table(odd, 'my "tiles"')
+    assert _Layer(odd).tile(9, 156, 175) == PNG

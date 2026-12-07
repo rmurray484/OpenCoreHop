@@ -31,7 +31,9 @@ def _endpoints():
 
 
 def test_the_identity_name_wins():
-    assert _endpoints()._get_room_server_by_name_or_hash(room_name="BBS")["room_server"] == "room-30"
+    assert (
+        _endpoints()._get_room_server_by_name_or_hash(room_name="BBS")["room_server"] == "room-30"
+    )
 
 
 def test_the_shown_name_is_found_when_no_identity_has_that_name():

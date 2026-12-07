@@ -78,7 +78,9 @@ def test_it_is_off_unless_turned_on_and_the_interval_stays_within_bounds():
         "enabled": True,
         "interval_minutes": 10,
     }
-    assert link_watch.settings({"link_watch": {"interval_minutes": 99999}})["interval_minutes"] == 1440
+    assert (
+        link_watch.settings({"link_watch": {"interval_minutes": 99999}})["interval_minutes"] == 1440
+    )
     assert link_watch.settings({"link_watch": {"interval_minutes": "x"}})["interval_minutes"] == 60
 
 
@@ -106,7 +108,9 @@ def test_a_measurement_keeps_both_directions_and_leaves_ourselves_out(tmp_path):
 
 def test_a_repeater_that_does_not_answer_leaves_a_gap_not_a_made_up_value(tmp_path):
     clock = Clock()
-    discovery = Discovery([[answer(BAIE, 6, 1, -112), answer(OTHER, 3, 2, -100)], [answer(OTHER, 3, 2, -100)], []])
+    discovery = Discovery(
+        [[answer(BAIE, 6, 1, -112), answer(OTHER, 3, 2, -100)], [answer(OTHER, 3, 2, -100)], []]
+    )
     watch = make(tmp_path, discovery=discovery, clock=clock)
     for _ in range(3):
         asyncio.run(watch.measure())
@@ -148,7 +152,11 @@ def test_the_history_survives_a_restart_and_old_or_broken_lines_are_dropped(tmp_
     clock = Clock()
     path = tmp_path / "link_watch.jsonl"
     old = {"t": clock.now - 91 * 86400, "sent": True, "nodes": []}
-    recent = {"t": clock.now - 3600, "sent": True, "nodes": [{"key": BAIE, "they": 6.0, "we": 1.0, "rssi": -112}]}
+    recent = {
+        "t": clock.now - 3600,
+        "sent": True,
+        "nodes": [{"key": BAIE, "they": 6.0, "we": 1.0, "rssi": -112}],
+    }
     path.write_text(json.dumps(old) + "\n" + "not json\n" + '{"x":1}\n' + json.dumps(recent) + "\n")
     watch = make(tmp_path, clock=clock)
     assert watch.history() == [recent]
@@ -201,7 +209,11 @@ class Manager:
 
 class Storage:
     def get_neighbors(self):
-        return {BAIE: {"node_name": "YYY-Baie-Trinite"}, OTHER: {"node_name": None}, "cc" * 32: {"node_name": "X"}}
+        return {
+            BAIE: {"node_name": "YYY-Far-Shore"},
+            OTHER: {"node_name": None},
+            "cc" * 32: {"node_name": "X"},
+        }
 
 
 class Handler:
@@ -237,16 +249,25 @@ def request_as():
 
 def test_the_listing_names_the_repeaters_that_answered(tmp_path, request_as):
     config = {"link_watch": {"enabled": True}, "radio": {"spreading_factor": 7}}
-    watch = make(tmp_path, config=config, discovery=Discovery([[answer(BAIE, 6, 1, -112), answer(OTHER, 2, 2, -90)]]))
+    watch = make(
+        tmp_path,
+        config=config,
+        discovery=Discovery([[answer(BAIE, 6, 1, -112), answer(OTHER, 2, 2, -90)]]),
+    )
     asyncio.run(watch.measure())
     request_as("GET")
     out = LinkWatchAPIEndpoints(Api(watch, config)).index()
     assert out["enabled"] is True and out["interval_minutes"] == 60 and out["available"] is True
     assert out["limit_snr_db"] == -7.5
-    assert out["names"] == {BAIE: "YYY-Baie-Trinite"}
+    assert out["names"] == {BAIE: "YYY-Far-Shore"}
     assert len(out["measurements"]) == 1
     assert LinkWatchAPIEndpoints(Api(watch, config)).index(since="nan")["measurements"] != []
-    assert LinkWatchAPIEndpoints(Api(watch, config)).index(since=str(out["measurements"][0]["t"]))["measurements"] == []
+    assert (
+        LinkWatchAPIEndpoints(Api(watch, config)).index(since=str(out["measurements"][0]["t"]))[
+            "measurements"
+        ]
+        == []
+    )
 
 
 def test_the_listing_answers_even_when_the_watch_did_not_start(request_as):
@@ -261,8 +282,14 @@ def test_settings_are_checked_saved_and_put_back_when_the_save_fails(tmp_path, r
     manager = Manager()
     endpoints = LinkWatchAPIEndpoints(Api(watch, config, manager))
 
-    for bad in (None, {}, {"enabled": "yes"}, {"enabled": True, "interval_minutes": 5},
-                {"enabled": True, "interval_minutes": 60.5}, {"enabled": True, "interval_minutes": True}):
+    for bad in (
+        None,
+        {},
+        {"enabled": "yes"},
+        {"enabled": True, "interval_minutes": 5},
+        {"enabled": True, "interval_minutes": 60.5},
+        {"enabled": True, "interval_minutes": True},
+    ):
         request_as("POST", bad)
         assert endpoints.settings()["success"] is False
         assert cherrypy.response.status == 400
@@ -271,7 +298,9 @@ def test_settings_are_checked_saved_and_put_back_when_the_save_fails(tmp_path, r
     request_as("POST", {"enabled": True, "interval_minutes": 30})
     out = endpoints.settings()
     assert out["success"] is True and out["enabled"] is True and out["interval_minutes"] == 30
-    assert config == {"link_watch": {"enabled": True, "interval_minutes": 30}} and manager.saves == 1
+    assert (
+        config == {"link_watch": {"enabled": True, "interval_minutes": 30}} and manager.saves == 1
+    )
 
     manager.ok = False
     request_as("POST", {"enabled": False})
@@ -284,7 +313,9 @@ def test_settings_are_checked_saved_and_put_back_when_the_save_fails(tmp_path, r
         endpoints.settings()
 
 
-def test_measuring_by_hand_runs_on_the_daemon_loop_and_is_refused_when_it_cannot(tmp_path, request_as):
+def test_measuring_by_hand_runs_on_the_daemon_loop_and_is_refused_when_it_cannot(
+    tmp_path, request_as
+):
     config = {"link_watch": {"enabled": False}}
     watch = make(tmp_path, config=config, discovery=Discovery([[answer(BAIE, 6, 1, -112)]]))
 

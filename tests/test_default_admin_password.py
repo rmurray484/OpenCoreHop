@@ -28,7 +28,9 @@ def test_published_default_admin_password_is_refused(caplog):
 
 
 def test_own_admin_password_still_works():
-    acl = ACL(admin_password="tempête-49", guest_password="guest123", local_identity=LocalIdentity())
+    acl = ACL(
+        admin_password="tempête-49", guest_password="guest123", local_identity=LocalIdentity()
+    )
     assert _login(acl, "tempête-49") == (True, PERM_ACL_ADMIN)
     assert _login(acl, "admin123") == (False, 0)
 

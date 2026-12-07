@@ -22,7 +22,9 @@ def over_the_mesh(cli, command):
 
 
 def at_the_console(cli, command):
-    return cli.handle_command(sender_pubkey=b"\x01" * 32, command=command, is_admin=True, local=True)
+    return cli.handle_command(
+        sender_pubkey=b"\x01" * 32, command=command, is_admin=True, local=True
+    )
 
 
 def size(text):

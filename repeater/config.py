@@ -948,7 +948,7 @@ def get_radio_for_board(board_config: dict):
         except kiss_identity.WrongModemError:
             try:
                 radio.disconnect()
-            except Exception:  # noqa: BLE001 - it is being dropped either way
+            except Exception:  # noqa: BLE001  # nosec B110 - it is being dropped either way
                 pass
             raise
 

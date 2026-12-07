@@ -70,7 +70,6 @@ NOT_A_LOSS = (
 )
 
 
-
 def was_heard(record: dict) -> bool:
     """True for a packet the radio received: it carries a signal level."""
     rssi = record.get("rssi")
@@ -5431,7 +5430,13 @@ class SQLiteHandler:
                     created_at = excluded.created_at,
                     created_by = excluded.created_by
                 """,
-                (identity_pubkey.lower(), client_pubkey.lower(), reason, float(created_at), created_by),
+                (
+                    identity_pubkey.lower(),
+                    client_pubkey.lower(),
+                    reason,
+                    float(created_at),
+                    created_by,
+                ),
             )
 
     def delete_access_ban(self, identity_pubkey: str, client_pubkey: str) -> None:
@@ -6342,8 +6347,7 @@ class SQLiteHandler:
                     (public_key, int(since_id), int(limit)),
                 )
                 return {
-                    row[0]: {"acked_at": row[1], "ack_trip_ms": row[2]}
-                    for row in cursor.fetchall()
+                    row[0]: {"acked_at": row[1], "ack_trip_ms": row[2]} for row in cursor.fetchall()
                 }
         except Exception as e:
             logger.error(f"Failed to load companion message ACKs: {e}")
@@ -6404,7 +6408,9 @@ class SQLiteHandler:
         self.companion_save_prefs(key, state)
         return state
 
-    def chat_mark_read(self, public_key: bytes, conversation: str, message_id: int) -> Dict[str, int]:
+    def chat_mark_read(
+        self, public_key: bytes, conversation: str, message_id: int
+    ) -> Dict[str, int]:
         """Move a conversation's mark forward; it never goes back."""
         state = self.chat_read_state(public_key)
         message_id = min(int(message_id), self.chat_last_history_id(public_key))

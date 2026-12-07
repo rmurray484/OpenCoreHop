@@ -22,7 +22,11 @@ class Modem:
         measured = count if self.short is None else min(count, self.short)
         peaks = [-(90 + (i % 5)) for i in range(measured)]
         means = [-(100 + (i % 3)) for i in range(measured)]
-        return (0xA4, struct.pack("<IIH", start, step, measured) + struct.pack(f"{2 * measured}b", *peaks, *means))
+        return (
+            0xA4,
+            struct.pack("<IIH", start, step, measured)
+            + struct.pack(f"{2 * measured}b", *peaks, *means),
+        )
 
 
 def test_the_whole_band_is_asked_in_pieces_and_put_back_together():

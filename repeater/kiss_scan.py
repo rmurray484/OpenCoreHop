@@ -14,7 +14,6 @@ to go out.
 import logging
 import struct
 import time
-from typing import Optional
 
 logger = logging.getLogger("KissScan")
 
@@ -45,7 +44,12 @@ def has_scan(radio) -> bool:
 def plan(start_hz, stop_hz, step_hz, dwell_ms) -> dict:
     """Check a request and say what it will cost. Raises ScanError with the reason."""
     try:
-        start_hz, stop_hz, step_hz, dwell_ms = int(start_hz), int(stop_hz), int(step_hz), int(dwell_ms)
+        start_hz, stop_hz, step_hz, dwell_ms = (
+            int(start_hz),
+            int(stop_hz),
+            int(step_hz),
+            int(dwell_ms),
+        )
     except (TypeError, ValueError):
         raise ScanError("Frequencies, step and listening time must be numbers.") from None
     if not LOWEST_HZ <= start_hz < stop_hz <= HIGHEST_HZ:
@@ -56,7 +60,9 @@ def plan(start_hz, stop_hz, step_hz, dwell_ms) -> dict:
         raise ScanError(f"The listening time per frequency must be 1 to {MAX_DWELL_MS} ms.")
     points = (stop_hz - start_hz) // step_hz + 1
     if points > MAX_POINTS:
-        raise ScanError(f"That is {points} frequencies; {MAX_POINTS} at most. Use a larger step or a narrower range.")
+        raise ScanError(
+            f"That is {points} frequencies; {MAX_POINTS} at most. Use a larger step or a narrower range."
+        )
     return {
         "start_hz": start_hz,
         "step_hz": step_hz,
@@ -72,7 +78,9 @@ def scan_band(radio, start_hz, stop_hz, step_hz, dwell_ms, clock=time.time) -> d
     request = plan(start_hz, stop_hz, step_hz, dwell_ms)
     sender = getattr(radio, "_send_command", None)
     if not callable(sender) or not has_scan(radio):
-        raise ScanError("This modem's firmware cannot sweep the band (it needs OpenCoreHop build 3 or later).")
+        raise ScanError(
+            "This modem's firmware cannot sweep the band (it needs OpenCoreHop build 3 or later)."
+        )
     peak: list = []
     mean: list = []
     began = clock()
@@ -80,10 +88,16 @@ def scan_band(radio, start_hz, stop_hz, step_hz, dwell_ms, clock=time.time) -> d
     while done < request["points"]:
         count = min(POINTS_PER_REQUEST, request["points"] - done)
         payload = struct.pack(
-            "<IIHB", request["start_hz"] + done * request["step_hz"], request["step_hz"], count, request["dwell_ms"]
+            "<IIHB",
+            request["start_hz"] + done * request["step_hz"],
+            request["step_hz"],
+            count,
+            request["dwell_ms"],
         )
         try:
-            resp = sender(HW_CMD_SCAN_BAND, payload, timeout=count * (request["dwell_ms"] + 6) / 1000.0 + 3.0)
+            resp = sender(
+                HW_CMD_SCAN_BAND, payload, timeout=count * (request["dwell_ms"] + 6) / 1000.0 + 3.0
+            )
         except Exception as exc:  # noqa: BLE001 - a modem being restarted
             raise ScanError(f"The modem could not be reached: {type(exc).__name__}.") from None
         if not resp:

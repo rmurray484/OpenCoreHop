@@ -30,8 +30,16 @@ def test_our_hash_as_the_only_hop_left_arrives_with_the_path_consumed():
 
 
 def test_the_hash_size_of_the_packet_is_respected():
-    assert _as_delivered_by_our_own_relay(FakePacket(ROUTE_TYPE_DIRECT, US, hash_size=3), US) is not None
-    assert _as_delivered_by_our_own_relay(FakePacket(ROUTE_TYPE_DIRECT, b"\x0a\xbc\x00", hash_size=3), US) is None
+    assert (
+        _as_delivered_by_our_own_relay(FakePacket(ROUTE_TYPE_DIRECT, US, hash_size=3), US)
+        is not None
+    )
+    assert (
+        _as_delivered_by_our_own_relay(
+            FakePacket(ROUTE_TYPE_DIRECT, b"\x0a\xbc\x00", hash_size=3), US
+        )
+        is None
+    )
 
 
 def test_other_cases_are_left_to_the_ordinary_handling():
@@ -68,8 +76,15 @@ def a_node(bridges=None, **helpers):
     daemon.repeater_handler.record_packet_only = MagicMock()
     daemon.repeater_handler.local_hash_bytes = US
     daemon.repeater_handler.policy_engine = None
-    for name in ("trace_helper", "discovery_helper", "advert_helper", "login_helper", "text_helper",
-                 "path_helper", "protocol_request_helper"):
+    for name in (
+        "trace_helper",
+        "discovery_helper",
+        "advert_helper",
+        "login_helper",
+        "text_helper",
+        "path_helper",
+        "protocol_request_helper",
+    ):
         setattr(daemon, name, helpers.get(name))
     daemon.companion_bridges = bridges or {}
     daemon.dispatcher = MagicMock()
@@ -198,14 +213,20 @@ def test_two_real_companions_of_the_same_node_with_the_old_path_talk_at_the_firs
         daemon.companion_bridges = {sender_hash: sender, receiver_hash: receiver}
         # Each holds the path learnt while the repeater was a separate device: one hop, through it.
         old_path = dict(adv_type=1, out_path_len=1, out_path=US[:1])
-        sender.add_update_contact(Contact(public_key=receiver_id.get_public_key(), name="receiver", **old_path))
-        receiver.add_update_contact(Contact(public_key=sender_id.get_public_key(), name="sender", **old_path))
+        sender.add_update_contact(
+            Contact(public_key=receiver_id.get_public_key(), name="receiver", **old_path)
+        )
+        receiver.add_update_contact(
+            Contact(public_key=sender_id.get_public_key(), name="sender", **old_path)
+        )
         confirmed = []
         sender.on_send_confirmed(lambda *args: confirmed.append(args))
 
         await router.start()
         try:
-            sent = await sender.send_text_message(receiver_id.get_public_key(), "hello", wait_for_ack=False)
+            sent = await sender.send_text_message(
+                receiver_id.get_public_key(), "hello", wait_for_ack=False
+            )
             assert sent.success and not sent.is_flood
             message = None
             for _ in range(150):
@@ -219,6 +240,9 @@ def test_two_real_companions_of_the_same_node_with_the_old_path_talk_at_the_firs
         assert confirmed  # and its sender was told so
         on_air = [call.args[0] for call in daemon.repeater_handler.await_args_list]
         assert bytes(on_air[0].path) == US[:1]  # what went on the air is left as the sender made it
-        assert all(call.kwargs.get("local_transmission") for call in daemon.repeater_handler.await_args_list)
+        assert all(
+            call.kwargs.get("local_transmission")
+            for call in daemon.repeater_handler.await_args_list
+        )
 
     asyncio.run(scenario())

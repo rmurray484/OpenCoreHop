@@ -123,7 +123,7 @@ async def test_five_wrong_passwords_and_the_right_one_is_no_longer_examined(node
 
 @pytest.mark.asyncio
 async def test_each_refusal_says_where_its_key_stands(node):
-    """"Is that counted?": the line itself answers, failure 1 of 5, 2 of 5..."""
+    """ "Is that counted?": the line itself answers, failure 1 of 5, 2 of 5..."""
     stranger, admin = LocalIdentity(), LocalIdentity()
     key = node.repeater.get_public_key().hex()
 
@@ -469,7 +469,7 @@ async def test_a_deleted_room_takes_its_bans_with_it(node):
 
 @pytest.mark.asyncio
 async def test_commands_sent_by_radio_are_written_with_who_sent_them(tmp_path, monkeypatch):
-    """"What was done, and by whom": each console command, with any password masked."""
+    """ "What was done, and by whom": each console command, with any password masked."""
     from openhop_core.protocol import Identity
 
     from tests.test_cli_like_firmware import TXT_TYPE_CLI_DATA, _Air
@@ -488,11 +488,16 @@ async def test_commands_sent_by_radio_are_written_with_who_sent_them(tmp_path, m
     # A guest asks too: refused, no reply, and written.
     while True:
         guest = LocalIdentity()
-        if guest.get_public_key()[0] not in (air.node.get_public_key()[0], air.admin.get_public_key()[0]):
+        if guest.get_public_key()[0] not in (
+            air.node.get_public_key()[0],
+            air.admin.get_public_key()[0],
+        ):
             break
     ok, _ = air.acl.authenticate_client(
         client_identity=Identity(guest.get_public_key()),
-        shared_secret=Identity(guest.get_public_key()).calc_shared_secret(air.node.get_private_key()),
+        shared_secret=Identity(guest.get_public_key()).calc_shared_secret(
+            air.node.get_private_key()
+        ),
         password="NODE-GUEST",  # this harness does not hand the new one to the access list
         timestamp=1,
         target_identity_hash=air.node.get_public_key()[0],

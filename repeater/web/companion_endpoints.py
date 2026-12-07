@@ -529,7 +529,9 @@ class CompanionAPIEndpoints:
         "read": this is not shared with a MeshCore app connected to the companion.
         """
         bridge = self._chat_bridge(kwargs)
-        return self._success({"seen": self._get_sqlite_handler().chat_read_state(bridge.get_public_key())})
+        return self._success(
+            {"seen": self._get_sqlite_handler().chat_read_state(bridge.get_public_key())}
+        )
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
@@ -548,7 +550,9 @@ class CompanionAPIEndpoints:
             raise cherrypy.HTTPError(400, "id must be an integer")
         if message_id < 0:
             raise cherrypy.HTTPError(400, "id must be an integer")
-        seen = self._get_sqlite_handler().chat_mark_read(bridge.get_public_key(), conversation, message_id)
+        seen = self._get_sqlite_handler().chat_mark_read(
+            bridge.get_public_key(), conversation, message_id
+        )
         return self._success({"seen": seen})
 
     @cherrypy.expose

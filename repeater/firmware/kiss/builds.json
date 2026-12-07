@@ -57,6 +57,21 @@
       "sha256": "f2d51ff0a5b450377d8d6e1c709e5a15970a923d8d6d5669f68398260bb0adc3",
       "changes": "The same modem on MeshCore 1.19.0: nothing changed in the KISS modem or the radio code between the earlier base and that release",
       "tested": "2026-12-07, Heltec V3 over CP2102: identity key kept; first answer 0.7 s after reset (5.7 s with stock 1.19.0); no 0 dBm noise floor in 150 s of polling (4 with stock); CAD and band sweep answer; a real packet received"
+    },
+    {
+      "board": "Heltec V4.3 OLED",
+      "environment": "heltec_v4_kiss_modem",
+      "chip": "esp32s3",
+      "kiss_version": 2,
+      "build": 4,
+      "meshcore_commit": "a2921870",
+      "meshcore": "1.19.0",
+      "file": "builds/opencorehop-kiss-heltec-v4-b4.bin",
+      "offset": "0x10000",
+      "size": 586832,
+      "sha256": "8f073cc712892520bf5cfd1eee5a15d7483048bc461d233d69c9aab96a6c8840",
+      "changes": "On MeshCore 1.19.0, what builds 1 to 4 bring to the Heltec V3: a noise floor that is never reported as 0, a modem ready in under a second after a reset, hardware CAD before transmitting (off unless turned on), the band sweep, and this build number",
+      "tested": "2026-12-07, spare Heltec V4.3 on its own USB port (macOS), through the console's own path (start_flash, real esptool): 7 flashes from stock MeshCore 1.19.0 or from this build, all ending on build 4 with the identity key kept; whole-board backup of 16 MB read in 68 s; 11 s without the backup. The same image has run the Heltec V4.3 of a node in service since 2026-12-07"
     }
   ]
 }

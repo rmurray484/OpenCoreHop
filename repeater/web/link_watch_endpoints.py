@@ -93,7 +93,10 @@ class LinkWatchAPIEndpoints:
         body = getattr(cherrypy.request, "json", None)
         if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
             cherrypy.response.status = 400
-            return {"success": False, "error": 'Send {"enabled": true or false, "interval_minutes": 60}.'}
+            return {
+                "success": False,
+                "error": 'Send {"enabled": true or false, "interval_minutes": 60}.',
+            }
         config = self._config()
         minutes = body.get("interval_minutes", link_watch.settings(config)["interval_minutes"])
         if (
@@ -122,7 +125,10 @@ class LinkWatchAPIEndpoints:
             else:
                 config[link_watch.CONFIG_KEY] = before
             cherrypy.response.status = 500
-            return {"success": False, "error": "The configuration could not be saved; nothing was changed."}
+            return {
+                "success": False,
+                "error": "The configuration could not be saved; nothing was changed.",
+            }
         watch = self._watch()
         return {"success": True, **(watch.status() if watch else link_watch.settings(config))}
 

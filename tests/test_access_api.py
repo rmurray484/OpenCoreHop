@@ -29,7 +29,9 @@ async def _login(daemon, sender, password, device=None):
     assert await daemon.login_helper.process_login_packet(packet) is True
     with patch("asyncio.sleep", AsyncMock()):
         await asyncio.gather(*list(daemon.login_helper._pending_tasks))
-    acl = daemon.login_helper.get_acl_by_name("repeater" if device is daemon.local_identity else "room")
+    acl = daemon.login_helper.get_acl_by_name(
+        "repeater" if device is daemon.local_identity else "room"
+    )
     return acl.get_client(sender.get_public_key()) is not None
 
 
@@ -315,12 +317,19 @@ def test_requests_that_name_nothing_are_refused_with_the_reason(db, request_ctx)
         assert _post(request_ctx, method, {"identity_name": "repeater"})["error"] == (
             "Missing required field: client_pubkey"
         )
-        assert _post(
-            request_ctx, method, {"identity_name": "repeater", "client_pubkey": "abcd"}
-        )["error"] == "client_pubkey must be a full public key (64 hex characters)"
-        assert _post(
-            request_ctx, method, {"identity_name": "repeater", "client_pubkey": "zz" * 32}
-        )["error"] == "Invalid client_pubkey format (must be hex string)"
-        assert _post(request_ctx, method, {"identity_name": "x", "client_pubkey": key})[
-            "error"
-        ] == "Identity 'x' not found"
+        assert (
+            _post(request_ctx, method, {"identity_name": "repeater", "client_pubkey": "abcd"})[
+                "error"
+            ]
+            == "client_pubkey must be a full public key (64 hex characters)"
+        )
+        assert (
+            _post(request_ctx, method, {"identity_name": "repeater", "client_pubkey": "zz" * 32})[
+                "error"
+            ]
+            == "Invalid client_pubkey format (must be hex string)"
+        )
+        assert (
+            _post(request_ctx, method, {"identity_name": "x", "client_pubkey": key})["error"]
+            == "Identity 'x' not found"
+        )

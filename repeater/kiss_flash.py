@@ -16,7 +16,7 @@ import json
 import logging
 import os
 import shutil
-import subprocess
+import subprocess  # nosec B404 - runs esptool, with a list of arguments and no shell
 import sys
 import threading
 import time
@@ -82,7 +82,9 @@ def load_catalogue(directory: Path = CATALOGUE_DIR) -> List[dict]:
                 "kiss_version": entry.get("kiss_version"),
                 "meshcore_commit": entry.get("meshcore_commit"),
                 # The MeshCore release this build follows ("1.19.0"), when it follows one.
-                "meshcore": entry.get("meshcore") if isinstance(entry.get("meshcore"), str) else None,
+                "meshcore": entry.get("meshcore")
+                if isinstance(entry.get("meshcore"), str)
+                else None,
                 # What this build adds, in a sentence, for whoever decides to flash it.
                 "changes": entry.get("changes") if isinstance(entry.get("changes"), str) else None,
                 "offset": offset,
@@ -189,7 +191,7 @@ class FlashState:
 
 def _run_tool(command: List[str], timeout: int, state: FlashState) -> int:
     """Run esptool, feeding its output to the job log; progress lines replace each other."""
-    proc = subprocess.Popen(
+    proc = subprocess.Popen(  # nosec B603 - esptool, a list of arguments, no shell
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -203,7 +205,8 @@ def _run_tool(command: List[str], timeout: int, state: FlashState) -> int:
     killer.daemon = True
     killer.start()
     try:
-        assert proc.stdout is not None
+        if proc.stdout is None:  # not possible with stdout=PIPE
+            raise RuntimeError("esptool started without an output pipe")
         pending = b""
         while True:
             chunk = proc.stdout.read1(4096)
@@ -211,7 +214,9 @@ def _run_tool(command: List[str], timeout: int, state: FlashState) -> int:
                 break
             pending += chunk
             while True:
-                cut = min((i for i in (pending.find(b"\r"), pending.find(b"\n")) if i >= 0), default=-1)
+                cut = min(
+                    (i for i in (pending.find(b"\r"), pending.find(b"\n")) if i >= 0), default=-1
+                )
                 if cut < 0:
                     break
                 text = pending[:cut].decode("utf-8", "replace")
@@ -263,7 +268,9 @@ def run_flash(
     backup_file: Optional[Path] = None
     try:
         if sha256_file(build["path"]) != build["sha256"]:
-            raise RuntimeError("The firmware image does not match its SHA-256; nothing was written.")
+            raise RuntimeError(
+                "The firmware image does not match its SHA-256; nothing was written."
+            )
         port = getattr(radio, "port", None)
         if not port:
             raise RuntimeError("The modem's serial port is unknown.")
@@ -342,7 +349,14 @@ def run_flash(
                 state.note("Putting the board back in its own program")
                 runner(
                     tool
-                    + ["--chip", build["chip"], "--port", str(getattr(radio, "port", "")), "--baud", str(WAKE_BAUD)]
+                    + [
+                        "--chip",
+                        build["chip"],
+                        "--port",
+                        str(getattr(radio, "port", "")),
+                        "--baud",
+                        str(WAKE_BAUD),
+                    ]
                     + ["--after", "hard_reset", "read_mac"],
                     60,
                     state,

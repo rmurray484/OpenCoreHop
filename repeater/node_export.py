@@ -102,7 +102,9 @@ def encrypt_with_padlock(plain: bytes, padlock: dict) -> bytes:
     salt, public = check_padlock(padlock)
     key, nonce = os.urandom(32), os.urandom(NONCE_BYTES)
     sealed_key = SealedBox(PublicKey(public)).encrypt(key)
-    return MAGIC_PADLOCK + salt + sealed_key + nonce + AESGCM(key).encrypt(nonce, plain, MAGIC_PADLOCK)
+    return (
+        MAGIC_PADLOCK + salt + sealed_key + nonce + AESGCM(key).encrypt(nonce, plain, MAGIC_PADLOCK)
+    )
 
 
 def _decrypt_padlock(sealed: bytes, passphrase: str) -> bytes:
@@ -144,7 +146,9 @@ def decrypt(sealed: bytes, passphrase: str) -> bytes:
         raise ExportError("This export is cut short.")
     salt, nonce = body[:SALT_BYTES], body[SALT_BYTES : SALT_BYTES + NONCE_BYTES]
     try:
-        return AESGCM(_key(passphrase, salt)).decrypt(nonce, body[SALT_BYTES + NONCE_BYTES :], MAGIC)
+        return AESGCM(_key(passphrase, salt)).decrypt(
+            nonce, body[SALT_BYTES + NONCE_BYTES :], MAGIC
+        )
     except InvalidTag:
         raise ExportError("Wrong passphrase, or the file was damaged.") from None
 
@@ -223,8 +227,14 @@ def open_archive(plain: bytes) -> tuple:
         with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as archive:
             for member in archive.getmembers():
                 # Only plain files with the names this module writes: never a path outside.
-                if not member.isfile() or member.name.startswith(("/", "..")) or ".." in member.name:
-                    raise ExportError("This export holds something unexpected; nothing was restored.")
+                if (
+                    not member.isfile()
+                    or member.name.startswith(("/", ".."))
+                    or ".." in member.name
+                ):
+                    raise ExportError(
+                        "This export holds something unexpected; nothing was restored."
+                    )
                 files[member.name] = archive.extractfile(member).read()
     except tarfile.TarError as exc:
         raise ExportError(f"This export cannot be read: {exc}") from None
@@ -232,27 +242,41 @@ def open_archive(plain: bytes) -> tuple:
         manifest = json.loads(files.pop("manifest.json"))
     except (KeyError, ValueError):
         raise ExportError("This export has no readable manifest.") from None
-    known = set(STORAGE_FILES) | set(CONFIG_SIDE_FILES) | {"config/config.yaml", "storage/repeater.db"}
+    known = (
+        set(STORAGE_FILES) | set(CONFIG_SIDE_FILES) | {"config/config.yaml", "storage/repeater.db"}
+    )
     for name, data in files.items():
         entry = (manifest.get("files") or {}).get(name)
-        if name not in known or not entry or hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+        if (
+            name not in known
+            or not entry
+            or hashlib.sha256(data).hexdigest() != entry.get("sha256")
+        ):
             raise ExportError(f"'{name}' does not match the manifest; nothing was restored.")
     if "config/config.yaml" not in files:
         raise ExportError("This export has no configuration; nothing was restored.")
     return manifest, files
 
 
-def export_node(config_path: str, storage_dir: str, passphrase: str, node_name: str = "", version: str = "") -> bytes:
+def export_node(
+    config_path: str, storage_dir: str, passphrase: str, node_name: str = "", version: str = ""
+) -> bytes:
     check_passphrase(passphrase)
-    sealed = encrypt(build_archive(collect(config_path, storage_dir), node_name, version), passphrase)
+    sealed = encrypt(
+        build_archive(collect(config_path, storage_dir), node_name, version), passphrase
+    )
     if len(sealed) > MAX_ARCHIVE_BYTES:
         raise ExportError("The export is larger than expected; nothing was written.")
     return sealed
 
 
-def export_node_with_padlock(config_path: str, storage_dir: str, padlock: dict, node_name: str = "", version: str = "") -> bytes:
+def export_node_with_padlock(
+    config_path: str, storage_dir: str, padlock: dict, node_name: str = "", version: str = ""
+) -> bytes:
     """An export closed with the node's padlock: no passphrase needed, none stored."""
-    sealed = encrypt_with_padlock(build_archive(collect(config_path, storage_dir), node_name, version), padlock)
+    sealed = encrypt_with_padlock(
+        build_archive(collect(config_path, storage_dir), node_name, version), padlock
+    )
     if len(sealed) > MAX_ARCHIVE_BYTES:
         raise ExportError("The export is larger than expected; nothing was written.")
     return sealed
@@ -292,7 +316,10 @@ def restore_node(sealed: bytes, passphrase: str, config_path: str, storage_dir: 
     manifest, files = open_archive(decrypt(sealed, passphrase))
     stamp = time.strftime("%Y%m%d-%H%M%S")
     aside = os.path.join(storage_dir, f"before-restore-{stamp}")
-    targets = {"config/config.yaml": config_path, "storage/repeater.db": os.path.join(storage_dir, "repeater.db")}
+    targets = {
+        "config/config.yaml": config_path,
+        "storage/repeater.db": os.path.join(storage_dir, "repeater.db"),
+    }
     for name, relative in STORAGE_FILES.items():
         targets[name] = os.path.join(storage_dir, relative)
     for name, relative in CONFIG_SIDE_FILES.items():
@@ -315,7 +342,8 @@ def restore_node(sealed: bytes, passphrase: str, config_path: str, storage_dir: 
     # The certificate folder holds private keys: not for everyone on the machine.
     tls_dir = os.path.join(os.path.dirname(config_path), "tls")
     if any(name.startswith("config/tls/") for name in files) and os.path.isdir(tls_dir):
-        os.chmod(tls_dir, 0o750)
+        # Owner and group only, as the installer sets the configuration folders; the keys inside are 0600.
+        os.chmod(tls_dir, 0o750)  # nosec B103
     return {
         "node_name": manifest.get("node_name"),
         "created": manifest.get("created"),
@@ -346,12 +374,18 @@ def _node_name_of(config_path: str) -> str:
 def main(argv=None) -> int:
     import argparse
 
-    parser = argparse.ArgumentParser(prog="python -m repeater.node_export", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(
+        prog="python -m repeater.node_export", description=__doc__.split("\n")[0]
+    )
     parser.add_argument("action", choices=("export", "inspect", "restore"))
     parser.add_argument("file")
     parser.add_argument("--config", default="/etc/openhop_repeater/config.yaml")
-    parser.add_argument("--storage-dir", help="where the node keeps its data (read from the config by default)")
-    parser.add_argument("--passphrase-file", help="a file whose first line is the passphrase (else it is asked)")
+    parser.add_argument(
+        "--storage-dir", help="where the node keeps its data (read from the config by default)"
+    )
+    parser.add_argument(
+        "--passphrase-file", help="a file whose first line is the passphrase (else it is asked)"
+    )
     args = parser.parse_args(argv)
     try:
         if args.passphrase_file:
@@ -369,7 +403,9 @@ def main(argv=None) -> int:
             sealed = f.read()
         if args.action == "inspect":
             manifest, files = open_archive(decrypt(sealed, passphrase))
-            print(f"Node: {manifest.get('node_name') or '?'}, exported {time.ctime(manifest.get('created', 0))}")
+            print(
+                f"Node: {manifest.get('node_name') or '?'}, exported {time.ctime(manifest.get('created', 0))}"
+            )
             for name, data in sorted(files.items()):
                 print(f"  {name}  {len(data)} bytes")
             return 0
@@ -381,7 +417,9 @@ def main(argv=None) -> int:
 
             _manifest, files = open_archive(decrypt(sealed, passphrase))
             inside = yaml.safe_load(files["config/config.yaml"]) or {}
-            storage = (inside.get("storage") or {}).get("storage_dir") or "/var/lib/openhop_repeater"
+            storage = (inside.get("storage") or {}).get(
+                "storage_dir"
+            ) or "/var/lib/openhop_repeater"
         done = restore_node(sealed, passphrase, args.config, storage)
         print(f"Restored {done['node_name'] or 'the node'}: {', '.join(done['restored'])}")
         if done["set_aside_in"]:

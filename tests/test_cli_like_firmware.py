@@ -642,17 +642,37 @@ def test_owner_info_keeps_its_line_breaks_and_its_length():
 def test_neighbors_are_listed_as_firmware_lists_them(monkeypatch):
     cli, _, _ = _cli()
     heard = {
-        "aa11bb22"
-        + "00" * 28: {"is_repeater": True, "zero_hop": True, "last_seen": 900, "snr": 9.75},
-        "cc33dd44"
-        + "00" * 28: {"is_repeater": True, "zero_hop": True, "last_seen": 990, "snr": -7.5},
-        "ee55ff66"
-        + "00" * 28: {"is_repeater": True, "zero_hop": True, "last_seen": 950, "snr": None},
+        "aa11bb22" + "00" * 28: {
+            "is_repeater": True,
+            "zero_hop": True,
+            "last_seen": 900,
+            "snr": 9.75,
+        },
+        "cc33dd44" + "00" * 28: {
+            "is_repeater": True,
+            "zero_hop": True,
+            "last_seen": 990,
+            "snr": -7.5,
+        },
+        "ee55ff66" + "00" * 28: {
+            "is_repeater": True,
+            "zero_hop": True,
+            "last_seen": 950,
+            "snr": None,
+        },
         # Not neighbours for MeshCore: a companion, and a repeater heard through another.
-        "11111111"
-        + "00" * 28: {"is_repeater": False, "zero_hop": True, "last_seen": 999, "snr": 5},
-        "22222222"
-        + "00" * 28: {"is_repeater": True, "zero_hop": False, "last_seen": 999, "snr": 5},
+        "11111111" + "00" * 28: {
+            "is_repeater": False,
+            "zero_hop": True,
+            "last_seen": 999,
+            "snr": 5,
+        },
+        "22222222" + "00" * 28: {
+            "is_repeater": True,
+            "zero_hop": False,
+            "last_seen": 999,
+            "snr": 5,
+        },
     }
     cli.storage_handler = SimpleNamespace(get_neighbors=lambda: heard)
     monkeypatch.setattr(time, "time", lambda: 1000.0)
@@ -664,8 +684,12 @@ def test_neighbors_are_listed_as_firmware_lists_them(monkeypatch):
 def test_a_long_neighbour_list_stops_where_firmwares_reply_does(monkeypatch):
     cli, _, _ = _cli()
     heard = {
-        f"{n:08x}"
-        + "00" * 28: {"is_repeater": True, "zero_hop": True, "last_seen": 1000 - n, "snr": 10}
+        f"{n:08x}" + "00" * 28: {
+            "is_repeater": True,
+            "zero_hop": True,
+            "last_seen": 1000 - n,
+            "snr": 10,
+        }
         for n in range(1, 40)
     }
     cli.storage_handler = SimpleNamespace(get_neighbors=lambda: heard)

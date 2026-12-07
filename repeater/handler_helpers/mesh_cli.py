@@ -1414,9 +1414,9 @@ class MeshCLI:
             elif key == "allow.read.only":
                 # LoginHelper reads repeater.security.allow_read_only. Firmware:
                 # on when the value starts with "on", off for anything else.
-                self.repeater_config.setdefault("security", {})[
-                    "allow_read_only"
-                ] = value.lower().startswith("on")
+                self.repeater_config.setdefault("security", {})["allow_read_only"] = (
+                    value.lower().startswith("on")
+                )
                 if not self._save_config_and_apply(["repeater"]):
                     return "Error: Failed to save config"
                 return "OK"

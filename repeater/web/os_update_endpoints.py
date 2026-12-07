@@ -13,7 +13,7 @@ nothing: it is an option, never a requirement.
 
 import logging
 import os
-import subprocess
+import subprocess  # nosec B404 - fixed system commands, no shell
 import threading
 import time
 from typing import List, Optional
@@ -183,7 +183,7 @@ def _run(action: str, timeout: int) -> None:
     reboot: Optional[bool] = None
     error: Optional[str] = None
     try:
-        proc = subprocess.Popen(
+        proc = subprocess.Popen(  # nosec B603 - a fixed command chosen from a table, no shell
             _command(action),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -193,7 +193,8 @@ def _run(action: str, timeout: int) -> None:
             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
         )
         deadline = time.monotonic() + timeout
-        assert proc.stdout is not None
+        if proc.stdout is None:  # not possible with stdout=PIPE
+            raise RuntimeError("the command started without an output pipe")
         for line in proc.stdout:
             found = parse_helper_line(line, packages)
             if found and found[0] == "reboot":

@@ -67,7 +67,9 @@ def test_a_line_someone_else_wrote_into_the_list_is_not_shown(tmp_path):
 
 
 def test_what_the_time_services_say_is_read():
-    shown = ntp.parse_show("ServerName=192.0.2.1\nServerAddress=192.0.2.1\nPollIntervalUSec=34min\n")
+    shown = ntp.parse_show(
+        "ServerName=192.0.2.1\nServerAddress=192.0.2.1\nPollIntervalUSec=34min\n"
+    )
     assert shown["ServerName"] == "192.0.2.1"
     tracking = "Reference ID    : C0000201 (192.0.2.1)\nStratum         : 3\n"
     assert ntp.parse_chrony_tracking(tracking) == "192.0.2.1"

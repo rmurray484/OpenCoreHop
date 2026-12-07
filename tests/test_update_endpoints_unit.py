@@ -684,9 +684,13 @@ def test_changelog_is_empty_when_nothing_is_new(monkeypatch):
 def test_upgrade_helper_from_another_build_is_refused(tmp_path, monkeypatch):
     """OpenCoreHop: a helper left by openHop would install openHop over this build."""
     theirs = tmp_path / "theirs"
-    theirs.write_text('pip install "x @ git+https://github.com/openhop-dev/openhop_repeater.git@main"\n')
+    theirs.write_text(
+        'pip install "x @ git+https://github.com/openhop-dev/openhop_repeater.git@main"\n'
+    )
     ours = tmp_path / "ours"
-    ours.write_text(f'pip install "x @ git+https://github.com/{ue.GITHUB_OWNER}/{ue.GITHUB_REPO}.git@main"\n')
+    ours.write_text(
+        f'pip install "x @ git+https://github.com/{ue.GITHUB_OWNER}/{ue.GITHUB_REPO}.git@main"\n'
+    )
     assert _REAL_WRAPPER_CHECK(str(theirs)) is False
     assert _REAL_WRAPPER_CHECK(str(ours)) is True
     assert _REAL_WRAPPER_CHECK(str(tmp_path / "missing")) is False

@@ -35,6 +35,22 @@ def _mercator_to_lonlat(x: float, y: float):
     return lon, lat
 
 
+def _quoted_table(conn: sqlite3.Connection, name) -> str:
+    """The tile table's name as an SQL identifier, once it is known to be a table of this file.
+
+    The name is read from the map file itself (gpkg_contents): it is never pasted into a
+    query as it comes.
+    """
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ValueError("invalid tile table name")
+    found = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?", (name,)
+    ).fetchone()
+    if not found:
+        raise ValueError("the tile table named by the file is not in the file")
+    return '"' + name.replace('"', '""') + '"'
+
+
 class _Layer:
     def __init__(self, path: Path):
         self.path = path
@@ -50,6 +66,7 @@ class _Layer:
         self.table, min_x, min_y, max_x, max_y, srs = row
         if int(srs) != 3857:
             raise ValueError(f"unsupported SRS {srs}")
+        self._table_sql = _quoted_table(conn, self.table)
         matrix = conn.execute(
             "SELECT min_x, max_x FROM gpkg_tile_matrix_set WHERE table_name = ?", (self.table,)
         ).fetchone()
@@ -63,11 +80,16 @@ class _Layer:
         west, south = _mercator_to_lonlat(min_x, min_y)
         east, north = _mercator_to_lonlat(max_x, max_y)
         self.bounds = [round(west, 5), round(south, 5), round(east, 5), round(north, 5)]
-        sample = conn.execute(f'SELECT tile_data FROM "{self.table}" LIMIT 1').fetchone()
+        sample = conn.execute(
+            f"SELECT tile_data FROM {self._table_sql} LIMIT 1"  # nosec B608 - checked and quoted by _quoted_table
+        ).fetchone()
         head = bytes(sample[0][:4]) if sample else b""
         self.content_type = (
-            "image/png" if head.startswith(b"\x89PNG") else
-            "image/webp" if head.startswith(b"RIFF") else "image/jpeg"
+            "image/png"
+            if head.startswith(b"\x89PNG")
+            else "image/webp"
+            if head.startswith(b"RIFF")
+            else "image/jpeg"
         )
 
     def _conn(self) -> sqlite3.Connection:
@@ -78,10 +100,15 @@ class _Layer:
         return conn
 
     def tile(self, z: int, x: int, y: int) -> Optional[bytes]:
-        row = self._conn().execute(
-            f'SELECT tile_data FROM "{self.table}" WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?',
-            (z, x, y),
-        ).fetchone()
+        row = (
+            self._conn()
+            .execute(
+                f"SELECT tile_data FROM {self._table_sql} "  # nosec B608 - checked and quoted by _quoted_table
+                "WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?",
+                (z, x, y),
+            )
+            .fetchone()
+        )
         return bytes(row[0]) if row else None
 
     def describe(self) -> dict:

@@ -29,7 +29,9 @@ def _index(bridges):
 
 
 def test_index_reports_message_history_per_companion():
-    items = _index({0x11: _bridge(0x11, message_history=True), 0x22: _bridge(0x22, message_history=False)})
+    items = _index(
+        {0x11: _bridge(0x11, message_history=True), 0x22: _bridge(0x22, message_history=False)}
+    )
     assert items["0x11"]["message_history"] is True
     assert items["0x22"]["message_history"] is False
 

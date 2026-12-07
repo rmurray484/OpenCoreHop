@@ -23,8 +23,15 @@ REPEATER_STATS = "<HHhhIIIIIIIIHhHHII"
 
 def an_engine():
     return SimpleNamespace(
-        start_time=0, rx_count=7, forwarded_count=3, sent_flood_count=1, sent_direct_count=2,
-        recv_flood_count=4, recv_direct_count=5, direct_dup_count=6, flood_dup_count=8,
+        start_time=0,
+        rx_count=7,
+        forwarded_count=3,
+        sent_flood_count=1,
+        sent_direct_count=2,
+        recv_flood_count=4,
+        recv_direct_count=5,
+        direct_dup_count=6,
+        flood_dup_count=8,
         airtime_stats=lambda: {"total_airtime_ms": 9000, "total_rx_airtime_ms": 123456000},
         get_crc_error_count=lambda: 11,
     )
@@ -32,7 +39,9 @@ def an_engine():
 
 def a_helper(counters=None) -> ProtocolRequestHelper:
     return ProtocolRequestHelper(
-        identity_manager=MagicMock(), packet_injector=AsyncMock(), engine=an_engine(),
+        identity_manager=MagicMock(),
+        packet_injector=AsyncMock(),
+        engine=an_engine(),
         room_counters=counters,
     )
 
@@ -55,12 +64,16 @@ def test_the_repeater_still_answers_its_own_56_bytes():
 
 
 def test_the_receive_airtime_never_shows_where_a_rooms_counters_belong():
-    reply = a_helper(lambda room_hash: (0, 0))._make_handle_get_status(ROOM, "room_server")(None, 0, b"")
+    reply = a_helper(lambda room_hash: (0, 0))._make_handle_get_status(ROOM, "room_server")(
+        None, 0, b""
+    )
     assert struct.unpack(SERVER_STATS, reply)[-2:] == (0, 0)
 
 
 def test_counters_are_kept_to_what_the_field_can_hold():
-    reply = a_helper(lambda room_hash: (70000, 65536))._make_handle_get_status(ROOM, "room_server")(None, 0, b"")
+    reply = a_helper(lambda room_hash: (70000, 65536))._make_handle_get_status(ROOM, "room_server")(
+        None, 0, b""
+    )
     assert struct.unpack(SERVER_STATS, reply)[-2:] == (70000 & 0xFFFF, 0)
 
 
@@ -87,7 +100,9 @@ def test_registering_a_room_gives_it_the_rooms_handler_and_a_repeater_the_repeat
     module.ProtocolRequestHandler = Handler
     try:
         for name, first, kind in (("room", ROOM, "room_server"), ("rpt", REPEATER, "repeater")):
-            identity = SimpleNamespace(name=name, get_public_key=lambda first=first: bytes([first]) * 32)
+            identity = SimpleNamespace(
+                name=name, get_public_key=lambda first=first: bytes([first]) * 32
+            )
             helper.acl_dict[first] = MagicMock()
             helper.register_identity(name, identity, kind)
     finally:
@@ -113,8 +128,14 @@ POST = {"author_pubkey": (b"F" * 32).hex(), "message_text": "payload", "post_tim
 async def pushed(room, client):
     packet = SimpleNamespace(path=bytearray(), path_len=0)
     with (
-        patch("repeater.handler_helpers.room_server.CryptoUtils.sha256", return_value=b"\x01\x02\x03\x04abcd"),
-        patch("repeater.handler_helpers.room_server.PacketBuilder.create_datagram", return_value=packet),
+        patch(
+            "repeater.handler_helpers.room_server.CryptoUtils.sha256",
+            return_value=b"\x01\x02\x03\x04abcd",
+        ),
+        patch(
+            "repeater.handler_helpers.room_server.PacketBuilder.create_datagram",
+            return_value=packet,
+        ),
     ):
         return await room.push_post_to_client(client, dict(POST))
 
@@ -157,7 +178,11 @@ async def test_a_push_is_counted_once_sent_acknowledged_or_not():
 @pytest.mark.asyncio
 async def test_a_push_held_back_or_never_sent_is_not_counted():
     held = _FakeDB()
-    held.get_client_sync.return_value = {"push_failures": 1, "last_activity": 0, "ack_timeout_time": 0}
+    held.get_client_sync.return_value = {
+        "push_failures": 1,
+        "last_activity": 0,
+        "ack_timeout_time": 0,
+    }
     room = a_room(db=held)
     room._backoff_remaining = lambda state: 30.0
     assert await pushed(room, _FakeClient(b"E" * 32)) is False

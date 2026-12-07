@@ -6,7 +6,6 @@ packet, and every receiver drops the second as already seen.
 """
 
 import asyncio
-import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 

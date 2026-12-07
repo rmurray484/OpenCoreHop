@@ -285,7 +285,9 @@ class _BrokerConnection:
         self._sent_lock = threading.Lock()
         self._sent = {"messages": 0, "payload_bytes": 0}
         self._backlog_max = int(broker.get("backlog_max", BACKLOG_MAX_DEFAULT))
-        self._backlog_max_age_s = float(broker.get("backlog_max_age_seconds", BACKLOG_MAX_AGE_S_DEFAULT))
+        self._backlog_max_age_s = float(
+            broker.get("backlog_max_age_seconds", BACKLOG_MAX_AGE_S_DEFAULT)
+        )
         self._backlog = deque(maxlen=max(0, self._backlog_max))
         self._backlog_lock = threading.Lock()
         self._backlog_dropped = 0
@@ -643,7 +645,10 @@ class _BrokerConnection:
         if sent or expired or dropped:
             logger.info(
                 "Sent %d packet(s) kept while %s was unreachable (%d too old, %d dropped: backlog full)",
-                sent, self.broker["name"], expired, dropped,
+                sent,
+                self.broker["name"],
+                expired,
+                dropped,
             )
 
     def backlog_size(self) -> int:

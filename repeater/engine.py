@@ -293,7 +293,9 @@ class RepeaterHandler(BaseHandler):
         self.noise_floor_interval = NOISE_FLOOR_INTERVAL  # 30 seconds
         self._background_task = None
         self._cached_noise_floor = None
-        self._noise_floor_diag_tick = 0  # OpenCoreHop: modem noise floor diagnostics every 10 samples
+        self._noise_floor_diag_tick = (
+            0  # OpenCoreHop: modem noise floor diagnostics every 10 samples
+        )
         # Last sample per radio id, on a fabric only. /stats reports the default
         # radio's figure as it always has; this carries the others so a bridge's
         # sidebar curves all advance on the same beat.
@@ -1707,7 +1709,9 @@ class RepeaterHandler(BaseHandler):
     @classmethod
     def _read_local_tx_delay_ms(cls, config: dict) -> float:
         """delays.local_tx_delay_ms: fixed delay before our own packets; negative = as relayed."""
-        raw = (config.get("delays", {}) or {}).get("local_tx_delay_ms", cls.DEFAULT_LOCAL_TX_DELAY_MS)
+        raw = (config.get("delays", {}) or {}).get(
+            "local_tx_delay_ms", cls.DEFAULT_LOCAL_TX_DELAY_MS
+        )
         try:
             value = float(raw)
         except (TypeError, ValueError):
@@ -2829,13 +2833,23 @@ class RepeaterHandler(BaseHandler):
             resp = radio._send_command(CMD_GET_STATS, timeout=2.0)
             if not resp or resp[0] != RESP_STATS or len(resp[1]) < 32:
                 return
-            rx, tx, err, agc, done, ms, samples, state, receiving, sampling, reported = struct.unpack(
-                "<IIIIIIHBBhh", resp[1][:32]
+            rx, tx, err, agc, done, ms, samples, state, receiving, sampling, reported = (
+                struct.unpack("<IIIIIIHBBhh", resp[1][:32])
             )
             logger.info(
                 "Modem noise diag: agc_resets=%d floor_done=%d ms_since_done=%d samples=%d "
                 "state=%d receiving=%d sampling_floor=%d reported_floor=%d rx=%d tx=%d errors=%d",
-                agc, done, ms, samples, state, receiving, sampling, reported, rx, tx, err,
+                agc,
+                done,
+                ms,
+                samples,
+                state,
+                receiving,
+                sampling,
+                reported,
+                rx,
+                tx,
+                err,
             )
         except Exception as e:
             logger.debug(f"Modem noise diag failed: {e}")

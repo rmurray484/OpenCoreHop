@@ -191,7 +191,9 @@ def test_list_is_empty_and_calm_when_plugins_are_turned_off(tmp_path, cherrypy_r
 def test_turned_off_is_read_from_the_config_file(tmp_path, cherrypy_request):
     path = tmp_path / "config.yaml"
     path.write_text("plugins:\n  enabled: false\n")
-    api = PluginAPIEndpoints({"storage": {"storage_dir": str(tmp_path)}, "plugins": {"enabled": True}}, str(path))
+    api = PluginAPIEndpoints(
+        {"storage": {"storage_dir": str(tmp_path)}, "plugins": {"enabled": True}}, str(path)
+    )
     assert api.index()["disabled"] is True
     path.write_text("plugins:\n  enabled: true\n")
     result = api.index()

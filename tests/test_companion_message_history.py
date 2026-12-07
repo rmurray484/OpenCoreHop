@@ -392,7 +392,9 @@ async def test_the_ack_of_a_sent_message_marks_it_delivered(db):
     (row,) = _messages(ep)
     assert row["acked_at"] is not None and row["ack_trip_ms"] >= 0
     acks = CompanionAPIEndpoints.message_acks.__wrapped__(ep, since=str(row["id"]))["data"]
-    assert acks == {str(row["id"]): {"acked_at": row["acked_at"], "ack_trip_ms": row["ack_trip_ms"]}}
+    assert acks == {
+        str(row["id"]): {"acked_at": row["acked_at"], "ack_trip_ms": row["ack_trip_ms"]}
+    }
 
 
 @pytest.mark.asyncio

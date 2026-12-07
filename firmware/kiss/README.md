@@ -18,7 +18,8 @@ that commit and 1.19.0, so the patch applies to both as it is.
 Stock MeshCore 1.19.0 still has the two defects that items 1 and 3 remove. Measured on a
 Heltec V3 on 7 December 2026: the first answer comes 5.7 s after a reset (0.7 s with this
 patch), and a host that polls the noise floor reads 0 dBm right after each AGC reset,
-every 32 s by default (never with this patch).
+every 32 s by default (never with this patch). On a Heltec V4.3 the same day: 6.3 s after a reset
+with stock 1.19.0, 1.25 s with this patch.
 
 1. **The noise floor is never reported as 0.** The firmware resets the receiver's AGC
    at a fixed interval (30 s when this patch was first made, 32 s by default in 1.19.0)
@@ -104,3 +105,11 @@ with its board, build number, MeshCore base commit and SHA-256, and `builds/` ho
 images. A build is listed only after it has run on that board. The console's KISS Modem
 page offers them for the modem in service, so a node with no Internet access can still
 update its modem.
+
+Two things to know about the Heltec V4:
+
+- Its firmware decides the board's name when it starts: `Heltec V4.3 OLED` when the radio's
+  front-end module is a KCT8103L, `Heltec V4 OLED` otherwise. The same image serves both, but
+  a build is offered for the exact name it was tried on: for now, the V4.3.
+- After a full erase of the board, the first start prepares its file system and the modem
+  answers nothing for a minute or more. Wait before concluding that the flash failed.

@@ -87,13 +87,17 @@ def test_a_configured_supply_sensor_wins_in_status_too():
 
 def test_with_no_modem_figures_the_answer_is_what_it_was():
     for helper in (a_helper(), a_helper({}), a_helper({"temperature_c": None, "supply_mv": None})):
-        assert helper._handle_get_telemetry(ADMIN, 0, b"\x00") == encode_voltage(TELEM_CHANNEL_SELF, 0.0)
+        assert helper._handle_get_telemetry(ADMIN, 0, b"\x00") == encode_voltage(
+            TELEM_CHANNEL_SELF, 0.0
+        )
         assert status_millivolts(helper) == 0
 
 
 def test_a_figure_that_is_not_a_number_is_left_out():
     helper = a_helper({"temperature_c": "hot", "supply_mv": True})
-    assert helper._handle_get_telemetry(ADMIN, 0, b"\x00") == encode_voltage(TELEM_CHANNEL_SELF, 0.0)
+    assert helper._handle_get_telemetry(ADMIN, 0, b"\x00") == encode_voltage(
+        TELEM_CHANNEL_SELF, 0.0
+    )
     assert status_millivolts(helper) == 0
 
 
@@ -104,7 +108,9 @@ def test_a_getter_that_fails_never_breaks_the_answer():
     helper = ProtocolRequestHelper(
         identity_manager=MagicMock(), packet_injector=AsyncMock(), modem_vitals=broken
     )
-    assert helper._handle_get_telemetry(ADMIN, 0, b"\x00") == encode_voltage(TELEM_CHANNEL_SELF, 0.0)
+    assert helper._handle_get_telemetry(ADMIN, 0, b"\x00") == encode_voltage(
+        TELEM_CHANNEL_SELF, 0.0
+    )
     assert status_millivolts(helper) == 0
 
 

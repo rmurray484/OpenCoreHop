@@ -1,7 +1,7 @@
 """HTTPS of the console: what is in place, and the authority certificate to trust (OpenCoreHop).
 
-    GET /api/tls/status   is HTTPS on, on which port, for which names, until when
-    GET /api/tls/ca       the node's authority certificate (public), to import on a device
+GET /api/tls/status   is HTTPS on, on which port, for which names, until when
+GET /api/tls/ca       the node's authority certificate (public), to import on a device
 """
 
 import os
@@ -43,5 +43,7 @@ class TlsAPIEndpoints:
         with open(path, "rb") as f:
             data = f.read()
         cherrypy.response.headers["Content-Type"] = "application/x-x509-ca-cert"
-        cherrypy.response.headers["Content-Disposition"] = 'attachment; filename="opencorehop-authority.crt"'
+        cherrypy.response.headers["Content-Disposition"] = (
+            'attachment; filename="opencorehop-authority.crt"'
+        )
         return data

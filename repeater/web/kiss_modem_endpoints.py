@@ -353,6 +353,7 @@ def last_vitals(
         return None
     return vitals
 
+
 # The last band sweep, kept in memory for whoever opens the page next.
 SCAN_MIN_INTERVAL = 20.0
 _scan_lock = threading.Lock()
@@ -593,7 +594,10 @@ class KissModemAPIEndpoints:
             # Not kept: the next start would refuse it again. Say so rather than pretend.
             self.config.setdefault("kiss", {})["identity"] = waiting["expected"]
             cherrypy.response.status = 500
-            return {"success": False, "error": "The configuration could not be saved; nothing was changed."}
+            return {
+                "success": False,
+                "error": "The configuration could not be saved; nothing was changed.",
+            }
         kiss_identity.clear_refusal()
         return {
             "success": True,
@@ -624,11 +628,17 @@ class KissModemAPIEndpoints:
             return {"success": False, "error": 'Send {"enabled": true} or {"enabled": false}.'}
         if not kiss_cad.has_cad(radio):
             cherrypy.response.status = 409
-            return {"success": False, "error": "This modem's firmware cannot listen before sending (it needs OpenCoreHop build 2 or later)."}
+            return {
+                "success": False,
+                "error": "This modem's firmware cannot listen before sending (it needs OpenCoreHop build 2 or later).",
+            }
         state = kiss_cad.set_cad(radio, body["enabled"])
         if state is None:
             cherrypy.response.status = 409
-            return {"success": False, "error": "The modem did not take the change (it may be sending). Try again."}
+            return {
+                "success": False,
+                "error": "The modem did not take the change (it may be sending). Try again.",
+            }
         # Kept, so that the modem is put back in this state at the next start.
         self.config.setdefault("kiss", {})["cad"] = state["enabled"]
         saved = False
@@ -672,7 +682,10 @@ class KissModemAPIEndpoints:
         body = body if isinstance(body, dict) else {}
         if body.get("confirm") is not True:
             cherrypy.response.status = 400
-            return {"success": False, "error": 'Send {"confirm": true}: the node hears nothing while its modem sweeps.'}
+            return {
+                "success": False,
+                "error": 'Send {"confirm": true}: the node hears nothing while its modem sweeps.',
+            }
         if _flash_state.snapshot()["state"] != "idle":
             cherrypy.response.status = 409
             return {"success": False, "error": "The modem is being flashed."}
@@ -694,7 +707,10 @@ class KissModemAPIEndpoints:
         try:
             if _last_scan and time.time() - _last_scan["at"] < SCAN_MIN_INTERVAL:
                 cherrypy.response.status = 429
-                return {"success": False, "error": "The band was swept a moment ago; the node needs to listen too. Try again shortly."}
+                return {
+                    "success": False,
+                    "error": "The band was swept a moment ago; the node needs to listen too. Try again shortly.",
+                }
             try:
                 result = kiss_scan.scan_band(radio, start, stop, step, dwell)
             except kiss_scan.ScanError as exc:

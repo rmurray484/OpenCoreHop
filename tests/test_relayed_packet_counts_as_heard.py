@@ -10,7 +10,15 @@ import time
 from repeater.data_acquisition.sqlite_handler import SQLiteHandler
 from repeater.data_acquisition.storage_collector import StorageCollector
 
-ONE_RADIO = [{"radio_id": "radio0", "spreading_factor": 7, "bandwidth_hz": 62500, "coding_rate": 5, "preamble_length": 16}]
+ONE_RADIO = [
+    {
+        "radio_id": "radio0",
+        "spreading_factor": 7,
+        "bandwidth_hz": 62500,
+        "coding_rate": 5,
+        "preamble_length": 16,
+    }
+]
 
 
 def record(**over):
@@ -57,9 +65,15 @@ def test_relayed_packets_are_counted_heard_and_sent(tmp_path):
     db = SQLiteHandler(tmp_path)
     c = Collector("radio0")
     now = time.time()
-    db.store_packet(c._with_ingress_radio(record(timestamp=now - 30, transmitted=True, rssi=-65, snr=12.0)))  # relayed
-    db.store_packet(c._with_ingress_radio(record(timestamp=now - 20, transmitted=True, rssi=None)))  # our own
-    db.store_packet(c._with_ingress_radio(record(timestamp=now - 10, transmitted=False, rssi=-90, snr=3.0)))  # heard only
+    db.store_packet(
+        c._with_ingress_radio(record(timestamp=now - 30, transmitted=True, rssi=-65, snr=12.0))
+    )  # relayed
+    db.store_packet(
+        c._with_ingress_radio(record(timestamp=now - 20, transmitted=True, rssi=None))
+    )  # our own
+    db.store_packet(
+        c._with_ingress_radio(record(timestamp=now - 10, transmitted=False, rssi=-90, snr=3.0))
+    )  # heard only
     air = db.get_airtime_buckets(now - 3600, now + 1, 3600, radio_profiles=ONE_RADIO)
     assert (air["rx_total"], air["tx_total"]) == (2, 2)
     rates = db.get_radio_packet_rates(now - 3600, now + 1, 3600, radio_profiles=ONE_RADIO)
@@ -69,7 +83,9 @@ def test_relayed_packets_are_counted_heard_and_sent(tmp_path):
 def test_packets_stored_before_the_fix_are_repaired_once(tmp_path):
     db = SQLiteHandler(tmp_path)
     now = time.time()
-    db.store_packet(record(timestamp=now - 30, transmitted=True, rssi=-65, snr=12.0))  # relayed, old style
+    db.store_packet(
+        record(timestamp=now - 30, transmitted=True, rssi=-65, snr=12.0)
+    )  # relayed, old style
     db.store_packet(record(timestamp=now - 20, transmitted=True, rssi=None))  # our own
     db.store_packet(record(timestamp=now - 10, transmitted=False, rssi=-90))  # heard only
     before = db.get_airtime_buckets(now - 3600, now + 1, 3600, radio_profiles=ONE_RADIO)

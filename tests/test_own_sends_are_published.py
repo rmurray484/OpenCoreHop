@@ -20,8 +20,23 @@ from repeater.data_acquisition.storage_utils import PacketRecord
 ADVERT, TEXT, CONTROL = 4, 2, 11
 FLOOD, DIRECT = 1, 2
 RECEPTION_KEYS = {
-    "origin", "origin_id", "timestamp", "type", "direction", "time", "date", "len", "packet_type",
-    "route", "payload_len", "raw", "SNR", "RSSI", "score", "duration", "hash",
+    "origin",
+    "origin_id",
+    "timestamp",
+    "type",
+    "direction",
+    "time",
+    "date",
+    "len",
+    "packet_type",
+    "route",
+    "payload_len",
+    "raw",
+    "SNR",
+    "RSSI",
+    "score",
+    "duration",
+    "hash",
 }
 
 
@@ -46,9 +61,17 @@ def a_collector(tmp_path) -> StorageCollector:
 
 def heard(**overrides) -> dict:
     record = {
-        "timestamp": 1700000000.0, "type": ADVERT, "route": FLOOD, "rssi": -90, "snr": 7.5, "score": 0.5,
-        "payload_length": 32, "packet_hash": "DEADBEEF" + "00" * 4, "raw_packet": bytes(range(40)).hex(),
-        "airtime_ms": 123.0, "transmitted": False,
+        "timestamp": 1700000000.0,
+        "type": ADVERT,
+        "route": FLOOD,
+        "rssi": -90,
+        "snr": 7.5,
+        "score": 0.5,
+        "payload_length": 32,
+        "packet_hash": "DEADBEEF" + "00" * 4,
+        "raw_packet": bytes(range(40)).hex(),
+        "airtime_ms": 123.0,
+        "transmitted": False,
     }
     record.update(overrides)
     return record
@@ -56,8 +79,15 @@ def heard(**overrides) -> dict:
 
 def sent(**overrides) -> dict:
     """The record the engine keeps for an advert this node sent to its direct neighbours."""
-    record = heard(rssi=None, snr=None, score=None, local_origin=True, local_transmission=True,
-                   transmitted=True, route=DIRECT)
+    record = heard(
+        rssi=None,
+        snr=None,
+        score=None,
+        local_origin=True,
+        local_transmission=True,
+        transmitted=True,
+        route=DIRECT,
+    )
     record.update(overrides)
     return record
 
@@ -67,7 +97,9 @@ def published(collector) -> dict:
     return collector.mqtt_handler.publish_packet.call_args.args[0]
 
 
-def test_an_advert_sent_to_the_neighbours_is_published_as_sent_at_the_level_of_a_link_with_no_radio(tmp_path):
+def test_an_advert_sent_to_the_neighbours_is_published_as_sent_at_the_level_of_a_link_with_no_radio(
+    tmp_path,
+):
     collector = a_collector(tmp_path)
     collector._publish_packet_sync(sent(), skip_mqtt=False)
     message = published(collector)
@@ -100,7 +132,9 @@ def test_a_relayed_packet_stays_a_reception(tmp_path):
 
 def test_a_send_that_never_left_is_not_published(tmp_path):
     collector = a_collector(tmp_path)
-    collector._publish_packet_sync(sent(transmitted=False, drop_reason="TX failed"), skip_mqtt=False)
+    collector._publish_packet_sync(
+        sent(transmitted=False, drop_reason="TX failed"), skip_mqtt=False
+    )
     collector.mqtt_handler.publish_packet.assert_not_called()
 
 
@@ -136,11 +170,18 @@ def test_nothing_else_this_node_sends_is_published_as_sent(tmp_path):
 def test_only_an_advert_sent_from_here_to_the_neighbours_counts():
     assert PacketRecord.is_own_send(sent()) is True
     assert PacketRecord.is_own_send(sent(route=3)) is True  # direct, with transport codes
-    assert PacketRecord.is_own_send(sent(local_transmission=False)) is True  # local_origin is enough
+    assert (
+        PacketRecord.is_own_send(sent(local_transmission=False)) is True
+    )  # local_origin is enough
     assert PacketRecord.is_own_send(sent(route=FLOOD)) is False
     assert PacketRecord.is_own_send(sent(type=TEXT)) is False
     assert PacketRecord.is_own_send(heard()) is False
     assert PacketRecord.is_own_send(heard(transmitted=True)) is False  # a relay
     assert PacketRecord.is_own_send(sent(transmitted=False)) is False
     assert PacketRecord.is_own_send(sent(rssi=-80)) is False  # a signal level means it was heard
-    assert PacketRecord.is_own_send({"transmitted": True, "rssi": None, "snr": None, "type": ADVERT, "route": DIRECT}) is False
+    assert (
+        PacketRecord.is_own_send(
+            {"transmitted": True, "rssi": None, "snr": None, "type": ADVERT, "route": DIRECT}
+        )
+        is False
+    )

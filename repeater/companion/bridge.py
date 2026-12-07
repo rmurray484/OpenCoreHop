@@ -316,7 +316,9 @@ class RepeaterCompanionBridge(CompanionBridge):
             return None
         millivolts = self._modem_figure("supply_mv")
         lpp = bytearray(
-            encode_voltage(TELEM_CHANNEL_SELF, millivolts / 1000.0 if millivolts and millivolts > 0 else 0.0)
+            encode_voltage(
+                TELEM_CHANNEL_SELF, millivolts / 1000.0 if millivolts and millivolts > 0 else 0.0
+            )
         )
         temperature = self._modem_figure("temperature_c")
         if temperature is not None:

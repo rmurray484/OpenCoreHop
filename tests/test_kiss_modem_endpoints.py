@@ -154,7 +154,9 @@ def test_vendor_build_unknown_on_short_or_wrong_reply():
     assert km.read_vendor_build(SimpleNamespace()) is None
     assert km.read_vendor_build(SimpleNamespace(_send_command=lambda c: None)) is None
     assert km.read_vendor_build(SimpleNamespace(_send_command=lambda c: (0x91, b"\x02"))) is None
-    assert km.read_vendor_build(SimpleNamespace(_send_command=lambda c: (0xF1, b"\x05\x00"))) is None
+    assert (
+        km.read_vendor_build(SimpleNamespace(_send_command=lambda c: (0xF1, b"\x05\x00"))) is None
+    )
 
     def broken(command):
         raise RuntimeError("serial gone")
@@ -169,8 +171,13 @@ class _VitalsRadio:
     is_connected = True
 
     def __init__(self, answers=None, silent_after=None):
-        self.answers = {"stats": {"rx": 12, "tx": 7, "errors": 1}, "battery": 4130, "tx_power": 22,
-                        "noise_floor": -119, "temp": (0x94, (412).to_bytes(2, "little", signed=True))}
+        self.answers = {
+            "stats": {"rx": 12, "tx": 7, "errors": 1},
+            "battery": 4130,
+            "tx_power": 22,
+            "noise_floor": -119,
+            "temp": (0x94, (412).to_bytes(2, "little", signed=True)),
+        }
         self.answers.update(answers or {})
         self.silent_after = silent_after
         self.asked = []
@@ -271,7 +278,9 @@ def test_vitals_are_shared_between_screens_for_a_few_seconds():
     assert cache.get(radio, reader) == {"n": 1}
     now[0] = 10.5
     assert cache.get(radio, reader) == {"n": 2}
-    assert cache.get(object(), reader) == {"n": 3}  # another modem is never served the old one's figures
+    assert cache.get(object(), reader) == {
+        "n": 3
+    }  # another modem is never served the old one's figures
     cache.forget()
     assert cache.get(radio, reader) == {"n": 4}
     cache.forget()
@@ -279,18 +288,26 @@ def test_vitals_are_shared_between_screens_for_a_few_seconds():
 
 
 def test_recorder_keeps_complete_rounds_only_and_a_day_at_most():
-    from repeater.web.kiss_modem_endpoints import VitalsRecorder, _VitalsCache
+    from repeater.web.kiss_modem_endpoints import VitalsRecorder
 
     now = [1000.0]
-    answers = [{"complete": True, "temperature_c": 40.5, "receive_errors": 2, "received": 30},
-               {"complete": False, "temperature_c": None},
-               None]
+    answers = [
+        {"complete": True, "temperature_c": 40.5, "receive_errors": 2, "received": 30},
+        {"complete": False, "temperature_c": None},
+        None,
+    ]
 
     class Cache:
         def get(self, radio):
-            return answers.pop(0) if answers else {"complete": True, "temperature_c": 41.0, "receive_errors": 3, "received": 31}
+            return (
+                answers.pop(0)
+                if answers
+                else {"complete": True, "temperature_c": 41.0, "receive_errors": 3, "received": 31}
+            )
 
-    recorder = VitalsRecorder(lambda: object(), cache=Cache(), busy=lambda: False, clock=lambda: now[0])
+    recorder = VitalsRecorder(
+        lambda: object(), cache=Cache(), busy=lambda: False, clock=lambda: now[0]
+    )
     assert recorder.record_once() is True
     assert recorder.record_once() is False and recorder.record_once() is False
     assert recorder.history() == [[1000, 40.5, 2, 30, None]]

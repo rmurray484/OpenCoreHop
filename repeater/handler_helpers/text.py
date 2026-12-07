@@ -793,7 +793,9 @@ class TextHelper:
                     logger.info(
                         f"CLI command from 0x{src_hash:02X}: {logged_command[:50]} -> {logged_reply[:100]}"
                     )
-                    self._log_command(dest_hash, sender_client, packet, logged_command, logged_reply)
+                    self._log_command(
+                        dest_hash, sender_client, packet, logged_command, logged_reply
+                    )
 
                     # Send reply back to sender
                     handler_info = self.handlers.get(dest_hash)
@@ -1043,7 +1045,6 @@ class TextHelper:
           * if out_path_len < 0: sendFlood()
           * else: sendDirect() with stored out_path
         """
-        import time
 
         from openhop_core.protocol import PacketBuilder
         from openhop_core.protocol.constants import PAYLOAD_TYPE_TXT_MSG

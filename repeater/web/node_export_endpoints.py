@@ -98,9 +98,13 @@ def check_directory(directory) -> str:
         raise node_export.ExportError("Give the full path of a folder, starting with /.")
     directory = os.path.normpath(directory.strip())
     if not os.path.isdir(directory):
-        raise node_export.ExportError("That folder does not exist on this machine (or is not mounted).")
+        raise node_export.ExportError(
+            "That folder does not exist on this machine (or is not mounted)."
+        )
     if not os.access(directory, os.W_OK | os.X_OK):
-        raise node_export.ExportError("The repeater service is not allowed to write in that folder.")
+        raise node_export.ExportError(
+            "The repeater service is not allowed to write in that folder."
+        )
     return directory
 
 
@@ -126,7 +130,9 @@ class NodeExportAPIEndpoints:
         _config_path, storage = self._paths()
         state = read_state(storage)
         now = time.time() if now is None else now
-        if not settings.get("padlock") or not automatic_due(now, settings.get("hour"), state.get("last_ok")):
+        if not settings.get("padlock") or not automatic_due(
+            now, settings.get("hour"), state.get("last_ok")
+        ):
             return None
         # After a failure, wait an hour before trying again: a share that is down stays down a while.
         if state.get("last_try") and now - state["last_try"] < 3600 and state.get("last_error"):
@@ -149,11 +155,17 @@ class NodeExportAPIEndpoints:
         node_name = (config.get("repeater") or {}).get("node_name") or ""
         config_path, storage = self._paths()
         with _lock:
-            sealed = node_export.export_node_with_padlock(config_path, storage, settings["padlock"], node_name)
+            sealed = node_export.export_node_with_padlock(
+                config_path, storage, settings["padlock"], node_name
+            )
             name = export_file_name(node_name)
             node_export.write_private(os.path.join(directory, name), sealed)
         prune(directory, int(settings.get("keep") or KEEP_DEFAULT))
-        logger.warning("[NodeExport] node exported to %s (%d bytes, padlock)", os.path.join(directory, name), len(sealed))
+        logger.warning(
+            "[NodeExport] node exported to %s (%d bytes, padlock)",
+            os.path.join(directory, name),
+            len(sealed),
+        )
         return name
 
     @staticmethod
@@ -201,14 +213,17 @@ class NodeExportAPIEndpoints:
         return self._ok(
             {
                 "directory": directory,
-                "directory_usable": bool(directory) and os.path.isdir(directory) and os.access(directory, os.W_OK),
+                "directory_usable": bool(directory)
+                and os.path.isdir(directory)
+                and os.access(directory, os.W_OK),
                 "keep": int(settings.get("keep") or KEEP_DEFAULT),
                 "exports": list_exports(directory)[:20],
                 "min_passphrase": node_export.MIN_PASSPHRASE,
                 "padlock": bool(settings.get("padlock")),
                 "hour": settings.get("hour") if isinstance(settings.get("hour"), int) else None,
                 "automatic": {
-                    k: read_state(self._paths()[1]).get(k) for k in ("last_ok", "last_name", "last_error")
+                    k: read_state(self._paths()[1]).get(k)
+                    for k in ("last_ok", "last_name", "last_error")
                 },
             }
         )
@@ -261,11 +276,15 @@ class NodeExportAPIEndpoints:
         if cherrypy.request.method != "POST":
             raise cherrypy.HTTPError(405, "Method Not Allowed")
         hour = self._body().get("hour")
-        if hour is not None and (not isinstance(hour, int) or isinstance(hour, bool) or not 0 <= hour <= 23):
+        if hour is not None and (
+            not isinstance(hour, int) or isinstance(hour, bool) or not 0 <= hour <= 23
+        ):
             return self._err("hour must be a whole number from 0 to 23, or null", 400)
         if hour is not None and not self._settings().get("padlock"):
             return self._err("Set the padlock first: automatic exports need it.", 409)
-        failed = self._store(lambda s: s.pop("hour", None) if hour is None else s.__setitem__("hour", hour))
+        failed = self._store(
+            lambda s: s.pop("hour", None) if hour is None else s.__setitem__("hour", hour)
+        )
         return failed or self.status()
 
     @cherrypy.expose
@@ -286,7 +305,13 @@ class NodeExportAPIEndpoints:
         try:
             with open(os.path.join(directory, name), "rb") as f:
                 sealed = f.read(node_export.MAX_ARCHIVE_BYTES + 1)
-            return self._ok({"name": name, "opens": True, **node_export.describe(sealed, body.get("passphrase") or "")})
+            return self._ok(
+                {
+                    "name": name,
+                    "opens": True,
+                    **node_export.describe(sealed, body.get("passphrase") or ""),
+                }
+            )
         except node_export.ExportError as exc:
             return self._err(str(exc), 400)
         except OSError as exc:
@@ -341,8 +366,12 @@ class NodeExportAPIEndpoints:
                 state.update(last_ok=time.time(), last_name=name, last_error=None)
                 write_state(storage, state)
             except Exception as exc:  # noqa: BLE001 - the export itself succeeded
-                logger.warning("[NodeExport] export done, state not recorded: %s", type(exc).__name__)
-            return self._ok({"name": name, "padlock": True, "exports": list_exports(directory)[:20]})
+                logger.warning(
+                    "[NodeExport] export done, state not recorded: %s", type(exc).__name__
+                )
+            return self._ok(
+                {"name": name, "padlock": True, "exports": list_exports(directory)[:20]}
+            )
         if not _lock.acquire(blocking=False):
             return self._err("An export is already being made.", 409)
         try:
@@ -355,8 +384,19 @@ class NodeExportAPIEndpoints:
         finally:
             _lock.release()
         removed = prune(directory, int(settings.get("keep") or KEEP_DEFAULT))
-        logger.warning("[NodeExport] node exported to %s (%d bytes)", os.path.join(directory, name), len(sealed))
-        return self._ok({"name": name, "size": len(sealed), "removed": removed, "exports": list_exports(directory)[:20]})
+        logger.warning(
+            "[NodeExport] node exported to %s (%d bytes)",
+            os.path.join(directory, name),
+            len(sealed),
+        )
+        return self._ok(
+            {
+                "name": name,
+                "size": len(sealed),
+                "removed": removed,
+                "exports": list_exports(directory)[:20],
+            }
+        )
 
     @cherrypy.expose
     @cherrypy.tools.json_out()

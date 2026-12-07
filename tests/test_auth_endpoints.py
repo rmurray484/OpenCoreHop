@@ -519,9 +519,7 @@ def test_by_the_real_path_the_old_password_stops_working_over_the_air(cp_ctx, tm
         who = LocalIdentity()
         return acl.authenticate_client(
             client_identity=Identity(who.get_public_key()),
-            shared_secret=Identity(who.get_public_key()).calc_shared_secret(
-                node.get_private_key()
-            ),
+            shared_secret=Identity(who.get_public_key()).calc_shared_secret(node.get_private_key()),
             password=password,
             timestamp=stamp,
             target_identity_hash=node.get_public_key()[0],

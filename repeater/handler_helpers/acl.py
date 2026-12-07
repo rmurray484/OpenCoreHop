@@ -46,8 +46,8 @@ _ROLE_NAMES = {
 # OpenCoreHop: why a login was refused, for the access log and the login guard.
 # The first three are a credential that did not open the door; the others say the
 # request could not be accepted whatever it carried.
-REFUSED_BAD_PASSWORD = "bad_password"
-REFUSED_DEFAULT_PASSWORD = "default_password"
+REFUSED_BAD_PASSWORD = "bad_password"  # nosec B105 - the name of a refusal, not a password
+REFUSED_DEFAULT_PASSWORD = "default_password"  # nosec B105 - the name of a refusal
 REFUSED_GUESTS = "guests_refused"
 REFUSED_REPLAY = "replay"
 REFUSED_FULL = "acl_full"

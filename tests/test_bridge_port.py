@@ -41,10 +41,16 @@ def make(config=None, clock=None):
 
 def test_it_is_off_unless_turned_on_and_stays_on_the_loopback_by_default():
     assert bridge_port.settings({}) == {"enabled": False, "host": "127.0.0.1", "port": 5058}
-    assert bridge_port.settings({"bridge_port": {"enabled": "yes", "port": "x", "host": ""}})["enabled"] is False
+    assert (
+        bridge_port.settings({"bridge_port": {"enabled": "yes", "port": "x", "host": ""}})[
+            "enabled"
+        ]
+        is False
+    )
     assert bridge_port.settings({"bridge_port": {"enabled": True, "port": 99999}})["port"] == 5058
-    assert bridge_port.settings({"bridge_port": {"enabled": True, "port": 6000, "host": "::1"}}) == {
-        "enabled": True, "host": "::1", "port": 6000}
+    assert bridge_port.settings(
+        {"bridge_port": {"enabled": True, "port": 6000, "host": "::1"}}
+    ) == {"enabled": True, "host": "::1", "port": 6000}
 
 
 def test_the_frames_are_the_firmware_s():
@@ -79,7 +85,9 @@ def test_what_this_node_sends_goes_down_the_wire_once_and_what_comes_up_is_heard
         got = await asyncio.wait_for(reader.readexactly(len(frame(b"\x01payload-a")) * 2), 2)
         assert list(FrameReader().feed(got)) == [b"\x01payload-a", b"\x01payload-b"]
 
-        writer.write(frame(b"\x01from-the-wire") + frame(b"\x03from-the-wire") + frame(b"\x01payload-a"))
+        writer.write(
+            frame(b"\x01from-the-wire") + frame(b"\x03from-the-wire") + frame(b"\x01payload-a")
+        )
         await writer.drain()
         await asyncio.sleep(0.1)
         # Heard once; and what this node sent does not come back to it.
@@ -87,12 +95,17 @@ def test_what_this_node_sends_goes_down_the_wire_once_and_what_comes_up_is_heard
         # What came up the wire is not sent back down when the node repeats it.
         port.on_packet_sent(Packet(b"\x09from-the-wire"))
         await asyncio.sleep(0.05)
-        assert port.status()["sent"] == 2 and port.status()["received"] == 1 and port.status()["dropped"] == 2
+        assert (
+            port.status()["sent"] == 2
+            and port.status()["received"] == 1
+            and port.status()["dropped"] == 2
+        )
         assert port.status()["connected"] == 1
         writer.close()
         await asyncio.sleep(0.05)
         assert port.status()["connected"] == 0
         await port.stop()
+
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
@@ -105,23 +118,32 @@ def test_the_wire_is_told_at_once_what_this_node_hears_on_a_radio():
     async def scenario():
         port, _ = make()
         await port.start()
-        reader, writer = await asyncio.open_connection("127.0.0.1", port._server.sockets[0].getsockname()[1])
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", port._server.sockets[0].getsockname()[1]
+        )
         await asyncio.sleep(0.05)
         raw = b"\x01heard-on-the-air"
         port.on_packet_heard(Heard("radio0"), raw, {})
-        port.on_packet_heard(Heard("radio0"), b"\x02heard-on-the-air", {})  # another copy of the same flood
-        port.on_packet_heard(Heard(bridge_port.INGRESS_ID), b"\x01from-the-wire", {})  # the wire knows
+        port.on_packet_heard(
+            Heard("radio0"), b"\x02heard-on-the-air", {}
+        )  # another copy of the same flood
+        port.on_packet_heard(
+            Heard(bridge_port.INGRESS_ID), b"\x01from-the-wire", {}
+        )  # the wire knows
         port.on_packet_heard(Heard(), b"\x01", {})  # not a packet
         port.on_packet_heard(None, None, None)
         got = await asyncio.wait_for(reader.readexactly(10), 2)
         assert got == b"\xc0\x3d" + bytes.fromhex(key(raw))[:8]
         # The packet itself still goes down when the node repeats it: the notice is not the packet.
         port.on_packet_sent(Packet(b"\x03heard-on-the-air"))
-        assert await asyncio.wait_for(reader.readexactly(len(frame(b"\x03heard-on-the-air"))), 2) == frame(b"\x03heard-on-the-air")
+        assert await asyncio.wait_for(
+            reader.readexactly(len(frame(b"\x03heard-on-the-air"))), 2
+        ) == frame(b"\x03heard-on-the-air")
         # A frame reader takes a notice for noise between two frames.
         assert list(FrameReader().feed(got + frame(b"abc"))) == [b"abc"]
         writer.close()
         await port.stop()
+
     asyncio.run(asyncio.wait_for(scenario(), 10))
 
 
@@ -141,6 +163,7 @@ def test_turned_off_it_opens_nothing():
         port, _ = make(config={})
         assert await port.start() is False and port.status()["open"] is False
         await port.stop()
+
     asyncio.run(scenario())
 
 

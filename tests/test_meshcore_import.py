@@ -129,8 +129,15 @@ def test_the_modem_in_service_is_found_from_the_open_files(tmp_path):
 def _endpoints(monkeypatch, tmp_path, node, plugged):
     saved = []
     api = SimpleNamespace(
-        config={"repeater": {"identity_key": b"\x01" * 32, "node_name": "Ancien", "latitude": 1.0, "longitude": 2.0},
-                "storage": {"storage_dir": str(tmp_path)}},
+        config={
+            "repeater": {
+                "identity_key": b"\x01" * 32,
+                "node_name": "Ancien",
+                "latitude": 1.0,
+                "longitude": 2.0,
+            },
+            "storage": {"storage_dir": str(tmp_path)},
+        },
         config_manager=SimpleNamespace(save_to_file=lambda: saved.append(1) or True),
         _other_identity_pubkeys=lambda index: set(),
         created=[],
@@ -153,14 +160,20 @@ def test_a_node_still_plugged_in_is_not_taken_over(monkeypatch, tmp_path):
     public, private = _keys()
     ep, api, saved = _endpoints(monkeypatch, tmp_path, _read(_room(public, private)), {"yes": True})
     cherrypy.request.json = {"confirm": True, "admin_password": "secret"}
-    answer = mi.MeshcoreImportAPIEndpoints.apply.__wrapped__(ep) if hasattr(mi.MeshcoreImportAPIEndpoints.apply, "__wrapped__") else ep.apply()
+    answer = (
+        mi.MeshcoreImportAPIEndpoints.apply.__wrapped__(ep)
+        if hasattr(mi.MeshcoreImportAPIEndpoints.apply, "__wrapped__")
+        else ep.apply()
+    )
     assert answer["success"] is False and "Unplug" in answer["error"]
     assert api.created == [] and saved == []
 
 
 def test_a_room_is_created_with_its_own_key_once_unplugged(monkeypatch, tmp_path):
     public, private = _keys()
-    ep, api, _saved = _endpoints(monkeypatch, tmp_path, _read(_room(public, private)), {"yes": False})
+    ep, api, _saved = _endpoints(
+        monkeypatch, tmp_path, _read(_room(public, private)), {"yes": False}
+    )
     cherrypy.request.json = {"confirm": True, "admin_password": "secret"}
     answer = ep.apply()
     assert answer["success"] is True and answer["taken_over_as"] == "room_server"
@@ -185,13 +198,23 @@ def test_a_room_needs_a_password_and_a_confirmation(monkeypatch, tmp_path):
 
 def test_the_repeater_takes_the_node_identity_and_the_old_key_is_set_aside(monkeypatch, tmp_path):
     public, private = _keys()
-    node = _read(_room(public, private, **{"get role": "> repeater", "get name": "> YYY-RPT-Essai"}))
+    node = _read(
+        _room(public, private, **{"get role": "> repeater", "get name": "> YYY-RPT-Essai"})
+    )
     ep, api, saved = _endpoints(monkeypatch, tmp_path, node, {"yes": False})
     cherrypy.request.json = {"confirm": True}
     answer = ep.apply()
-    assert answer == {"success": True, "taken_over_as": "repeater", "name": "YYY-RPT-Essai", "restart_required": True}
+    assert answer == {
+        "success": True,
+        "taken_over_as": "repeater",
+        "name": "YYY-RPT-Essai",
+        "restart_required": True,
+    }
     repeater = api.config["repeater"]
-    assert repeater["identity_key"] == bytes.fromhex(private) and repeater["node_name"] == "YYY-RPT-Essai"
+    assert (
+        repeater["identity_key"] == bytes.fromhex(private)
+        and repeater["node_name"] == "YYY-RPT-Essai"
+    )
     assert (repeater["latitude"], repeater["longitude"]) == (49.008, -66.958)
     assert saved == [1]
     (backup,) = list((tmp_path / "identity-backups").iterdir())
@@ -201,9 +224,13 @@ def test_the_repeater_takes_the_node_identity_and_the_old_key_is_set_aside(monke
 
 def test_older_firmware_without_get_role_is_told_apart_by_its_start_banner():
     public, private = _keys()
-    fake = _room(public, private, **{"get role": "Unknown command"}).boot("ESP-ROM\r\nRoom ID: 6EB4AC9E\r\n")
+    fake = _room(public, private, **{"get role": "Unknown command"}).boot(
+        "ESP-ROM\r\nRoom ID: 6EB4AC9E\r\n"
+    )
     assert _read(fake)["role"] == "room_server"
-    fake = _room(public, private, **{"get role": "Unknown command"}).boot("Repeater ID: 0ABCAFFB\r\n")
+    fake = _room(public, private, **{"get role": "Unknown command"}).boot(
+        "Repeater ID: 0ABCAFFB\r\n"
+    )
     assert _read(fake)["role"] == "repeater"
 
 
@@ -213,13 +240,17 @@ def test_without_role_or_banner_the_operator_chooses():
     with pytest.raises(ValueError, match="Choose its kind"):
         _read(fake)
     fake = _room(public, private, **{"get role": "Unknown command"})
-    node = mi.read_node("/dev/ttyUSB9", open_port=lambda path: fake, boot_wait=0, role_hint="repeater")
+    node = mi.read_node(
+        "/dev/ttyUSB9", open_port=lambda path: fake, boot_wait=0, role_hint="repeater"
+    )
     assert node["role"] == "repeater"
 
 
 def test_a_refusal_is_written_to_the_journal_without_any_secret(monkeypatch, tmp_path, caplog):
     public, private = _keys()
-    ep, _api, _saved = _endpoints(monkeypatch, tmp_path, _read(_room(public, private)), {"yes": True})
+    ep, _api, _saved = _endpoints(
+        monkeypatch, tmp_path, _read(_room(public, private)), {"yes": True}
+    )
     cherrypy.request.json = {"confirm": True, "admin_password": "motdepasse-secret"}
     with caplog.at_level("WARNING", logger="MeshcoreImport"):
         answer = ep.apply()
@@ -230,10 +261,19 @@ def test_a_refusal_is_written_to_the_journal_without_any_secret(monkeypatch, tmp
 
 
 def test_the_advert_intervals_follow_the_node_in_hours():
-    assert mi.advert_hours("47", "240") == {"flood_advert_interval_hours": 47, "direct_advert_interval_hours": 4}
-    assert mi.advert_hours("0", "0") == {"flood_advert_interval_hours": 0, "direct_advert_interval_hours": 0}
+    assert mi.advert_hours("47", "240") == {
+        "flood_advert_interval_hours": 47,
+        "direct_advert_interval_hours": 4,
+    }
+    assert mi.advert_hours("0", "0") == {
+        "flood_advert_interval_hours": 0,
+        "direct_advert_interval_hours": 0,
+    }
     # Rounded up, never down to "never"; a reply that is not a number is left to the default.
-    assert mi.advert_hours("12", "90") == {"flood_advert_interval_hours": 12, "direct_advert_interval_hours": 2}
+    assert mi.advert_hours("12", "90") == {
+        "flood_advert_interval_hours": 12,
+        "direct_advert_interval_hours": 2,
+    }
     assert mi.advert_hours("12", "2")["direct_advert_interval_hours"] == 1
     assert mi.advert_hours("Unknown command", None) == {}
 
@@ -246,4 +286,7 @@ def test_a_room_taken_over_keeps_adverting(monkeypatch, tmp_path):
     cherrypy.request.json = {"confirm": True, "admin_password": "secret"}
     assert ep.apply()["success"] is True
     settings = api.created[0]["settings"]
-    assert (settings["flood_advert_interval_hours"], settings["direct_advert_interval_hours"]) == (47, 4)
+    assert (settings["flood_advert_interval_hours"], settings["direct_advert_interval_hours"]) == (
+        47,
+        4,
+    )
