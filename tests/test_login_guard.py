@@ -112,13 +112,39 @@ async def test_five_wrong_passwords_and_the_right_one_is_no_longer_examined(node
     assert await node.login(stranger, ADMIN) is False  # held off: not even looked at
 
     assert node.log() == [("login_refused", "bad_password")] * 5 + [
-        ("blocked", "5 failed logins in 10 min: ignored for 15 min")
+        ("blocked", "5 wrong passwords in 10 min: ignored for 15 min")
     ]
     (held,) = node.status()["held"]
     assert held["client_pubkey"] == stranger.get_public_key().hex()
     assert held["kind"] == "blocked"
     assert held["ignored"] == 1
     assert held["until"] - held["since"] == 900
+
+
+@pytest.mark.asyncio
+async def test_each_refusal_says_where_its_key_stands(node):
+    """"Is that counted?": the line itself answers, failure 1 of 5, 2 of 5..."""
+    stranger, admin = LocalIdentity(), LocalIdentity()
+    key = node.repeater.get_public_key().hex()
+
+    def counts(client):
+        rows = reversed(node.store.get_access_log(key, limit=500))
+        mine = [r for r in rows if r["client_pubkey"] == client.get_public_key().hex()]
+        return [(r["event"], r["failures"], r["role"]) for r in mine]
+
+    await node.login(stranger, "a guess")
+    await node.login(stranger, "")  # no password: written, not counted
+    node.now += 601  # the first one leaves the 10 minute window
+    for _ in range(5):
+        await node.login(stranger, "a guess")
+    assert counts(stranger) == [("login_refused", n, None) for n in (1, 0, 1, 2, 3, 4, 5)] + [
+        ("blocked", None, None)
+    ]
+
+    # A key holding admin rights: written, never counted, and the line says why.
+    assert await node.login(admin, ADMIN) is True
+    await node.login(admin, "a typo")
+    assert counts(admin) == [("login", None, "admin"), ("login_refused", 0, "admin")]
 
 
 @pytest.mark.asyncio
@@ -201,13 +227,45 @@ async def test_a_key_holding_admin_rights_is_never_held_off(node):
 
 
 @pytest.mark.asyncio
-async def test_a_blank_password_where_guests_are_refused_is_a_failure_like_another(node):
-    stranger = LocalIdentity()
-    for _ in range(5):
-        assert await node.login(stranger, "") is False
+async def test_asking_in_without_a_password_never_counts(node):
+    """It guesses nothing: people may do it as often as they like, they just do not get in."""
+    visitor = LocalIdentity()
+    key = node.repeater.get_public_key().hex()
+    for _ in range(12):
+        assert await node.login(visitor, "") is False
 
-    assert node.log()[:5] == [("login_refused", "guests_refused")] * 5
+    assert node.status()["held"] == []
+    assert node.status()["brake"]["active"] is False
+    rows = node.store.get_access_log(key, limit=500)
+    assert [(r["event"], r["detail"], r["failures"]) for r in rows] == [
+        ("login_refused", "guests_refused", 0)
+    ] * 12
+
+    # Wrong passwords still count, and the visits without one neither add to them
+    # nor clear them.
+    for _ in range(4):
+        await node.login(visitor, "a guess")
+    for _ in range(6):
+        await node.login(visitor, "")
+    assert node.status()["held"] == []
+    await node.login(visitor, "a guess")
     assert node.status()["held"][0]["kind"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_a_password_does_not_take_a_passwords_turn(node):
+    """Slowed down, the device rations passwords: one that carries none is not rationed."""
+    for _ in range(10):
+        await node.login(LocalIdentity(), "a guess")
+    assert node.status()["brake"]["active"] is True
+    key = node.repeater.get_public_key().hex()
+    written = len(node.store.get_access_log(key, limit=500))
+
+    node.now += 21  # a password may be examined again
+    assert await node.login(LocalIdentity(), "") is False  # refused, but looked at
+    assert len(node.store.get_access_log(key, limit=500)) == written + 1
+    assert await node.login(LocalIdentity(), GUEST) is True  # its turn was not taken
+    assert node.status()["brake"]["ignored"] == 0
 
 
 @pytest.mark.asyncio
@@ -492,6 +550,31 @@ def test_the_limits_come_from_the_config_and_a_bad_value_keeps_the_default():
     assert settings == GuardSettings(max_failures=3, block_seconds=60)
     assert GuardSettings.from_config({}) == GuardSettings()
     assert GuardSettings.from_config({"repeater": {"security": {"login_guard": "off"}}}).enabled
+
+
+def test_a_log_begun_before_the_count_was_written_gains_the_column(tmp_path):
+    """A node that upgrades keeps its lines; the older ones simply say nothing of a count."""
+    import sqlite3
+
+    first = SQLiteHandler(tmp_path)
+    with sqlite3.connect(first.sqlite_path) as conn:
+        conn.execute("ALTER TABLE access_log DROP COLUMN failures")  # as the table was
+        conn.execute(
+            "INSERT INTO access_log (timestamp, identity_pubkey, identity_label, event, via, detail)"
+            " VALUES (1, 'aa', 'repeater', 'login_refused', 'radio', 'bad_password')"
+        )
+
+    upgraded = SQLiteHandler(tmp_path)
+    upgraded.add_access_event(
+        timestamp=2,
+        identity_pubkey="aa",
+        identity_label="repeater",
+        event="login_refused",
+        via="radio",
+        detail="bad_password",
+        failures=3,
+    )
+    assert [row["failures"] for row in upgraded.get_access_log("aa")] == [3, None]
 
 
 def test_the_log_ages_out_and_is_capped(tmp_path, monkeypatch):

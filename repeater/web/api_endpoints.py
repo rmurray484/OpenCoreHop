@@ -8432,11 +8432,25 @@ class APIEndpoints:
         return key
 
     @staticmethod
-    def _web_user() -> str:
+    def _operator() -> tuple:
+        """``(who, via)`` for the access log: who acts on this request, and from where.
+
+        A browser session is the console user ("web"). The node's own command-line
+        tool logs in as the same user and names itself in its client id ("cli"): a
+        timer that runs it every hour is not somebody at the console. A program
+        holding an API token is named by its token ("api").
+        """
+        from repeater.handler_helpers.login_guard import VIA_API, VIA_CLI, VIA_WEB
+
         user = getattr(cherrypy.request, "user", None)
-        if isinstance(user, dict) and user.get("username"):
-            return str(user["username"])
-        return "web"
+        if not isinstance(user, dict):
+            return "web", VIA_WEB
+        if user.get("auth_type") == "api_token":
+            return str(user.get("token_name") or "API token"), VIA_API
+        name = str(user.get("username") or "web")
+        if user.get("client_id") == "pymc-cli":
+            return name, VIA_CLI
+        return name, VIA_WEB
 
     def _access_names(self, pubkeys) -> dict:
         """``{pubkey_hex: name}`` for the keys of an access log.
@@ -8477,13 +8491,15 @@ class APIEndpoints:
             guard = getattr(login_helper, "guard", None)
             if guard is None or identity is None:
                 return
+            who, via = self._operator()
             guard.record_console(
                 identity.get_public_key().hex(),
                 event,
-                self._web_user(),
+                who,
                 client_key=client_key,
                 role=role,
                 detail=detail,
+                via=via,
             )
         except Exception as e:
             logger.error(f"Could not note a console action in the access log: {e}")
@@ -8507,11 +8523,12 @@ class APIEndpoints:
         GET /api/access_guard?identity_name=repeater - Who each device holds off now
 
         For each hosted device (or the one named): the keys it ignores, blocked
-        for a while after too many failed logins or banned by an operator, and
-        whether the device is slowed down. A key that fails ``max_failures``
-        logins in ``window_seconds`` is ignored for ``block_seconds``; after
-        ``brake_failures`` failures from any keys the device examines one
-        password per ``brake_interval_seconds`` for ``brake_seconds``.
+        for a while after too many wrong passwords or banned by an operator, and
+        whether the device is slowed down. A key that gives ``max_failures``
+        wrong passwords in ``window_seconds`` is ignored for ``block_seconds``;
+        after ``brake_failures`` of them from any keys the device examines one
+        password per ``brake_interval_seconds`` for ``brake_seconds``. A request
+        without a password never counts.
         """
         self._set_cors_headers()
         if cherrypy.request.method == "OPTIONS":
@@ -8580,6 +8597,10 @@ class APIEndpoints:
                     "snr": row["snr"],
                     "hops": row["hops"],
                     "route": row["route"],
+                    # For a refusal that counts against its key: how many the key
+                    # had in the window, this one included. 0: not counted. None:
+                    # another kind of line, or one written before the count was.
+                    "failures": row["failures"],
                     # The name the device had when the line was written.
                     "identity_label": row["identity_label"],
                 }
@@ -8612,7 +8633,8 @@ class APIEndpoints:
                 client_key = self._access_client_key(data)
             except ValueError as e:
                 return self._error(e)
-            if not guard.unblock(identity.get_public_key().hex(), client_key, self._web_user()):
+            who, via = self._operator()
+            if not guard.unblock(identity.get_public_key().hex(), client_key, who, via=via):
                 return self._error(f"That key is neither blocked nor banned on '{name}'")
             logger.info(f"Lifted the hold on {client_key[:6].hex()}... on '{name}'")
             return self._success({"identity_name": name}, message="Key released")
@@ -8646,9 +8668,8 @@ class APIEndpoints:
             except ValueError as e:
                 return self._error(e)
             reason = str(data.get("reason") or "").strip()[:200]
-            if not guard.ban(
-                identity.get_public_key().hex(), client_key, reason, self._web_user()
-            ):
+            who, via = self._operator()
+            if not guard.ban(identity.get_public_key().hex(), client_key, reason, who, via=via):
                 return self._error(f"'{name}' is not guarded")
             from repeater.handler_helpers.acl import ACLStoreError
 
@@ -8687,7 +8708,8 @@ class APIEndpoints:
                 guard, name, _type, identity, _acl = self._access_device(data.get("identity_name"))
             except ValueError as e:
                 return self._error(e)
-            if not guard.release_brake(identity.get_public_key().hex(), self._web_user()):
+            who, via = self._operator()
+            if not guard.release_brake(identity.get_public_key().hex(), who, via=via):
                 return self._error(f"'{name}' is not slowed down")
             return self._success({"identity_name": name}, message="Device released")
         except cherrypy.HTTPError:

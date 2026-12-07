@@ -5,11 +5,13 @@ many as the air carries: a repeater or a room is as safe as its password is long
 This guard stands in front of the access list of every device the node hosts (the
 repeater's and each room's, each one apart, as real devices would be):
 
-- a key that fails ``max_failures`` logins within ``window_seconds`` is ignored for
-  ``block_seconds``: its requests are not examined, right password or not;
-- a new key costs nothing to make, so failures also count for the device as a whole:
-  after ``brake_failures`` of them the device examines one password per
+- a key that gives ``max_failures`` wrong passwords within ``window_seconds`` is
+  ignored for ``block_seconds``: its requests are not examined, right password or not;
+- a new key costs nothing to make, so wrong passwords also count for the device as a
+  whole: after ``brake_failures`` of them the device examines one password per
   ``brake_interval_seconds`` for ``brake_seconds``, whatever key sends it;
+- a request without a password never counts, and is never slowed down: it is let in
+  or not by the device's settings, and guesses nothing;
 - a key that already holds admin rights on the device is never slowed or blocked:
   nobody else can send from it, and its owner needs no password;
 - an operator can ban a key for good, and lift any block.
@@ -28,7 +30,7 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from .acl import REFUSED_BAD_PASSWORD, REFUSED_DEFAULT_PASSWORD, REFUSED_GUESTS
+from .acl import REFUSED_BAD_PASSWORD, REFUSED_DEFAULT_PASSWORD
 
 logger = logging.getLogger("LoginGuard")
 
@@ -45,8 +47,12 @@ EVENT_COMMAND_REFUSED = "command_refused"
 EVENT_ACCESS_GRANTED = "access_granted"
 EVENT_ACCESS_REMOVED = "access_removed"
 
+# How an event reached the device: by radio, from the web console in a browser, from
+# the node's own command-line tool, or from a program holding an API token.
 VIA_RADIO = "radio"
 VIA_WEB = "web"
+VIA_CLI = "cli"
+VIA_API = "api"
 
 # What admit() answers when a request is not to be examined.
 IGNORED_BANNED = "banned"
@@ -54,10 +60,11 @@ IGNORED_BLOCKED = "blocked"
 IGNORED_BRAKED = "braked"
 IGNORED_COPY = "copy"
 
-# A refusal that counts against the sender: a credential that did not open the door.
-# A replayed request, a full table or a room without passwords say nothing of what
-# the sender knows.
-COUNTED_REFUSALS = frozenset({REFUSED_BAD_PASSWORD, REFUSED_DEFAULT_PASSWORD, REFUSED_GUESTS})
+# A refusal that counts against the sender: a password that was tried and was wrong.
+# Asking in without a password where guests are not let in guesses nothing: people may
+# do it as often as they like, they just do not get in. A replayed request, a full
+# table or a room without passwords say nothing of what the sender knows either.
+COUNTED_REFUSALS = frozenset({REFUSED_BAD_PASSWORD, REFUSED_DEFAULT_PASSWORD})
 
 # Keys remembered per device. The brake keeps the real number far below this: once
 # it is on, at most a few new keys a minute get as far as being remembered.
@@ -248,6 +255,7 @@ class LoginGuard:
         client_key: bytes,
         sender_timestamp: int,
         holds_admin: bool,
+        has_password: bool = True,
     ) -> Optional[str]:
         """None when the request is to be examined, else why it is ignored (``IGNORED_*``)."""
         device_key_hex = device_key_hex.lower()
@@ -272,7 +280,9 @@ class LoginGuard:
                         self._count_ignored(block)
                         return IGNORED_BLOCKED
                     self._end_block(device, client_key, block)
-                if self._brake_is_on(device, now):
+                # The slow-down rations passwords: a request that carries none is
+                # not one of them, and does not take a password's turn.
+                if has_password and self._brake_is_on(device, now):
                     last = device.brake_last_examined
                     if last is not None and now - last < self.settings.brake_interval_seconds:
                         device.brake_ignored += 1
@@ -302,15 +312,18 @@ class LoginGuard:
                 device.failures.pop(client_key, None)
                 self._log(device, EVENT_LOGIN, client_key=client_key, role=role, heard=heard)
                 return
-            self._log(
-                device,
-                EVENT_REFUSED,
-                client_key=client_key,
-                role=role,
-                detail=refusal or "",
-                heard=heard,
-            )
             if not self.settings.enabled or holds_admin or refusal not in COUNTED_REFUSALS:
+                # Written, not counted (0, where an older line that says nothing has
+                # NULL). The role says why when the key holds admin rights.
+                self._log(
+                    device,
+                    EVENT_REFUSED,
+                    client_key=client_key,
+                    role="admin" if holds_admin else role,
+                    detail=refusal or "",
+                    heard=heard,
+                    failures=0,
+                )
                 return
             now = self._clock()
             window_start = now - self.settings.window_seconds
@@ -325,10 +338,20 @@ class LoginGuard:
             times.append(now)
             while times and times[0] < window_start:
                 times.popleft()
+            # The line says where the key stands: "failure 3 of 5".
+            self._log(
+                device,
+                EVENT_REFUSED,
+                client_key=client_key,
+                role=role,
+                detail=refusal or "",
+                heard=heard,
+                failures=len(times),
+            )
             if len(times) >= self.settings.max_failures:
                 device.failures.pop(client_key, None)
                 reason = (
-                    f"{self.settings.max_failures} failed logins in "
+                    f"{self.settings.max_failures} wrong passwords in "
                     f"{_minutes(self.settings.window_seconds)}"
                 )
                 device.blocks[client_key] = _Hold(self._wall(), now + self.settings.block_seconds, reason)
@@ -356,7 +379,7 @@ class LoginGuard:
                     device.brake_last_examined = now
                     device.brake_ignored = 0
                     detail = (
-                        f"{len(device.recent_failures)} failed logins in "
+                        f"{len(device.recent_failures)} wrong passwords in "
                         f"{_minutes(self.settings.window_seconds)}, all keys together: one "
                         f"password examined per {self.settings.brake_interval_seconds} s for "
                         f"{_minutes(self.settings.brake_seconds)}"
@@ -405,9 +428,11 @@ class LoginGuard:
         client_key: Optional[bytes] = None,
         role: Optional[str] = None,
         detail: str = "",
+        via: str = VIA_WEB,
     ) -> None:
-        """Write what an operator did to a device from the web console: a key given a
-        role or removed from its access list, a command typed in the terminal."""
+        """Write what an operator did to a device without the radio: a key given a role
+        or removed from its access list, a command typed in the terminal. ``via`` says
+        from where: the web console, the node's command line, a program with a token."""
         with self._lock:
             device = self._devices.get(device_key_hex.lower())
             if device is None:
@@ -417,7 +442,7 @@ class LoginGuard:
                 event,
                 client_key=bytes(client_key) if client_key is not None else None,
                 actor=actor,
-                via=VIA_WEB,
+                via=via,
                 role=role,
                 detail=detail[:300],
             )
@@ -470,7 +495,9 @@ class LoginGuard:
                 },
             }
 
-    def ban(self, device_key_hex: str, client_key: bytes, reason: str, by: str) -> bool:
+    def ban(
+        self, device_key_hex: str, client_key: bytes, reason: str, by: str, via: str = VIA_WEB
+    ) -> bool:
         """Ignore a key on a device until an operator lifts it. Raises if it cannot be stored."""
         client_key = bytes(client_key)
         with self._lock:
@@ -487,10 +514,12 @@ class LoginGuard:
                 hold.last_attempt = previous.last_attempt
             device.bans[client_key] = hold
             device.failures.pop(client_key, None)
-            self._log(device, EVENT_BANNED, client_key=client_key, actor=by, via=VIA_WEB, detail=reason)
+            self._log(device, EVENT_BANNED, client_key=client_key, actor=by, via=via, detail=reason)
             return True
 
-    def unblock(self, device_key_hex: str, client_key: bytes, by: str) -> bool:
+    def unblock(
+        self, device_key_hex: str, client_key: bytes, by: str, via: str = VIA_WEB
+    ) -> bool:
         """Lift a block or a ban. False when the key was held by neither."""
         client_key = bytes(client_key)
         with self._lock:
@@ -510,16 +539,16 @@ class LoginGuard:
             detail = f"{kind} lifted" + (
                 f"; {_requests(hold.ignored)} ignored meanwhile" if hold.ignored else ""
             )
-            self._log(device, EVENT_UNBLOCKED, client_key=client_key, actor=by, via=VIA_WEB, detail=detail)
+            self._log(device, EVENT_UNBLOCKED, client_key=client_key, actor=by, via=via, detail=detail)
             return True
 
-    def release_brake(self, device_key_hex: str, by: str) -> bool:
+    def release_brake(self, device_key_hex: str, by: str, via: str = VIA_WEB) -> bool:
         """Let a slowed-down device examine every request again. False when it was not slowed."""
         with self._lock:
             device = self._devices.get(device_key_hex.lower())
             if device is None or not self._brake_is_on(device, self._clock()):
                 return False
-            self._end_brake(device, actor=by, via=VIA_WEB)
+            self._end_brake(device, actor=by, via=via)
             return True
 
     # ------------------------------------------------------------------
@@ -574,6 +603,7 @@ class LoginGuard:
         role: Optional[str] = None,
         detail: str = "",
         heard: Optional[Heard] = None,
+        failures: Optional[int] = None,
     ) -> None:
         """Write one line of the access log. A log that cannot be written never stops a login."""
         if self._store is None:
@@ -594,6 +624,7 @@ class LoginGuard:
                 snr=heard.snr,
                 hops=heard.hops,
                 route=heard.route,
+                failures=failures,
             )
         except Exception as e:
             logger.error("Could not write the access log of '%s': %s", device.label, e)

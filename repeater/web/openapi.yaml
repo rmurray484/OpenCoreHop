@@ -3670,11 +3670,12 @@ paths:
       summary: Keys each device holds off, and whether it is slowed down
       description: |
         The limit on login attempts by radio, per hosted device (the repeater and
-        each room server, counted apart). A key that fails `max_failures` logins
-        within `window_seconds` is ignored for `block_seconds`: its requests are
-        not examined, right password or not. After `brake_failures` failures from
-        any keys, the device examines one password per `brake_interval_seconds`
-        for `brake_seconds`. A key holding admin rights on the device is never
+        each room server, counted apart). A key that gives `max_failures` wrong
+        passwords within `window_seconds` is ignored for `block_seconds`: its
+        requests are not examined, right password or not. After `brake_failures`
+        wrong passwords from any keys, the device examines one password per
+        `brake_interval_seconds` for `brake_seconds`. A request without a
+        password never counts. A key holding admin rights on the device is never
         slowed or blocked. A ban holds until lifted.
       parameters:
         - name: identity_name
@@ -6800,7 +6801,10 @@ components:
             - access_removed
         via:
           type: string
-          enum: [radio, web]
+          enum: [radio, web, cli, api]
+          description: |
+            How it reached the device: by radio; from the web console in a browser;
+            from the node's own command-line tool; from a program with an API token.
         client_pubkey:
           type: string
           nullable: true
@@ -6811,7 +6815,7 @@ components:
         actor:
           type: string
           nullable: true
-          description: Who, from the web console
+          description: Who, when not by radio; the console user, or the API token's name
         role:
           type: string
           nullable: true
@@ -6823,6 +6827,16 @@ components:
             For login_refused, why: bad_password, default_password, guests_refused,
             replay, acl_full or no_passwords. For a command, its text and reply with
             any password masked. Otherwise a sentence.
+        failures:
+          type: integer
+          nullable: true
+          description: |
+            For a refused login that counts against its key: how many the key has
+            within the window, this one included (the key is blocked at
+            max_failures). 0 when the refusal does not count: no password was
+            tried, the key holds admin rights, the request was a replay, the access
+            list is full, the limit is switched off. Null on other lines and on
+            those written before the count.
         rssi:
           type: integer
           nullable: true

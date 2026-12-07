@@ -1269,7 +1269,8 @@ class SQLiteHandler:
                         rssi INTEGER,
                         snr REAL,
                         hops INTEGER,
-                        route TEXT
+                        route TEXT,
+                        failures INTEGER
                     )
                 """
                 )
@@ -1277,6 +1278,15 @@ class SQLiteHandler:
                     "CREATE INDEX IF NOT EXISTS idx_access_log_identity "
                     "ON access_log(identity_pubkey, id)"
                 )
+                # ``failures``: for a refused login that counts against its key, how
+                # many that key has in the window, this one included; 0 for a
+                # refusal that does not count; NULL on other lines and on those
+                # written before the column. Added to a table created before it,
+                # here rather than in the migrations, as for acl_entries above.
+                columns = [c[1] for c in conn.execute("PRAGMA table_info(access_log)")]
+                if "failures" not in columns:
+                    conn.execute("ALTER TABLE access_log ADD COLUMN failures INTEGER")
+                    logger.info("Added failures column to access_log table")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS access_bans (
@@ -5349,13 +5359,15 @@ class SQLiteHandler:
         snr: Optional[float] = None,
         hops: Optional[int] = None,
         route: Optional[str] = None,
+        failures: Optional[int] = None,
     ) -> None:
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO access_log (timestamp, identity_pubkey, identity_label, event, via,
-                                        client_pubkey, actor, role, detail, rssi, snr, hops, route)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                        client_pubkey, actor, role, detail, rssi, snr, hops, route,
+                                        failures)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     float(timestamp),
@@ -5371,6 +5383,7 @@ class SQLiteHandler:
                     snr,
                     hops,
                     route,
+                    failures,
                 ),
             )
 

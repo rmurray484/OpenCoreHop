@@ -145,14 +145,15 @@ repeater:
     # (Sessions page of the web console), where a block can be lifted.
     # login_guard:
     #   enabled: true
-    #   # A key that fails this many logins within the window is ignored for
-    #   # block_seconds: its requests are not examined, right password or not.
+    #   # A key that gives this many wrong passwords within the window is
+    #   # ignored for block_seconds: its requests are not examined, right
+    #   # password or not. Asking in without a password never counts.
     #   max_failures: 5
     #   window_seconds: 600
     #   block_seconds: 900
-    #   # A new key costs nothing to make, so failures also count for the
-    #   # device as a whole: after this many, whoever sent them, it examines
-    #   # one password per brake_interval_seconds for brake_seconds.
+    #   # A new key costs nothing to make, so wrong passwords also count for
+    #   # the device as a whole: after this many, whoever sent them, it
+    #   # examines one password per brake_interval_seconds for brake_seconds.
     #   brake_failures: 10
     #   brake_interval_seconds: 20
     #   brake_seconds: 900

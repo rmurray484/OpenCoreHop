@@ -58,7 +58,7 @@ async def test_the_console_shows_who_a_device_holds_off_and_why(db, request_ctx)
     assert held["client_pubkey"] == stranger.get_public_key().hex()
     assert (held["kind"], held["reason"], held["ignored"]) == (
         "blocked",
-        "5 failed logins in 10 min",
+        "5 wrong passwords in 10 min",
         1,
     )
     assert held["client_name"] is None  # never heard advertising
@@ -264,6 +264,43 @@ def test_what_the_operator_does_from_the_console_is_written_too(db, request_ctx)
     )
     assert masked["detail"] == "password *** => password now: ***"
     assert "s3cret" not in str(db.get_access_log(daemon.local_identity.get_public_key().hex()))
+
+
+def test_the_log_says_from_where_the_operator_acted(db, request_ctx):  # noqa: F811
+    """A timer running the node's command-line tool every hour is not somebody at the console."""
+    from types import SimpleNamespace
+
+    daemon = _Daemon(db, [])
+    daemon.text_helper = SimpleNamespace(cli=SimpleNamespace(handle_command=lambda **kw: "OK"))
+    api = _api(daemon)
+    terminal = lambda: APIEndpoints.cli.__wrapped__(api)  # noqa: E731
+
+    for user in (
+        {"username": "admin", "client_id": "a-browser-tab", "auth_type": "jwt"},
+        {"username": "admin", "client_id": "pymc-cli", "auth_type": "jwt"},
+        {"username": "api_token", "token_name": "home-automation", "auth_type": "api_token"},
+    ):
+        request_ctx.user = user
+        assert _post(request_ctx, terminal, {"command": "set radio.fem.rxgain on"})["success"]
+
+    request_ctx.method = "GET"
+    entries = api.access_log(identity_name="repeater")["data"]["entries"]
+    assert [(e["via"], e["actor"]) for e in reversed(entries)] == [
+        ("web", "admin"),
+        ("cli", "admin"),
+        ("api", "home-automation"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_api_gives_the_count_of_each_refusal(db, request_ctx):  # noqa: F811
+    daemon = _Daemon(db, [])
+    api = _api(daemon)
+    stranger = LocalIdentity()
+    for _ in range(3):
+        await _login(daemon, stranger, "a guess")
+    entries = api.access_log(identity_name="repeater")["data"]["entries"]
+    assert [e["failures"] for e in entries] == [3, 2, 1]
 
 
 def test_requests_that_name_nothing_are_refused_with_the_reason(db, request_ctx):  # noqa: F811

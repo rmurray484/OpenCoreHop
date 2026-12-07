@@ -203,7 +203,9 @@ class LoginHelper:
             client_key = bytes(client_identity.get_public_key())
             known = identity_acl.get_client(client_key)
             holds_admin = known is not None and known.is_admin()
-            ignored = self.guard.admit(device_key, client_key, timestamp, holds_admin)
+            ignored = self.guard.admit(
+                device_key, client_key, timestamp, holds_admin, has_password=bool(password)
+            )
             if ignored is not None:
                 logger.debug(
                     f"Login from {client_key[:6].hex()} to '{name}' not examined: {ignored}"
