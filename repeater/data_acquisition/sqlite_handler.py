@@ -3025,8 +3025,14 @@ class SQLiteHandler:
                     "avg_payload_length": round(stats["avg_payload_length"] or 0, 1),
                     "avg_tx_delay": round(stats["avg_tx_delay"] or 0, 1),
                     "packet_types": [{"type": row["type"], "count": row["count"]} for row in types],
+                    # "loss" tells a reader of this list which reasons make up
+                    # dropped_packets, so it need not keep a list of its own.
                     "drop_reasons": [
-                        {"reason": row["drop_reason"], "count": row["count"]}
+                        {
+                            "reason": row["drop_reason"],
+                            "count": row["count"],
+                            "loss": row["drop_reason"] not in NOT_A_LOSS,
+                        }
                         for row in drop_reasons
                     ],
                 }

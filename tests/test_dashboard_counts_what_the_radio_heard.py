@@ -124,6 +124,18 @@ def test_the_mix_of_types_and_reasons_is_that_of_heard_packets(a_day):
     assert by_route["originated"] == {"route_totals": {"Direct": 10}, "total_packets": 10}
 
 
+def test_the_reasons_marked_as_losses_add_up_to_the_dropped_count(a_day):
+    """A screen listing "causes of dropped packets" under that count needs no list of its own."""
+    reasons = a_day.get_packet_stats(hours=24)["drop_reasons"]
+
+    assert {row["reason"] for row in reasons if row["loss"]} == {
+        "FLOOD loop detected (minimal)",
+        "Max flood hops limit reached (16/16)",
+    }
+    assert sum(row["count"] for row in reasons if row["loss"]) == 2  # dropped_packets
+    assert {row["reason"] for row in reasons if not row["loss"]} == set(NOT_A_LOSS)
+
+
 def test_the_charts_count_the_same_way(a_day):
     now = int(time.time())
     out = a_day.get_metrics_data(start_time=now - 600, end_time=now)

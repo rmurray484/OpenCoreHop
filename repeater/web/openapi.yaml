@@ -866,6 +866,9 @@ paths:
                               type: integer
                       drop_reasons:
                         type: array
+                        description: >-
+                          Why heard packets were not relayed, most frequent first.
+                          The entries with loss true add up to dropped_packets.
                         items:
                           type: object
                           properties:
@@ -873,6 +876,15 @@ paths:
                               type: string
                             count:
                               type: integer
+                            loss:
+                              type: boolean
+                              description: >-
+                                True when a rule of this node refused the packet
+                                (a loop, a hop limit, a region, the duty cycle).
+                                False when there was nothing to relay: the packet
+                                was for this node, had no hop left, had been heard
+                                already, asked not to be repeated, or was another
+                                node's to relay.
                       radios:
                         type: array
                         description: >-
