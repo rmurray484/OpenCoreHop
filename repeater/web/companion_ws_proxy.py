@@ -11,7 +11,8 @@ import threading
 from urllib.parse import parse_qs
 
 import cherrypy
-from ws4py.websocket import WebSocket
+
+from repeater.data_acquisition.guarded_websocket import GuardedWebSocket
 
 logger = logging.getLogger("CompanionWSProxy")
 
@@ -24,7 +25,9 @@ def set_daemon(instance):
     _daemon = instance
 
 
-class CompanionFrameWebSocket(WebSocket):
+class CompanionFrameWebSocket(GuardedWebSocket):
+    # Two threads use this connection: the one that reads the browser, and the one that
+    # brings back what the frame server answers. GuardedWebSocket has them take turns.
     def opened(self):
         """Authenticate, resolve companion, open TCP socket, start reader."""
         # JWT or API-token auth — same pattern as PacketWebSocket

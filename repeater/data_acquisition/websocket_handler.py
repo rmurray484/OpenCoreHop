@@ -1,16 +1,24 @@
 """
 WebSocket handler for real-time packet updates - simple ws4py implementation
+
+What the node sends to browsers (packets, statistics, the heartbeat, the answer to a ping)
+is put in a queue, and one thread writes it. The threads that have something to say never
+touch a connection: the thread that stores and publishes packets does not wait for a
+browser, and a connection is written to by one thread at a time (see guarded_websocket
+for why that matters).
 """
 
 import json
 import logging
+import queue
 import threading
 import time
 from urllib.parse import parse_qs
 
 import cherrypy
 from ws4py.server.cherrypyserver import WebSocketPlugin, WebSocketTool
-from ws4py.websocket import WebSocket
+
+from .guarded_websocket import GuardedWebSocket
 
 logger = logging.getLogger("WebSocket")
 
@@ -26,8 +34,121 @@ _heartbeat_thread = None
 _heartbeat_running = False
 _websocket_plugin = None
 
+# Messages waiting to be written, all browsers together. Statistics go out every few
+# seconds and packets as they come, so the queue is normally empty. If it fills, the
+# writer is held by a browser that takes nothing: what does not fit is dropped, the
+# node does not wait.
+OUTBOX_LIMIT = 2000
+_DROP_REPORT_INTERVAL = 60.0  # seconds between two lines about dropped messages
 
-class PacketWebSocket(WebSocket):
+
+class _Outbox:
+    """The one thread that writes to browsers."""
+
+    def __init__(self, limit: int = OUTBOX_LIMIT):
+        self._limit = limit
+        self._queue: queue.Queue = queue.Queue(maxsize=limit)
+        self._thread = None
+        self._lock = threading.Lock()
+        self._dropped = 0
+        self._last_drop_report = 0.0
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            # A queue of its own for each writer: one that is still finishing a write
+            # when the server restarts never takes the messages of the next.
+            self._queue = queue.Queue(maxsize=self._limit)
+            self._thread = threading.Thread(
+                target=self._run, args=(self._queue,), daemon=True, name="WebSocketWriter"
+            )
+            self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        with self._lock:
+            thread, self._thread = self._thread, None
+            pending = self._queue
+        if thread is None:
+            return
+        while True:
+            try:
+                pending.put_nowait(None)
+                break
+            except queue.Full:
+                # Make room for the stop marker: these messages had no reader left anyway.
+                try:
+                    pending.get_nowait()
+                except queue.Empty:
+                    continue
+        thread.join(timeout=timeout)
+
+    def put(self, client, message: str) -> bool:
+        """Queue a message for one browser. Never waits; False if there was no room."""
+        try:
+            self._queue.put_nowait((client, message))
+            return True
+        except queue.Full:
+            self._note_dropped()
+            return False
+
+    def _note_dropped(self) -> None:
+        self._dropped += 1
+        now = time.monotonic()
+        if now - self._last_drop_report >= _DROP_REPORT_INTERVAL:
+            self._last_drop_report = now
+            logger.warning(
+                "WebSocket queue full: %d message(s) for browsers dropped so far", self._dropped
+            )
+
+    def _run(self, pending: queue.Queue) -> None:
+        while True:
+            item = pending.get()
+            if item is None:
+                return
+            try:
+                self._write_one(*item)
+            except Exception as exc:
+                # Whatever one message does, the writer goes on: without it no browser hears anything.
+                logger.error("WebSocket writer: %s", exc, exc_info=True)
+
+    @staticmethod
+    def _write_one(client, message: str) -> None:
+        if client not in _connected_clients:
+            return
+        try:
+            with client.io_lock:
+                client.send(message)
+        except Exception as exc:
+            _lose(client, exc)
+
+
+_outbox = _Outbox()
+
+
+def _lose(client, why) -> None:
+    """A browser that cannot be written to gets nothing more, and its connection is ended."""
+    if client not in _connected_clients:
+        return
+    _connected_clients.discard(client)
+    logger.info(
+        "WebSocket client lost (user: %s): %s. Total clients: %d",
+        getattr(client, "user", "unknown"),
+        why,
+        len(_connected_clients),
+    )
+    try:
+        client.drop()
+    except Exception as exc:
+        logger.debug("WebSocket drop failed: %s", exc)
+
+
+def _to_all(message: str) -> None:
+    for client in list(_connected_clients):
+        _outbox.put(client, message)
+
+
+class PacketWebSocket(GuardedWebSocket):
     def opened(self):
         """Called when a WebSocket connection is established"""
         jwt_handler = cherrypy.config.get("jwt_handler")
@@ -104,7 +225,8 @@ class PacketWebSocket(WebSocket):
         try:
             data = json.loads(str(message))
             if data.get("type") == "ping":
-                self.send(json.dumps({"type": "pong"}))
+                # Through the queue like everything else: the thread that reads does not write.
+                _outbox.put(self, json.dumps({"type": "pong"}))
             elif data.get("type") == "pong":
                 # Client responded to our ping
                 pass
@@ -117,14 +239,7 @@ def broadcast_packet(packet_data: dict):
     if not _connected_clients:
         return
 
-    message = json.dumps({"type": "packet", "data": packet_data})
-
-    for client in list(_connected_clients):
-        try:
-            client.send(message)
-        except Exception as e:
-            logger.error(f"WebSocket send error: {e}")
-            _connected_clients.discard(client)
+    _to_all(json.dumps({"type": "packet", "data": packet_data}))
 
 
 def broadcast_stats(stats_data: dict):
@@ -132,14 +247,7 @@ def broadcast_stats(stats_data: dict):
     if not _connected_clients:
         return
 
-    message = json.dumps({"type": "stats", "data": stats_data})
-
-    for client in list(_connected_clients):
-        try:
-            client.send(message)
-        except Exception as e:
-            logger.error(f"WebSocket send error: {e}")
-            _connected_clients.discard(client)
+    _to_all(json.dumps({"type": "stats", "data": stats_data}))
 
 
 def has_connected_clients() -> bool:
@@ -157,14 +265,7 @@ def _heartbeat_loop():
         if not _connected_clients:
             continue
 
-        ping_message = json.dumps({"type": "ping"})
-
-        for client in list(_connected_clients):
-            try:
-                client.send(ping_message)
-            except Exception as e:
-                logger.debug(f"Heartbeat ping failed: {e}")
-                _connected_clients.discard(client)
+        _to_all(json.dumps({"type": "ping"}))
 
 
 def init_websocket():
@@ -185,6 +286,8 @@ def init_websocket():
     _websocket_plugin.subscribe()
     cherrypy.tools.websocket = WebSocketTool()
 
+    _outbox.start()
+
     # Start heartbeat thread
     if not _heartbeat_running:
         _heartbeat_running = True
@@ -202,6 +305,7 @@ def shutdown_websocket():
     _heartbeat_running = False
     _heartbeat_thread = None
     _connected_clients.clear()
+    _outbox.stop()
 
     if _websocket_plugin is not None:
         try:

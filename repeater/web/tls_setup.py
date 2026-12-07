@@ -87,6 +87,32 @@ def _now() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+# X.509 gives a common name 64 bytes. A long host name went past it, and the node was
+# left without a certificate, so without HTTPS (seen on 2026-12-07 with a 36-character name).
+_COMMON_NAME_MAX = 64
+
+
+def _fits(value: str, room: int = _COMMON_NAME_MAX) -> str:
+    """The value cut to the bytes a common name can hold."""
+    while len(value.encode("utf-8")) > room:
+        value = value[:-1]
+    return value
+
+
+def _authority_common_name() -> str:
+    before, after = "OpenCoreHop local authority (", ")"
+    host = _fits(socket.gethostname(), _COMMON_NAME_MAX - len(before) - len(after))
+    return f"{before}{host}{after}"
+
+
+def _server_common_name(names: List[str]) -> str:
+    """The first name that fits: the full list is in the alternative names, which have room."""
+    for name in names:
+        if name and len(name.encode("utf-8")) <= _COMMON_NAME_MAX:
+            return name
+    return "opencorehop"
+
+
 def _make_authority(directory: str) -> None:
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -97,7 +123,7 @@ def _make_authority(directory: str) -> None:
     name = x509.Name(
         [
             x509.NameAttribute(NameOID.ORGANIZATION_NAME, "OpenCoreHop"),
-            x509.NameAttribute(NameOID.COMMON_NAME, f"OpenCoreHop local authority ({socket.gethostname()})"),
+            x509.NameAttribute(NameOID.COMMON_NAME, _authority_common_name()),
         ]
     )
     certificate = (
@@ -144,7 +170,7 @@ def _make_server(directory: str, names: List[str], addresses: List[str]) -> None
     ]
     certificate = (
         x509.CertificateBuilder()
-        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, names[0] if names else "opencorehop")]))
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, _server_common_name(names))]))
         .issuer_name(ca.subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
