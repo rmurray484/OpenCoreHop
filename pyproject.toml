@@ -79,6 +79,7 @@ repeater = [
     "web/html/*.html",
     "web/html/*.ico",
     "web/html/frontend-build.json",
+    "web/html/importmap.json",
     "web/vendor/**/*",
     "firmware/**/*",
     "web/html/assets/**/*",
