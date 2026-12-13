@@ -320,10 +320,20 @@ class RepeaterCompanionBridge(CompanionBridge):
                 TELEM_CHANNEL_SELF, millivolts / 1000.0 if millivolts and millivolts > 0 else 0.0
             )
         )
-        temperature = self._modem_figure("temperature_c")
-        if temperature is not None:
-            lpp.extend(encode_temperature(TELEM_CHANNEL_SELF, temperature))
+        lpp.extend(self.board_temperature_lpp())
         return bytes(lpp)
+
+    def board_temperature_lpp(self) -> bytes:
+        """The modem board's processor temperature as CayenneLPP; nothing when it is not known.
+
+        What follows the voltage in the firmware's telemetry, whether a contact
+        asks over the mesh or the app connected to the companion asks for the
+        companion's own.
+        """
+        temperature = self._modem_figure("temperature_c")
+        if temperature is None:
+            return b""
+        return encode_temperature(TELEM_CHANNEL_SELF, temperature)
 
     async def _send_reply(self, response) -> None:
         try:

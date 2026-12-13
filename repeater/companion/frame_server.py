@@ -144,6 +144,24 @@ class CompanionFrameServer(_BaseFrameServer):
                 logger.debug("storage lookup failed for %s", self.storage_dir, exc_info=True)
         return millivolts, used_kb, total_kb
 
+    def _get_self_telemetry_lpp(self) -> bytes:
+        """What follows the voltage when the app asks the companion for its own telemetry.
+
+        OpenCoreHop. Firmware adds the board's processor temperature right after
+        the voltage (companion_radio, the 'self' form of CMD_SEND_TELEMETRY_REQ).
+        The base-class hook adds nothing, so an app connected to a companion
+        hosted here showed a voltage and no temperature, while a contact asking
+        the same companion over the mesh was given both.
+        """
+        board_temperature = getattr(self.bridge, "board_temperature_lpp", None)
+        if not callable(board_temperature):
+            return b""
+        try:
+            return bytes(board_temperature())
+        except Exception:  # pragma: no cover - never break the companion link
+            logger.debug("board temperature lookup failed", exc_info=True)
+            return b""
+
     async def start(self) -> None:
         """Start persistence before accepting companion client connections."""
         if self.sqlite_handler:

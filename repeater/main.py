@@ -1740,9 +1740,33 @@ class RepeaterDaemon:
         openHop modem the repeater is driving -- so surface the first sensor
         publishing a usable voltage instead of always reporting 0.
 
+        OpenCoreHop: without such a sensor, the supply voltage the node's modem
+        last reported, which is what the repeater, the rooms and a hosted
+        companion already answer a contact asking over the mesh. The app
+        connected to the companion was the only one left reading 0 V.
+
         Returns 0 when nothing is available, which is what clients already
         expect for a mains-powered node.
         """
+        return self._sensor_battery_mv() or self._modem_supply_mv()
+
+    def _modem_supply_mv(self) -> int:
+        """The modem board's supply in mV as it last reported it, or 0. Never asks the modem."""
+        try:
+            vitals = self._last_modem_vitals()
+        except Exception:  # pragma: no cover - defensive; stats must never raise
+            logger.debug("modem supply lookup failed", exc_info=True)
+            return 0
+        millivolts = vitals.get("supply_mv") if isinstance(vitals, dict) else None
+        if isinstance(millivolts, bool) or not isinstance(millivolts, (int, float)):
+            return 0
+        if not math.isfinite(millivolts):
+            return 0
+        millivolts = round(millivolts)
+        return millivolts if 0 < millivolts <= 0xFFFF else 0
+
+    def _sensor_battery_mv(self) -> int:
+        """The first sensor plug-in's usable battery voltage in mV, or 0."""
         if not self.sensor_manager:
             return 0
         try:
