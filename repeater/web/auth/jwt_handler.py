@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 # OpenCoreHop: a browser that asks for it at login stays signed in this many days
 # without opening the console (security.remember_days), and never more than the
 # second figure whatever the setting says.
-DEFAULT_REMEMBER_DAYS = 7
+DEFAULT_REMEMBER_DAYS = 30
 MAX_REMEMBER_DAYS = 90
 
 

@@ -1095,6 +1095,8 @@ class RepeaterDaemon:
                 bridge.region_map = self._region_map
                 # Asked for its telemetry, the companion answers with the modem board's figures.
                 bridge.modem_vitals = self._last_modem_vitals
+                # A key banned on the whole node gets nothing from this companion either.
+                bridge.key_banned = self._key_banned_everywhere
 
                 # Feed this bridge every pre-dedup copy of a flood reply so its
                 # return-path teacher can pick the best-received route rather than
@@ -1381,6 +1383,7 @@ class RepeaterDaemon:
         # re-scopes its flood replies to the region the request arrived under.
         bridge.region_map = self._region_map
         bridge.modem_vitals = self._last_modem_vitals
+        bridge.key_banned = self._key_banned_everywhere
 
         # Feed this bridge every pre-dedup copy of a flood reply so its
         # return-path teacher can pick the best-received route rather than
@@ -1711,6 +1714,24 @@ class RepeaterDaemon:
         if room is None:
             return None
         return getattr(room, "num_posted", 0), getattr(room, "num_post_pushes", 0)
+
+    def _key_banned_everywhere(self, key: bytes, count: bool = True) -> bool:
+        """Whether an operator banned this key on the whole node.
+
+        With ``count``, a packet of that key was just dropped: the ban counts it.
+        Looked up when asked: the companions are built before the login guard is.
+        """
+        guard = getattr(getattr(self, "login_helper", None), "guard", None)
+        check = getattr(
+            guard, "ignore_if_banned_everywhere" if count else "banned_everywhere", None
+        )
+        if not callable(check):
+            return False
+        try:
+            return check(key) is True
+        except Exception:  # pragma: no cover - a doubt is no reason to drop a message
+            logger.debug("ban lookup failed", exc_info=True)
+            return False
 
     @staticmethod
     def _last_modem_vitals():

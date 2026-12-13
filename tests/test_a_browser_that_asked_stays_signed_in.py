@@ -7,7 +7,7 @@ again every morning (reported 9 December 2026).
 
 "Keep me signed in on this device" is a box on the login page, unticked by
 default. A token made with it carries a deadline until which it may be renewed
-after it expired (security.remember_days, 7 by default, 0 to take the box away).
+after it expired (security.remember_days, 30 by default, 0 to take the box away).
 An expired token still opens nothing but that renewal.
 
 The first tests go through the real HTTP server, as a browser does. The night
@@ -90,6 +90,7 @@ def refresh(token, client_id="browser-1"):
     return call("/auth/refresh", token, {"client_id": client_id})[1]
 
 facts = {}
+days = hs.DEFAULT_REMEMBER_DAYS if remember_days is None else remember_days
 try:
     server.start()
     now = time.time()
@@ -110,9 +111,9 @@ try:
         facts["new_deadline_days"] = None if again is None else round((again - now) / 86400, 2)
     facts["another_browser"] = refresh(morning, "browser-2").get("success")
     facts["no_client_id"] = call("/auth/refresh", morning, {}) [1].get("success")
-    facts["after_the_deadline"] = refresh(aged(kept["token"], 8 * 86400)).get("success")
+    facts["after_the_deadline"] = refresh(aged(kept["token"], (days + 1) * 86400)).get("success")
     facts["just_before_the_deadline"] = refresh(
-        aged(kept["token"], 7 * 86400 - 600)).get("success")
+        aged(kept["token"], days * 86400 - 600)).get("success")
 
     plain = login(None)
     facts["plain_remembered"] = plain.get("remembered")
@@ -145,13 +146,13 @@ def test_the_morning_after_a_browser_that_asked_is_still_signed_in(tmp_path):
     assert at_the_console(tmp_path, None) == {
         "offered_days": DEFAULT_REMEMBER_DAYS,
         "remembered": True,
-        "deadline_days": 7.0,
+        "deadline_days": float(DEFAULT_REMEMBER_DAYS),
         # An expired token opens nothing but its own renewal.
         "expired_token_opens_the_api": 401,
         "renewed_in_the_morning": True,
         "new_token_opens_the_api": 200,
-        # Counted again from the visit: asked again after a week away, not a week after login.
-        "new_deadline_days": 7.0,
+        # Counted again from the visit: asked again after that long away, not that long after login.
+        "new_deadline_days": float(DEFAULT_REMEMBER_DAYS),
         "another_browser": False,
         "no_client_id": False,
         "after_the_deadline": False,
@@ -226,7 +227,7 @@ def test_the_ordinary_check_never_takes_an_expired_token():
         {"resume": True},  # not a date
         {"resume": "9999999999"},  # not a date either
         {"resume": int(time.time()) - 60},  # the deadline has passed
-        {"resume": int(time.time()) + 30 * DAY},  # further than the node allows today
+        {"resume": int(time.time()) + (MAX_REMEMBER_DAYS + 30) * DAY},  # further than allowed
         {"client_id": ""},  # made for no browser
         {"client_id": None},
         {"exp": None},  # a token that never expires is not one of ours
@@ -242,10 +243,10 @@ def test_an_expired_token_that_does_not_qualify_is_refused(changed):
 
 
 def test_lowering_the_setting_cuts_short_the_ones_waiting():
-    made_at_seven_days = a_token(a_handler(7), age=9 * 3600)
-    assert a_handler(7).verify_for_refresh(made_at_seven_days, "browser-1")
-    assert a_handler(1).verify_for_refresh(made_at_seven_days, "browser-1") is None
-    assert a_handler(0).verify_for_refresh(made_at_seven_days, "browser-1") is None
+    made_at_the_default = a_token(a_handler(), age=9 * 3600)
+    assert a_handler().verify_for_refresh(made_at_the_default, "browser-1")
+    assert a_handler(1).verify_for_refresh(made_at_the_default, "browser-1") is None
+    assert a_handler(0).verify_for_refresh(made_at_the_default, "browser-1") is None
 
 
 def test_a_token_signed_by_someone_else_is_refused_expired_or_not():

@@ -126,6 +126,12 @@ class RepeaterCompanionBridge(CompanionBridge):
     # itself (temperature_c, supply_mv), or None. Set by the daemon. It must not block.
     modem_vitals: Optional[Callable[[], Optional[Mapping[str, Any]]]] = None
 
+    # OpenCoreHop: a callable saying whether an operator banned a key on the whole
+    # node: (key, count) -> bool, where count says a packet of that key was just
+    # dropped, for the ban to show how many. Set by the daemon. Without it, nobody
+    # is banned.
+    key_banned: Optional[Callable[[bytes, bool], bool]] = None
+
     def __init__(
         self,
         identity,
@@ -225,6 +231,42 @@ class RepeaterCompanionBridge(CompanionBridge):
         """
         return True
 
+    # -- a key banned on the whole node --------------------------------------------------
+    #
+    # OpenCoreHop. A companion hosted here is one of the node's devices: what an
+    # operator banned on the whole node gets nothing from it either. Its messages are
+    # not handed to the app, its remote commands are not run, its requests are not
+    # answered, and its adverts never make it a contact. The contact the owner may
+    # already have stays in the app: taking it out is the owner's to decide.
+
+    def _is_banned(self, key, count: bool = True) -> bool:
+        check = self.key_banned
+        if not callable(check) or not key:
+            return False
+        try:
+            return check(bytes(key), count) is True
+        except Exception as exc:
+            logger.debug("Ban check failed: %s", exc)
+            return False
+
+    @staticmethod
+    def _key_from_hex(value) -> bytes:
+        try:
+            return bytes.fromhex(value) if isinstance(value, str) else bytes(value or b"")
+        except (ValueError, TypeError):
+            return b""
+
+    async def _handle_new_message(self, data: dict) -> None:
+        if self._is_banned(self._key_from_hex(data.get("contact_pubkey", ""))):
+            logger.debug("Message of a key banned on the whole node: not delivered")
+            return
+        await super()._handle_new_message(data)
+
+    async def _handle_node_discovered(self, data: dict) -> None:
+        if self._is_banned(self._key_from_hex(data.get("public_key", ""))):
+            return
+        await super()._handle_node_discovered(data)
+
     # -- a contact asks this companion for its telemetry ---------------------------------
     #
     # OpenCoreHop. The core hands a companion its messages, adverts, paths and
@@ -263,6 +305,8 @@ class RepeaterCompanionBridge(CompanionBridge):
             key = contact.public_key_bytes
             if not key or key[0] != src_hash:
                 continue
+            if self._is_banned(key, count=False):
+                continue  # banned on the whole node: as if it were no contact at all
             requester = self._requesters.get(key)
             if requester is None:
                 requester = self._requesters[key] = _Requester(contact)

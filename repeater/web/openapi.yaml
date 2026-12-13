@@ -3688,12 +3688,17 @@ paths:
         `brake_interval_seconds` for `brake_seconds`. A request without a
         password never counts. A key holding admin rights on the device is never
         slowed or blocked. A ban holds until lifted.
+
+        `node` lists the keys banned on the whole node (see `/access_ban` with
+        `identity_name` "*"): every device hosted here ignores them.
       parameters:
         - name: identity_name
           in: query
           schema:
             type: string
-          description: '"repeater" or a room server''s name. Omitted, every guarded device is listed.'
+          description: >-
+            "repeater" or a room server's name. Omitted, every guarded device is
+            listed. "*" lists no device, only the keys banned on the whole node.
       responses:
         '200':
           description: Guard state per device
@@ -3711,6 +3716,14 @@ paths:
                         type: array
                         items:
                           $ref: '#/components/schemas/AccessGuardDevice'
+                      node:
+                        type: object
+                        description: The keys banned on the whole node, newest first
+                        properties:
+                          held:
+                            type: array
+                            items:
+                              $ref: '#/components/schemas/AccessGuardHeld'
 
   /access_log:
     get:
@@ -3794,11 +3807,22 @@ paths:
   /access_ban:
     post:
       tags: [ACL]
-      summary: Ban a key on a device
+      summary: Ban a key on a device, or on the whole node
       description: |
         The device ignores the key until the ban is lifted, across restarts, and
         whether the limit on attempts is enabled or not. The key's session and its
         stored access-list entry on that device are removed.
+
+        With `identity_name` "*" the key is banned on the whole node. Every device
+        hosted here ignores its logins and drops its access-list entry; the
+        companions hosted here hand none of its messages to their app and answer
+        none of its requests; and the node neither handles nor relays the packets
+        that name it as their sender (adverts, anonymous requests). Refused for a
+        device this node hosts, and, without `force`, for a key that holds admin
+        rights on a device here. A packet that names its sender by one byte only
+        (a message to another node, a channel message) cannot be told apart and
+        is relayed as before. `/access_unblock` with "*" lifts it; `/access_log`
+        with "*" reads the log of these bans.
       requestBody:
         required: true
         content:
@@ -3810,12 +3834,18 @@ paths:
                 identity_name:
                   type: string
                   example: "repeater"
+                  description: A device's name, or "*" for the whole node
                 client_pubkey:
                   type: string
                   pattern: '^[0-9a-fA-F]{64}$'
                 reason:
                   type: string
                   maxLength: 200
+                force:
+                  type: boolean
+                  description: >-
+                    Whole node only: ban the key although it holds admin rights on
+                    a device here
       responses:
         '200':
           description: Key banned
@@ -6829,6 +6859,38 @@ components:
                 type: string
               description: Reason per setting that was not applied; "save" for a failed config save
 
+    AccessGuardHeld:
+      type: object
+      properties:
+        client_pubkey:
+          type: string
+        client_name:
+          type: string
+          nullable: true
+          description: The name the key advertises, when it was heard
+        kind:
+          type: string
+          enum: [blocked, banned]
+        reason:
+          type: string
+        by:
+          type: string
+          nullable: true
+          description: The console user who banned the key
+        since:
+          type: number
+          description: Unix time
+        until:
+          type: number
+          nullable: true
+          description: Unix time the block ends; null for a ban
+        ignored:
+          type: integer
+          description: Requests from the key that were not examined since
+        last_attempt:
+          type: number
+          nullable: true
+
     AccessGuardDevice:
       type: object
       properties:
@@ -6844,36 +6906,7 @@ components:
           type: array
           description: Keys the device ignores now, most recent first
           items:
-            type: object
-            properties:
-              client_pubkey:
-                type: string
-              client_name:
-                type: string
-                nullable: true
-                description: The name the key advertises, when it was heard
-              kind:
-                type: string
-                enum: [blocked, banned]
-              reason:
-                type: string
-              by:
-                type: string
-                nullable: true
-                description: The console user who banned the key
-              since:
-                type: number
-                description: Unix time
-              until:
-                type: number
-                nullable: true
-                description: Unix time the block ends; null for a ban
-              ignored:
-                type: integer
-                description: Requests from the key that were not examined since
-              last_attempt:
-                type: number
-                nullable: true
+            $ref: '#/components/schemas/AccessGuardHeld'
         brake:
           type: object
           properties:

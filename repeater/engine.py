@@ -87,6 +87,9 @@ class DropReason(str, Enum):
     EMPTY_PAYLOAD = "Empty payload"
     PATH_TOO_LONG = "Path too long"
     INVALID_ADVERT = "Invalid advert packet"
+    # OpenCoreHop: the packet names its sender by key (an advert, an anonymous
+    # request), and an operator banned that key on the whole node.
+    SENDER_BANNED = "Sender banned on this node"
     MULTIPART = "Multipart"
     # Not a drop: the packet reached one of this node's own identities (companion,
     # room, repeater login...), so there was nothing to relay.

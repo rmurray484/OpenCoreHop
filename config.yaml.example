@@ -175,7 +175,7 @@ repeater:
     # a console left idle past jwt_expiry_minutes asks for the password again
     # (a computer that slept overnight, for one).
     # 0 takes the box off the login page. Never more than 90.
-    remember_days: 7
+    remember_days: 30
 
 # Policy engine configuration file.
 # Relative paths are resolved from this config file directory.

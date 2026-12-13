@@ -360,7 +360,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             "allow_read_only": False,
             "jwt_secret": None,
             "jwt_expiry_minutes": 60,
-            "remember_days": 7,
+            "remember_days": 30,
         }
 
     # OpenCoreHop: with identity_file set, the file is the identity. A copy an

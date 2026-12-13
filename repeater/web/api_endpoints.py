@@ -31,6 +31,7 @@ from repeater.companion.utils import (
 )
 from repeater.config import resolve_storage_dir, validate_fabric_config
 from repeater.handler_helpers.acl import role_name as acl_role_name
+from repeater.handler_helpers.login_guard import NODE_DEVICE
 from repeater.modem_config import (
     LEGACY_MODEM_RADIO_TYPES,
     normalize_modem_config,
@@ -243,6 +244,7 @@ POLICY_GROUP_KINDS = {
 # GET    /api/access_log?identity_name=repeater&limit=100 - A device's access log, newest first
 # POST   /api/access_unblock {"identity_name": "repeater", "client_pubkey": "..."} - Lift a block or a ban
 # POST   /api/access_ban {"identity_name": "repeater", "client_pubkey": "...", "reason": "..."} - Ban a key
+#        ("identity_name": "*" bans or releases the key on the whole node, every device at once)
 # POST   /api/access_release_brake {"identity_name": "repeater"} - End a device's slow-down
 
 # Room Server
@@ -8443,6 +8445,69 @@ class APIEndpoints:
                 return guard, name, identity_type, identity, acl
         raise ValueError(f"Identity '{identity_name}' not found")
 
+    def _hosted_device_names(self) -> dict:
+        """``{public key (bytes): name}`` of every device this node hosts, itself included."""
+        daemon = self.daemon_instance
+        hosted = {}
+        local = getattr(daemon, "local_identity", None)
+        if local is not None:
+            hosted[bytes(local.get_public_key())] = "repeater"
+        by_type = getattr(getattr(daemon, "identity_manager", None), "get_identities_by_type", None)
+        if callable(by_type):
+            for identity_type in ("room_server", "companion"):
+                for name, identity, _config in by_type(identity_type):
+                    hosted[bytes(identity.get_public_key())] = name
+        for bridge in (getattr(daemon, "companion_bridges", None) or {}).values():
+            key = getattr(bridge, "get_public_key", None)
+            if callable(key):
+                hosted.setdefault(bytes(key()), getattr(bridge, "node_name", "companion"))
+        return hosted
+
+    def _ban_on_whole_node(self, guard, data) -> dict:
+        """Ban a key on every device at once. ValueError says why it was not done.
+
+        The key's entry in every access list goes too, as for a ban on one device:
+        a ban ends what the key was allowed before. Two things are refused: a
+        device this node hosts (it would cut the node from itself), and, unless
+        ``force`` says the operator means it, a key that holds admin rights
+        somewhere here, which may be the operator's own.
+        """
+        from repeater.handler_helpers.acl import ACLStoreError
+
+        client_key = self._access_client_key(data)
+        hosted = self._hosted_device_names().get(client_key)
+        if hosted is not None:
+            raise ValueError(f"That key is '{hosted}', a device this node hosts: not banned")
+        owners = self._acl_owners()
+        admin_on = []
+        for name, _type, _identity, acl in owners:
+            client = acl.get_client(client_key)
+            if client is not None and client.is_admin():
+                admin_on.append(name)
+        if admin_on and data.get("force") is not True:
+            raise ValueError(
+                "That key holds admin rights on "
+                + ", ".join(f"'{name}'" for name in admin_on)
+                + ": it may be yours. Send force: true to ban it all the same."
+            )
+        reason = str(data.get("reason") or "").strip()[:200]
+        who, via = self._operator()
+        guard.ban_everywhere(client_key, reason, who, via=via)
+        removed_from, session_errors = [], {}
+        for name, _type, _identity, acl in owners:
+            try:
+                if acl.remove_client(client_key):
+                    removed_from.append(name)
+            except ACLStoreError as e:
+                # Banned all the same: the guard ignores the key whatever the list says.
+                session_errors[name] = str(e)
+        logger.info(f"Banned {client_key[:6].hex()}... on the whole node")
+        return {
+            "identity_name": NODE_DEVICE,
+            "removed_from": removed_from,
+            "session_errors": session_errors,
+        }
+
     @staticmethod
     def _access_client_key(data) -> bytes:
         value = (data or {}).get("client_pubkey")
@@ -8564,14 +8629,23 @@ class APIEndpoints:
             if guard is None:
                 return self._error("Login helper not available")
             owners = self._acl_owners()
-            if identity_name and not any(name == identity_name for name, *_ in owners):
+            if (
+                identity_name
+                and identity_name != NODE_DEVICE
+                and not any(name == identity_name for name, *_ in owners)
+            ):
                 return self._error(f"Identity '{identity_name}' not found")
             devices = [
                 self._guard_status(guard, name, identity_type, identity)
                 for name, identity_type, identity, _acl in owners
                 if not identity_name or name == identity_name
             ]
-            return self._success({"devices": devices})
+            # OpenCoreHop: the keys banned on the whole node, every device at once.
+            node = guard.node_status()
+            names = self._access_names(entry["client_pubkey"] for entry in node["held"])
+            for entry in node["held"]:
+                entry["client_name"] = names.get(entry["client_pubkey"])
+            return self._success({"devices": devices, "node": node})
         except Exception as e:
             logger.error(f"Error reading the login guard: {e}")
             return self._error(e)
@@ -8591,7 +8665,12 @@ class APIEndpoints:
             return ""
         try:
             try:
-                _guard, name, _type, identity, _acl = self._access_device(identity_name)
+                if identity_name == NODE_DEVICE:
+                    # The bans that hold on the whole node have a log of their own.
+                    name, log_key = NODE_DEVICE, NODE_DEVICE
+                else:
+                    _guard, name, _type, identity, _acl = self._access_device(identity_name)
+                    log_key = identity.get_public_key().hex()
                 limit = max(1, min(int(limit), 500))
                 before_id = int(before_id) if before_id not in (None, "") else None
             except ValueError as e:
@@ -8603,7 +8682,7 @@ class APIEndpoints:
             if store is None:
                 return self._error("Storage not available")
             # One line more than asked says whether there is another page.
-            rows = store.get_access_log(identity.get_public_key().hex(), limit + 1, before_id)
+            rows = store.get_access_log(log_key, limit + 1, before_id)
             has_more = len(rows) > limit
             rows = rows[:limit]
             names = self._access_names(row["client_pubkey"] for row in rows)
@@ -8651,6 +8730,20 @@ class APIEndpoints:
         try:
             self._require_post()
             data = cherrypy.request.json or {}
+            if data.get("identity_name") == NODE_DEVICE:
+                # A ban that holds on the whole node.
+                guard = getattr(getattr(self.daemon_instance, "login_helper", None), "guard", None)
+                if guard is None:
+                    return self._error("Login helper not available")
+                try:
+                    client_key = self._access_client_key(data)
+                except ValueError as e:
+                    return self._error(e)
+                who, via = self._operator()
+                if not guard.lift_everywhere(client_key, who, via=via):
+                    return self._error("That key is not banned on the whole node")
+                logger.info(f"Lifted the ban of {client_key[:6].hex()}... on the whole node")
+                return self._success({"identity_name": NODE_DEVICE}, message="Key released")
             try:
                 guard, name, _type, identity, _acl = self._access_device(data.get("identity_name"))
                 client_key = self._access_client_key(data)
@@ -8678,6 +8771,16 @@ class APIEndpoints:
 
         The key's session and its stored access-list entry on that device are
         removed, so a ban also ends what it was allowed before.
+
+        OpenCoreHop: ``"identity_name": "*"`` bans the key on the whole node.
+        Every device hosted here ignores its logins and drops its access-list
+        entry; the companions hosted here hand none of its messages to their app
+        and answer none of its requests; and the node neither handles nor relays
+        the packets that name it as their sender (adverts, anonymous requests).
+        Refused for a device this node hosts, and, without ``"force": true``, for
+        a key that holds admin rights on a device here. A packet that does not
+        name its sender by key (a message to another node, a channel message)
+        cannot be told apart and is relayed as before.
         """
         self._set_cors_headers()
         if cherrypy.request.method == "OPTIONS":
@@ -8685,6 +8788,15 @@ class APIEndpoints:
         try:
             self._require_post()
             data = cherrypy.request.json or {}
+            if data.get("identity_name") == NODE_DEVICE:
+                guard = getattr(getattr(self.daemon_instance, "login_helper", None), "guard", None)
+                if guard is None:
+                    return self._error("Login helper not available")
+                try:
+                    done = self._ban_on_whole_node(guard, data)
+                except ValueError as e:
+                    return self._error(e)
+                return self._success(done, message="Key banned on the whole node")
             try:
                 guard, name, _type, identity, acl = self._access_device(data.get("identity_name"))
                 client_key = self._access_client_key(data)

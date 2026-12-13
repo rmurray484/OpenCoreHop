@@ -14,7 +14,10 @@ repeater's and each room's, each one apart, as real devices would be):
   or not by the device's settings, and guesses nothing;
 - a key that already holds admin rights on the device is never slowed or blocked:
   nobody else can send from it, and its owner needs no password;
-- an operator can ban a key for good, and lift any block.
+- an operator can ban a key for good, and lift any block;
+- an operator can ban a key on the whole node at once (``ban_everywhere``): every
+  device hosted here ignores it, and so does the node itself for every packet that
+  names its sender by key (see ``PacketRouter``).
 
 Every login, refusal, block and command goes to an access log kept per device, and so
 does what an operator does to the device's access from the web console. A request the
@@ -69,6 +72,12 @@ COUNTED_REFUSALS = frozenset({REFUSED_BAD_PASSWORD, REFUSED_DEFAULT_PASSWORD})
 # Keys remembered per device. The brake keeps the real number far below this: once
 # it is on, at most a few new keys a minute get as far as being remembered.
 MAX_TRACKED_KEYS = 512
+
+# OpenCoreHop: the name under which bans that hold on the whole node, and the log
+# of them, are stored, where a device has its public key, and the name the web API
+# takes for "every device": no key can be this, and no device is named so.
+NODE_DEVICE = "*"
+NODE_LABEL = "Whole node"
 
 
 @dataclass(frozen=True)
@@ -194,6 +203,18 @@ class LoginGuard:
         self._wall = wall_clock or time.time
         self._lock = threading.RLock()
         self._devices: dict = {}
+        # Keys banned on the whole node: {client key: _Hold}. Loaded here, so they
+        # hold from the first packet after a restart.
+        self._node = _Device(NODE_DEVICE, NODE_LABEL, "node")
+        if store is not None:
+            try:
+                for row in store.load_access_bans(NODE_DEVICE):
+                    hold = _Hold(
+                        row["created_at"], None, row.get("reason") or "", row.get("created_by")
+                    )
+                    self._node.bans[bytes.fromhex(row["client_pubkey"])] = hold
+            except Exception as e:
+                logger.error("Could not load the bans that hold on the whole node: %s", e)
 
     # ------------------------------------------------------------------
     # Devices
@@ -263,6 +284,11 @@ class LoginGuard:
         device_key_hex = device_key_hex.lower()
         client_key = bytes(client_key)
         with self._lock:
+            # Banned on the whole node: whatever the device, guarded or not.
+            everywhere = self._node.bans.get(client_key)
+            if everywhere is not None:
+                self._count_ignored(everywhere)
+                return IGNORED_BANNED
             device = self._devices.get(device_key_hex)
             if device is None:
                 return None
@@ -548,6 +574,88 @@ class LoginGuard:
             )
             return True
 
+    # ------------------------------------------------------------------
+    # The whole node
+    # ------------------------------------------------------------------
+
+    def banned_everywhere(self, client_key: bytes) -> bool:
+        """Whether an operator banned this key on the whole node."""
+        with self._lock:
+            return bytes(client_key) in self._node.bans
+
+    def ignore_if_banned_everywhere(self, client_key: bytes) -> bool:
+        """True, and one more packet counted against the ban, when the key is banned everywhere.
+
+        For what the node drops outside a login: an advert, a request that names
+        its sender, a message to a companion hosted here.
+        """
+        with self._lock:
+            hold = self._node.bans.get(bytes(client_key))
+            if hold is None:
+                return False
+            self._count_ignored(hold)
+            return True
+
+    def ban_everywhere(self, client_key: bytes, reason: str, by: str, via: str = VIA_WEB) -> None:
+        """Ban a key on the whole node until an operator lifts it. Raises if it cannot be stored."""
+        client_key = bytes(client_key)
+        with self._lock:
+            hold = _Hold(self._wall(), None, reason, by)
+            if self._store is not None:
+                # Stored first: a ban that a restart would lift is not one.
+                self._store.upsert_access_ban(NODE_DEVICE, client_key.hex(), reason, hold.since, by)
+            previous = self._node.bans.get(client_key)
+            if previous is not None:
+                hold.ignored = previous.ignored
+                hold.last_attempt = previous.last_attempt
+            self._node.bans[client_key] = hold
+            for device in self._devices.values():
+                # The ban covers them all: a block that would end by itself says less.
+                device.blocks.pop(client_key, None)
+                device.failures.pop(client_key, None)
+            self._log(
+                self._node, EVENT_BANNED, client_key=client_key, actor=by, via=via, detail=reason
+            )
+
+    def lift_everywhere(self, client_key: bytes, by: str, via: str = VIA_WEB) -> bool:
+        """Lift a ban that held on the whole node. False when the key was not banned there.
+
+        A ban on one device, given apart, stays: it was another decision.
+        """
+        client_key = bytes(client_key)
+        with self._lock:
+            if client_key not in self._node.bans:
+                return False
+            if self._store is not None:
+                self._store.delete_access_ban(NODE_DEVICE, client_key.hex())
+            hold = self._node.bans.pop(client_key)
+            detail = "ban lifted" + (
+                f"; {_packets(hold.ignored)} ignored meanwhile" if hold.ignored else ""
+            )
+            self._log(
+                self._node, EVENT_UNBLOCKED, client_key=client_key, actor=by, via=via, detail=detail
+            )
+            return True
+
+    def node_status(self) -> dict:
+        """The keys banned on the whole node, newest first."""
+        with self._lock:
+            held = [
+                {
+                    "client_pubkey": client_key.hex(),
+                    "kind": "banned",
+                    "reason": hold.reason,
+                    "by": hold.by,
+                    "since": hold.since,
+                    "until": None,
+                    "ignored": hold.ignored,
+                    "last_attempt": hold.last_attempt,
+                }
+                for client_key, hold in self._node.bans.items()
+            ]
+        held.sort(key=lambda entry: entry["since"], reverse=True)
+        return {"held": held}
+
     def release_brake(self, device_key_hex: str, by: str, via: str = VIA_WEB) -> bool:
         """Let a slowed-down device examine every request again. False when it was not slowed."""
         with self._lock:
@@ -640,6 +748,10 @@ class LoginGuard:
 
 def _requests(count: int) -> str:
     return "1 request" if count == 1 else f"{count} requests"
+
+
+def _packets(count: int) -> str:
+    return "1 packet" if count == 1 else f"{count} packets"
 
 
 def _minutes(seconds: int) -> str:

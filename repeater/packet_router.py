@@ -180,6 +180,47 @@ _FIRST_COPY_ONLY_TYPES = frozenset(
 _FIRST_COPY_WAIT_S = 10.0
 
 
+# OpenCoreHop: the packets that carry their sender's whole public key in the clear,
+# and where it starts in the payload. Every other packet names its sender by one
+# byte, which 255 other keys share: nothing can be refused on that.
+_SENDER_KEY_OFFSET = {
+    AdvertHandler.payload_type(): 0,  # ADVERT: the key, then the timestamp and signature
+    LoginServerHandler.payload_type(): 1,  # ANON_REQ: the destination's byte, then the key
+}
+_PUBLIC_KEY_SIZE = 32
+
+
+def _sender_key(packet, payload_type) -> bytes | None:
+    """The public key a packet gives as its sender's, when it gives one in the clear."""
+    offset = _SENDER_KEY_OFFSET.get(payload_type)
+    payload = getattr(packet, "payload", None)
+    if offset is None or payload is None or len(payload) < offset + _PUBLIC_KEY_SIZE:
+        return None
+    return bytes(payload[offset : offset + _PUBLIC_KEY_SIZE])
+
+
+def _sender_banned_everywhere(daemon, packet, payload_type) -> bool:
+    """True when the packet names a sender an operator banned on the whole node.
+
+    What this node sends itself is never looked at: a ban is about what comes in.
+    One more packet is counted against the ban, for the operator to see.
+    """
+    if getattr(packet, "_injected_for_tx", False):
+        return False
+    guard = getattr(getattr(daemon, "login_helper", None), "guard", None)
+    ignore = getattr(guard, "ignore_if_banned_everywhere", None)
+    if not callable(ignore) or inspect.iscoroutinefunction(ignore):
+        return False
+    key = _sender_key(packet, payload_type)
+    if key is None:
+        return False
+    try:
+        return ignore(key) is True
+    except Exception as e:  # noqa: BLE001 - a doubt is no reason to drop a packet
+        logger.debug("Ban check failed: %s", e)
+        return False
+
+
 def _engine_has_seen(daemon, packet, key=None) -> bool:
     """True when the engine has already seen this packet (received, relayed or sent)."""
     check = getattr(getattr(daemon, "repeater_handler", None), "is_duplicate", None)
@@ -842,7 +883,15 @@ class PacketRouter:
         # payload dispatch. Only TRACE, high-bit CONTROL, and early ACK handling
         # have special behavior at an intermediate hop.
         direct_intermediate = _is_direct_intermediate_hop(packet)
-        if direct_intermediate:
+        if _sender_banned_everywhere(getattr(self, "daemon", None), packet, payload_type):
+            # OpenCoreHop: an operator banned this key on the whole node. The packet
+            # names its sender in the clear, so it is known for whose it is: no
+            # identity hosted here handles it, and the engine, which still records
+            # it, does not relay it. It goes no further through this node.
+            packet.mark_do_not_retransmit()
+            packet.drop_reason = DropReason.SENDER_BANNED
+            logger.debug("Packet of a key banned on the whole node (type 0x%02x)", payload_type)
+        elif direct_intermediate:
             if payload_type == TraceHandler.payload_type():
                 processed_by_injection = True
                 if not getattr(packet, "_injected_for_tx", False) and self.daemon.trace_helper:
