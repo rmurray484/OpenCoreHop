@@ -1482,7 +1482,17 @@ class APIEndpoints:
         """Return the site identification name (public endpoint, no auth required)."""
         try:
             site_name = self.config.get("web", {}).get("site_name", "") or ""
-            return {"success": True, "site_name": str(site_name)}
+            # OpenCoreHop: whether the login page may offer to stay signed in,
+            # and for how many days (0: the choice is not offered).
+            jwt_handler = cherrypy.config.get("jwt_handler")
+            remember_days = getattr(jwt_handler, "remember_days", 0)
+            if isinstance(remember_days, bool) or not isinstance(remember_days, int):
+                remember_days = 0
+            return {
+                "success": True,
+                "site_name": str(site_name),
+                "remember_days": max(0, remember_days),
+            }
         except Exception as e:
             logger.error(f"Error serving site_info: {e}")
             return {"success": True, "site_name": ""}

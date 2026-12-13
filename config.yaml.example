@@ -168,6 +168,15 @@ repeater:
     # Controls how long users stay logged in before needing to re-authenticate
     jwt_expiry_minutes: 60
 
+    # OpenCoreHop: "Keep me signed in on this device", a box on the login page,
+    # unticked by default. A browser that ticks it may come back with an expired
+    # token and be given a new one, for this many days without opening the
+    # console; every other request still needs a valid token. Without the box,
+    # a console left idle past jwt_expiry_minutes asks for the password again
+    # (a computer that slept overnight, for one).
+    # 0 takes the box off the login page. Never more than 90.
+    remember_days: 7
+
 # Policy engine configuration file.
 # Relative paths are resolved from this config file directory.
 policy:

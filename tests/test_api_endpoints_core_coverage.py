@@ -447,14 +447,14 @@ def test_setup_status_from_config_variants():
 
 def test_site_info_success_and_error_fallback():
     api = _make_api({"web": {"site_name": "Field Node"}})
-    assert api.site_info() == {"success": True, "site_name": "Field Node"}
+    assert api.site_info() == {"success": True, "site_name": "Field Node", "remember_days": 0}
 
     class _BadConfig(dict):
         def get(self, *args, **kwargs):
             raise RuntimeError("bad")
 
     api_bad = _make_api(_BadConfig())
-    assert api_bad.site_info() == {"success": True, "site_name": ""}
+    assert api_bad.site_info() == {"success": True, "site_name": "", "remember_days": 0}
 
 
 def test_hardware_options_loads_installed_file(tmp_path):

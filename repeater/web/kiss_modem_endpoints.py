@@ -211,6 +211,37 @@ _HW_RESP_ERROR = 0xF1
 # What a lithium cell or a USB-fed battery input can plausibly read; outside
 # this the pin is floating (no battery fitted) and the figure means nothing.
 _SUPPLY_MV_RANGE = (2500, 6000)
+# The figures a round may lack and the last good reading may stand in for.
+_KEPT_FIGURES = ("temperature_c", "supply_mv")
+
+
+# OpenCoreHop: what the last supply reading was like, so that the journal says once
+# why an app shows no voltage (and once that it is back), not at every round.
+_supply_state: Optional[str] = None
+
+
+def _note_supply(supply) -> None:
+    """Say in the journal, when it changes, whether the modem's supply reading can be used."""
+    global _supply_state
+    if isinstance(supply, bool) or not isinstance(supply, int):
+        state, said = "unanswered", "the modem gave no answer"
+    elif _SUPPLY_MV_RANGE[0] <= supply <= _SUPPLY_MV_RANGE[1]:
+        state, said = "usable", ""
+    else:
+        state = "out of range"
+        said = "%d mV is outside %d to %d mV (nothing on the battery input?)" % (
+            supply,
+            _SUPPLY_MV_RANGE[0],
+            _SUPPLY_MV_RANGE[1],
+        )
+    if state == _supply_state:
+        return
+    if state == "usable":
+        if _supply_state is not None:
+            logger.info("Modem supply reading is usable again: %d mV", supply)
+    else:
+        logger.info("Modem supply reading cannot be used: %s", said)
+    _supply_state = state
 
 
 class _Unanswered(Exception):
@@ -286,6 +317,8 @@ def read_vitals(radio, clock: Callable[[], float] = time.time) -> Optional[dict]
         supply = reader(timeout=VITALS_TIMEOUT) if callable(reader) else None
         if isinstance(supply, int) and _SUPPLY_MV_RANGE[0] <= supply <= _SUPPLY_MV_RANGE[1]:
             vitals["supply_mv"] = supply
+        if callable(reader):
+            _note_supply(supply)
     except _Unanswered:
         logger.debug("Modem left a question unanswered; vitals round ended early")
     except Exception as exc:  # noqa: BLE001 - a modem being restarted or flashed
@@ -301,6 +334,9 @@ class _VitalsCache:
         self._at = None
         self._key = None
         self._value: Optional[dict] = None
+        # OpenCoreHop: the last usable temperature and supply, each with the time
+        # of the round that gave it: {name: (value, read_at)}.
+        self._good: Dict[str, tuple] = {}
 
     def get(self, radio, reader: Callable[[Any], Optional[dict]] = read_vitals) -> Optional[dict]:
         # One reader at a time: screens that ask together share one round.
@@ -308,14 +344,34 @@ class _VitalsCache:
             now = self._clock()
             if self._key == id(radio) and self._at is not None and now - self._at < self._ttl:
                 return self._value
+            if self._key != id(radio):
+                self._good = {}  # another radio: its figures are not this one's
             self._value = reader(radio)
             self._key = id(radio)
             self._at = self._clock()
+            self._remember_good(self._value)
             return self._value
+
+    def _remember_good(self, vitals) -> None:
+        if not isinstance(vitals, dict):
+            return
+        read_at = vitals.get("read_at")
+        if isinstance(read_at, bool) or not isinstance(read_at, (int, float)):
+            return
+        for name in _KEPT_FIGURES:
+            value = vitals.get(name)
+            if not isinstance(value, bool) and isinstance(value, (int, float)):
+                self._good[name] = (value, read_at)
+
+    def last_good(self, name: str) -> Optional[tuple]:
+        """(value, read_at) of the last round that gave this figure, or None."""
+        with self._lock:
+            return self._good.get(name)
 
     def forget(self) -> None:
         with self._lock:
             self._at = None
+            self._good = {}  # the modem was flashed or changed: start again
 
     def peek(self) -> Optional[dict]:
         """The last round kept, however old, without asking the modem anything."""
@@ -345,12 +401,23 @@ def last_vitals(
     every packet): it hands back the last round the recorder or a screen got,
     or None when there is none, the modem is away, or the round is too old.
     """
-    vitals = (cache if cache is not None else _vitals).peek()
+    kept = cache if cache is not None else _vitals
+    vitals = kept.peek()
     if not vitals or not vitals.get("connected"):
         return None
     read_at = vitals.get("read_at")
     if not isinstance(read_at, (int, float)) or not 0 <= clock() - read_at <= max_age:
         return None
+    # A round can come back without one figure: the modem did not answer that
+    # question in time. Told as it is, an app showed 0 V, and a flat battery,
+    # until the next round five minutes later (seen 13 December 2026). The last
+    # reading that had the figure stands in, while it is itself recent enough to
+    # be told; it is a measurement, only an older one. Never made up otherwise.
+    for name in _KEPT_FIGURES:
+        if vitals.get(name) is None:
+            good = kept.last_good(name)
+            if good is not None and 0 <= clock() - good[1] <= max_age:
+                vitals[name] = good[0]
     return vitals
 
 

@@ -21,7 +21,7 @@ from repeater.data_acquisition import SQLiteHandler
 from .api_endpoints import APIEndpoints
 from .auth.api_tokens import APITokenManager
 from .auth.cherrypy_tool import register_require_auth_tool
-from .auth.jwt_handler import JWTHandler
+from .auth.jwt_handler import DEFAULT_REMEMBER_DAYS, JWTHandler
 from .auth_endpoints import AuthEndpoints
 
 # WebSocket support
@@ -700,8 +700,16 @@ class HTTPStatsServer:
 
         # Initialize JWT handler with configurable expiry (default 1 hour)
         jwt_expiry_minutes = security_config.get("jwt_expiry_minutes", 60)
-        self.jwt_handler = JWTHandler(jwt_secret, expiry_minutes=jwt_expiry_minutes)
-        logger.info(f"JWT handler initialized (token expiry: {jwt_expiry_minutes} minutes)")
+        # OpenCoreHop: how long a browser may stay signed in without opening the
+        # console, when it asks to at login. 0 takes the choice off the login page.
+        remember_days = security_config.get("remember_days", DEFAULT_REMEMBER_DAYS)
+        self.jwt_handler = JWTHandler(
+            jwt_secret, expiry_minutes=jwt_expiry_minutes, remember_days=remember_days
+        )
+        logger.info(
+            f"JWT handler initialized (token expiry: {jwt_expiry_minutes} minutes, "
+            f"stay signed in: {self.jwt_handler.remember_days} days at most)"
+        )
 
         # Initialize API token manager
         storage_dir = resolve_storage_dir(self.config, config_path=self.config_path)

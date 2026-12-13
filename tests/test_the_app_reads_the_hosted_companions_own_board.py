@@ -184,3 +184,108 @@ async def test_figures_that_are_not_known_are_never_made_up(modem_said, kept):
     assert own_telemetry(servers[0], frame) == NO_VOLTAGE
     frame = await answer(servers[0], bytes([CMD_GET_BATT_AND_STORAGE]))
     assert struct.unpack_from("<BH", frame)[1] == 0
+
+
+# -- a round of the modem that comes back without one figure -----------------------------
+#
+# Seen on 13 December 2026: the round kept in memory had the temperature and no
+# supply, and the app showed 0 V, a flat battery, until the next round five
+# minutes later, while the rounds before and after it read 4.28 V.
+
+
+def rounds_kept(monkeypatch, *rounds, radios=None):
+    """Put these rounds, one after the other, where the daemon reads the modem's figures."""
+    cache = modem._VitalsCache(ttl=0)
+    radio = object()
+    for index, kept in enumerate(rounds):
+        asked = radios[index] if radios else radio
+        cache.get(asked, reader=lambda _radio, kept=kept: kept)
+    monkeypatch.setattr(modem, "_vitals", cache)
+    return cache
+
+
+@pytest.mark.asyncio
+async def test_a_round_without_the_supply_does_not_empty_the_battery(monkeypatch):
+    five_minutes_ago = time.time() - 300
+    rounds_kept(
+        monkeypatch,
+        a_round(read_at=five_minutes_ago, supply_mv=4180, temperature_c=40.0),
+        a_round(supply_mv=None, temperature_c=41.5),
+    )
+    _, servers = await the_servers()
+    frame = await answer(servers[0], SELF_TELEMETRY)
+    # The supply read five minutes ago, the temperature of the round just made.
+    assert own_telemetry(servers[0], frame) == VOLTAGE + TEMPERATURE
+    frame = await answer(servers[0], bytes([CMD_GET_BATT_AND_STORAGE]))
+    assert struct.unpack_from("<BH", frame)[1] == 4180
+
+
+@pytest.mark.asyncio
+async def test_a_round_without_the_temperature_keeps_the_last_one_too(monkeypatch):
+    rounds_kept(
+        monkeypatch,
+        a_round(read_at=time.time() - 300, supply_mv=4100, temperature_c=41.5),
+        a_round(supply_mv=4180, temperature_c=None),
+    )
+    _, servers = await the_servers()
+    frame = await answer(servers[0], SELF_TELEMETRY)
+    assert own_telemetry(servers[0], frame) == VOLTAGE + TEMPERATURE
+
+
+@pytest.mark.asyncio
+async def test_a_figure_last_read_too_long_ago_is_not_told_as_the_present(monkeypatch):
+    long_ago = time.time() - modem.LAST_VITALS_MAX_AGE - 60
+    rounds_kept(
+        monkeypatch,
+        a_round(read_at=long_ago, supply_mv=4180, temperature_c=41.5),
+        a_round(supply_mv=None, temperature_c=None),
+    )
+    _, servers = await the_servers()
+    frame = await answer(servers[0], SELF_TELEMETRY)
+    assert own_telemetry(servers[0], frame) == NO_VOLTAGE
+
+
+@pytest.mark.asyncio
+async def test_another_modem_does_not_inherit_the_figures_of_the_one_before(monkeypatch):
+    first, second = object(), object()
+    rounds_kept(
+        monkeypatch,
+        a_round(supply_mv=4180, temperature_c=41.5),
+        a_round(supply_mv=None, temperature_c=None),
+        radios=[first, second],
+    )
+    _, servers = await the_servers()
+    frame = await answer(servers[0], SELF_TELEMETRY)
+    assert own_telemetry(servers[0], frame) == NO_VOLTAGE
+
+
+@pytest.mark.asyncio
+async def test_a_modem_just_flashed_starts_again_from_nothing(monkeypatch):
+    cache = rounds_kept(monkeypatch, a_round(supply_mv=4180, temperature_c=41.5))
+    cache.forget()
+    cache.get(object(), reader=lambda _radio: a_round(supply_mv=None, temperature_c=None))
+    _, servers = await the_servers()
+    frame = await answer(servers[0], SELF_TELEMETRY)
+    assert own_telemetry(servers[0], frame) == NO_VOLTAGE
+
+
+def test_the_journal_says_once_why_there_is_no_supply_and_once_that_it_is_back(monkeypatch, caplog):
+    monkeypatch.setattr(modem, "_supply_state", None)
+    said = []
+    with caplog.at_level("INFO", logger=modem.logger.name):
+        for supply in (4279, None, None, 310, 310, 4279, 4280):
+            caplog.clear()
+            modem._note_supply(supply)
+            said.append([record.getMessage() for record in caplog.records])
+    assert said == [
+        [],  # usable from the start: nothing to say
+        ["Modem supply reading cannot be used: the modem gave no answer"],
+        [],
+        [
+            "Modem supply reading cannot be used: 310 mV is outside 2500 to 6000 mV "
+            "(nothing on the battery input?)"
+        ],
+        [],
+        ["Modem supply reading is usable again: 4279 mV"],
+        [],
+    ]

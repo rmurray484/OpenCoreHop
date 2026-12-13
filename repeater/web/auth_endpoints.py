@@ -364,8 +364,20 @@ class AuthEndpoints:
 
             if username == "admin" and password == config_password:
                 self._login_throttle.register_success(client_ip, username)
+                # OpenCoreHop: a browser that asks to stay signed in is given a
+                # deadline until which its token may be renewed after it expired.
+                # Asked for at each login, never assumed; None when the node
+                # does not allow it (security.remember_days: 0).
+                resume_until = None
+                if data.get("remember") is True:
+                    resume_until = self.jwt_handler.resume_deadline()
                 # Create JWT token
-                token = self.jwt_handler.create_jwt(username, client_id)
+                if resume_until is None:
+                    token = self.jwt_handler.create_jwt(username, client_id)
+                else:
+                    token = self.jwt_handler.create_jwt(
+                        username, client_id, resume_until=resume_until
+                    )
 
                 logger.info(
                     "Successful login for user '%s' from client '%s...' ip=%s",
@@ -380,6 +392,7 @@ class AuthEndpoints:
                         "token": token,
                         "expires_in": self.jwt_handler.expiry_minutes * 60,
                         "username": username,
+                        "remembered": resume_until is not None,
                     }
                 ).encode("utf-8")
             else:
@@ -450,16 +463,28 @@ class AuthEndpoints:
 
             user_info = None
 
-            # Check JWT first
+            # Parse request body
+            body = cherrypy.request.body.read().decode("utf-8")
+            data = json.loads(body) if body else {}
+            if not isinstance(data, dict):
+                data = {}
+            asked_client_id = data.get("client_id")
+            asked_client_id = asked_client_id.strip() if isinstance(asked_client_id, str) else ""
+
+            # Check JWT first. OpenCoreHop: an expired one is accepted here, and
+            # only here, when its browser asked to stay signed in (see
+            # JWTHandler.verify_for_refresh).
+            stays_signed_in = False
             if auth_header.startswith("Bearer "):
                 token = auth_header[7:]
-                payload = jwt_handler.verify_jwt(token)
+                payload = jwt_handler.verify_for_refresh(token, asked_client_id)
                 if payload:
                     user_info = {
                         "username": payload["sub"],
                         "client_id": payload.get("client_id"),
                         "auth_method": "jwt",
                     }
+                    stays_signed_in = payload.get("resume") is not None
 
             # Check API token
             if not user_info and api_key:
@@ -476,19 +501,23 @@ class AuthEndpoints:
                     {"success": False, "error": "Unauthorized - Valid JWT or API token required"}
                 ).encode("utf-8")
 
-            # Parse request body
-            body = cherrypy.request.body.read().decode("utf-8")
-            data = json.loads(body) if body else {}
-
-            client_id = data.get("client_id", user_info.get("client_id", "")).strip()
+            client_id = asked_client_id or (user_info.get("client_id") or "").strip()
 
             if not client_id:
                 return json.dumps({"success": False, "error": "Client ID is required"}).encode(
                     "utf-8"
                 )
 
-            # Create new JWT token (refreshes expiry time)
-            new_token = self.jwt_handler.create_jwt(user_info["username"], client_id)
+            # Create new JWT token (refreshes expiry time). A browser that stays
+            # signed in has its deadline pushed back from now: it is asked to
+            # sign in again only after remember_days without opening the console.
+            resume_until = self.jwt_handler.resume_deadline() if stays_signed_in else None
+            if resume_until is None:
+                new_token = self.jwt_handler.create_jwt(user_info["username"], client_id)
+            else:
+                new_token = self.jwt_handler.create_jwt(
+                    user_info["username"], client_id, resume_until=resume_until
+                )
 
             logger.info(
                 f"Token refreshed for user '{user_info['username']}' from client '{client_id[:8]}...'"

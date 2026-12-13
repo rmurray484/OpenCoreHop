@@ -42,11 +42,17 @@ def _jwt_handler(ok=True):
     if ok:
         return SimpleNamespace(
             verify_jwt=lambda _token: _jwt_ok_payload(),
+            verify_for_refresh=lambda _token, _client_id="": _jwt_ok_payload(),
             create_jwt=lambda u, c: "jwt-new",
+            resume_deadline=lambda: None,
             expiry_minutes=15,
         )
     return SimpleNamespace(
-        verify_jwt=lambda _token: None, create_jwt=lambda u, c: "jwt-new", expiry_minutes=15
+        verify_jwt=lambda _token: None,
+        verify_for_refresh=lambda _token, _client_id="": None,
+        create_jwt=lambda u, c: "jwt-new",
+        resume_deadline=lambda: None,
+        expiry_minutes=15,
     )
 
 
