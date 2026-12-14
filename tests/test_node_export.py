@@ -164,7 +164,7 @@ def test_the_export_folder_must_exist_and_be_writable(tmp_path):
 
 
 def test_the_file_name_is_safe_whatever_the_node_is_called():
-    name = nee.export_file_name("YYY-OBS/../MECHINS 01🔒", when=0)
+    name = nee.export_file_name("NODE-OBS/../HILLTOP 01🔒", when=0)
     assert "/" not in name and ".." not in name and name.endswith(nee.SUFFIX)
     assert nee.export_file_name("", when=0).startswith("node-")
 

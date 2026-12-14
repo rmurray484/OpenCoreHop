@@ -31,7 +31,7 @@ from repeater.companion.frame_server import CompanionFrameServer
 from repeater.handler_helpers.room_server import MAX_POST_TEXT_LEN
 
 TXT_TYPE_SIGNED_PLAIN = 2
-SENDER = "VA2EFM"
+SENDER = "NODE01"
 CHANNELS = [{"name": "essai", "secret": "00112233445566778899aabbccddeeff"}]
 
 
@@ -125,7 +125,7 @@ def test_a_private_message_holds_160_bytes_and_not_one_more():
 
 
 def test_a_channel_message_is_cut_on_a_character_boundary():
-    # 160 bytes minus "VA2EFM: " leaves 152; a 4-byte emoji straddling the cut
+    # 160 bytes minus "NODE01: " leaves 152; a 4-byte emoji straddling the cut
     # is dropped whole rather than sent as broken bytes.
     budget = MAX_TEXT_LEN - len(f"{SENDER}: ".encode())
     text = "a" * (budget - 2) + "🚁" + "suite"

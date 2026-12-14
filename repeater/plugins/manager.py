@@ -238,12 +238,15 @@ class PluginManager:
                 self.runtime._runtime_state[plugin_id] = PluginState.FAILED
 
     def stop_all(self) -> None:
+        # OpenCoreHop: the supervisor goes first. Stopped last, it could see a plugin
+        # that left with the service, report a crash and start it again for nothing.
+        self.runtime.begin_shutdown()
+        self.runtime.stop_supervisor()
         for plugin_id in list(self.storage.list_plugin_ids()):
             try:
                 self.runtime.stop(plugin_id)
             except Exception as exc:
                 logger.debug("stop_all %s: %s", plugin_id, exc)
-        self.runtime.stop_supervisor()
 
     def list_plugins(self) -> list[dict[str, Any]]:
         result = []
@@ -271,11 +274,9 @@ class PluginManager:
             # Left alone, the old process went on (old code, and a page that waited for
             # data until its next pass). A catalogue update already restarts it; so
             # does this. A plugin that was stopped or disabled stays as it was.
-            try:
-                before = self.runtime.status_dict(manifest.id)
-            except KeyError:
-                before = {}  # a first install
-            was_running = before.get("state") == PluginState.RUNNING.value
+            # get_state() does not read the installed manifest: a wheel is also the
+            # remedy for a manifest that can no longer be read, so that must not stop it.
+            was_running = self.runtime.get_state(manifest.id) == PluginState.RUNNING
             try:
                 info = self.runtime.install_wheel(wheel_path, manifest)
             except Exception as exc:

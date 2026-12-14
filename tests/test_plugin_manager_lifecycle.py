@@ -638,3 +638,72 @@ def test_install_over_a_disabled_plugin_leaves_it_disabled(tmp_path: Path):
     assert status["enabled"] is False
     assert status["state"] == PluginState.DISABLED.value
     assert procs == []
+
+
+@pytest.mark.parametrize("damage", ["{", json.dumps({"schema": 1, "id": "openhop.demo"})])
+def test_install_over_a_plugin_whose_installed_manifest_is_damaged(tmp_path: Path, damage: str):
+    # OpenCoreHop: a wheel is the remedy for an installed manifest that can no longer be
+    # read. Asking for the full status before installing made that very install fail.
+    manager, procs, _commands, wheel = _upgrade_fixture(tmp_path)
+    manager.install(wheel("0.1.0"))
+    manager.enable("openhop.demo")
+    manager.storage.paths_for("openhop.demo").manifest_path().write_text(damage, encoding="utf-8")
+
+    status = manager.install(wheel("0.2.0"))
+
+    assert status["version"] == "0.2.0"
+    assert status["state"] == PluginState.RUNNING.value
+    assert len(procs) == 2, "it was running: it is started again on the new release"
+
+
+def test_a_plugin_that_leaves_with_the_service_is_not_a_crash(tmp_path: Path, caplog):
+    # OpenCoreHop: systemd signals the whole control group, so the plugin can exit before
+    # the manager has asked it to. The supervisor wrote "exited unexpectedly code=0" and
+    # started it again for nothing, at each stop of the service.
+    manager, procs, _commands, wheel = _upgrade_fixture(tmp_path)
+    manager.install(wheel("0.1.0"))
+    manager.enable("openhop.demo")
+
+    with caplog.at_level("INFO"):
+        manager.runtime.begin_shutdown()  # what the signal handler does first
+        procs[0].exit(0)  # the plugin got the same signal
+        manager.runtime._check_crashes()  # a tick of the supervisor before stop_all()
+        manager.stop_all()
+
+    assert len(procs) == 1, "the plugin was started again while the service was stopping"
+    assert "exited unexpectedly" not in caplog.text
+    assert manager.status("openhop.demo")["state"] == PluginState.STOPPED.value
+
+
+def test_stop_all_alone_also_silences_the_supervisor(tmp_path: Path, caplog):
+    # Without the signal handler (another caller of stop_all), the supervisor is told and
+    # stopped before the plugins are.
+    manager, procs, _commands, wheel = _upgrade_fixture(tmp_path)
+    manager.install(wheel("0.1.0"))
+    manager.enable("openhop.demo")
+    calls: list[str] = []
+    real_stop = manager.runtime.stop
+    manager.runtime.stop_supervisor = lambda: calls.append("supervisor")
+    manager.runtime.stop = lambda pid, **kw: (calls.append("plugin"), real_stop(pid, **kw))[1]
+
+    manager.stop_all()
+
+    assert calls == ["supervisor", "plugin"]
+    assert manager.runtime._shutting_down is True
+
+
+def test_a_crash_is_still_a_crash_once_the_supervisor_starts_again(tmp_path: Path, caplog):
+    manager, procs, _commands, wheel = _upgrade_fixture(tmp_path)
+    manager.install(wheel("0.1.0"))
+    manager.enable("openhop.demo")
+    manager.runtime.begin_shutdown()
+    manager.runtime.start_supervisor()
+    manager.runtime.stop_supervisor()
+    assert manager.runtime._shutting_down is False
+
+    with caplog.at_level("WARNING"):
+        procs[0].exit(1)
+        manager.runtime._check_crashes()
+
+    assert "exited unexpectedly code=1" in caplog.text
+    assert len(procs) == 2

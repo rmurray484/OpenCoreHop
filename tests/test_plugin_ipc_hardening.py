@@ -149,6 +149,7 @@ def test_manager_install_does_not_hold_global_control_lock(tmp_path, monkeypatch
         install_wheel=install,
         stop=lambda *a, **k: None,
         status_dict=lambda pid: {"id": pid},
+        get_state=lambda pid: None,  # OpenCoreHop: install() asks whether it was running
         _runtime_state={},
     )
     manager = PluginManager(storage, runtime)
