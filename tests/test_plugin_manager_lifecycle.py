@@ -554,3 +554,87 @@ def test_start_disabled_raises(tmp_path: Path):
     manager = PluginManager(storage)
     with pytest.raises(PluginManagerError):
         manager.start_plugin("openhop.demo")
+
+
+def _upgrade_fixture(tmp_path: Path):
+    """A manager with fake processes and a wheel builder, for the upgrade tests below."""
+    storage = PluginStorage(tmp_path / "plugins")
+    procs: list[FakeProc] = []
+    commands: list[list[str]] = []
+
+    def fake_popen(cmd, **kwargs):
+        commands.append([str(part) for part in cmd])
+        p = FakeProc(pid=2000 + len(procs))
+        procs.append(p)
+        return p
+
+    def fake_run(cmd, **kwargs):
+        if "-m" in cmd and "venv" in cmd:
+            venv = Path(cmd[-1])
+            (venv / "bin").mkdir(parents=True, exist_ok=True)
+            (venv / "bin" / "python").write_text("x")
+            (venv / "bin" / "python").chmod(0o755)
+        if "-m" in cmd and "pip" in cmd:
+            ep = Path(cmd[0]).parent / "demo-cli"
+            ep.write_text("x")
+            ep.chmod(0o755)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    runtime = PluginRuntime(storage, popen_factory=fake_popen, run_factory=fake_run)
+    manager = PluginManager(storage, runtime)
+
+    def wheel(version: str) -> Path:
+        return _make_wheel(
+            tmp_path / f"demo-{version}-py3-none-any.whl",
+            {
+                "schema": 1,
+                "id": "openhop.demo",
+                "name": "Demo",
+                "version": version,
+                "runtime": {"type": "python", "entrypoint": "demo-cli"},
+            },
+        )
+
+    return manager, procs, commands, wheel
+
+
+def test_install_over_a_running_plugin_restarts_it_on_the_new_release(tmp_path: Path):
+    # OpenCoreHop: the old process used to go on after an upgrade by wheel.
+    manager, procs, commands, wheel = _upgrade_fixture(tmp_path)
+    manager.install(wheel("0.1.0"))
+    manager.enable("openhop.demo")
+    assert len(procs) == 1 and procs[0].poll() is None
+
+    status = manager.install(wheel("0.2.0"))
+
+    assert status["version"] == "0.2.0"
+    assert status["enabled"] is True
+    assert status["state"] == PluginState.RUNNING.value
+    assert len(procs) == 2, "the plugin was not started again"
+    assert status["pid"] == procs[1].pid
+    assert "/releases/0.2.0/" in commands[1][0]
+
+
+def test_install_over_a_stopped_plugin_does_not_start_it(tmp_path: Path):
+    manager, procs, _commands, wheel = _upgrade_fixture(tmp_path)
+    manager.install(wheel("0.1.0"))
+    manager.enable("openhop.demo")
+    manager.stop_plugin("openhop.demo")
+
+    status = manager.install(wheel("0.2.0"))
+
+    assert status["version"] == "0.2.0"
+    assert status["state"] == PluginState.STOPPED.value
+    assert len(procs) == 1
+
+
+def test_install_over_a_disabled_plugin_leaves_it_disabled(tmp_path: Path):
+    manager, procs, _commands, wheel = _upgrade_fixture(tmp_path)
+    manager.install(wheel("0.1.0"))
+
+    status = manager.install(wheel("0.2.0"))
+
+    assert status["version"] == "0.2.0"
+    assert status["enabled"] is False
+    assert status["state"] == PluginState.DISABLED.value
+    assert procs == []

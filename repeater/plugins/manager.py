@@ -267,10 +267,25 @@ class PluginManager:
         except ManifestError as exc:
             raise PluginManagerError(str(exc), 400) from exc
         with self._operation(manifest.id):
+            # OpenCoreHop: a wheel installed over a running plugin swaps its release.
+            # Left alone, the old process went on (old code, and a page that waited for
+            # data until its next pass). A catalogue update already restarts it; so
+            # does this. A plugin that was stopped or disabled stays as it was.
+            try:
+                before = self.runtime.status_dict(manifest.id)
+            except KeyError:
+                before = {}  # a first install
+            was_running = before.get("state") == PluginState.RUNNING.value
             try:
                 info = self.runtime.install_wheel(wheel_path, manifest)
             except Exception as exc:
                 raise PluginManagerError(f"install failed: {exc}", 500) from exc
+            if was_running:
+                try:
+                    self.runtime.restart(info["id"])
+                except Exception as exc:
+                    raise PluginManagerError(f"installed, but restart failed: {exc}", 500) from exc
+                logger.info("Restarted plugin %s on its new release", info["id"])
         logger.info("Installed plugin %s@%s", info["id"], info["version"])
         # Return full status
         return self.status(info["id"])
