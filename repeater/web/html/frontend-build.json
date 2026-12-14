@@ -6,7 +6,7 @@
     "assets/Communications-UwRdqV6d.js": "485f228aaed86135bc775a8261b5d73dd1e881f777ee2398144564391011053b",
     "assets/Companions-BlyqOyzu.css": "daea8c56d023935ea2e5d509940a02f4c2288ae92c677a64ad4be12334c895c8",
     "assets/Companions-CGk2tFav.js": "2a97a7724a493406471dc92e439229e0d2ee8886ea2d6cca5453bba80e2e3547",
-    "assets/Configuration-CK9fXh1b.js": "19f3a1514325f2911f6ad784acb41811147dc88f57c7852c59568a3178e329f0",
+    "assets/Configuration-CYsDvGRP.js": "8243b910447a27a33b5ca55e0ba0ba81a351c1d40f2798ef9d5aeec7b3c0d2d6",
     "assets/Configuration-qLDGdx-d.css": "7b8027b3330910d584915360d5ae553e292013ca857e958aa1dd9ddc2bf9fd90",
     "assets/ConfirmDialog-B1ZtbqbC.js": "4764ad965292d27c88abd765247a26c39062637a2b4faf85f9954f37c48ac3de",
     "assets/CopyLabel-CpUGLH0M.js": "afc7563fe0363db523be79167075f607b9d1ea448ac5f8ce69fda9f88ba3a306",
@@ -69,8 +69,8 @@
     "assets/dataService-DJ4JlzlR.js": "e53dbbcfea4ef10316b79baa79bdcd6d2ee6260f432e20ac580152926865e69c",
     "assets/engine-DCh_D7Dm.js": "faaa8f483df452070cd9ae3c10764b0c22e0696eccc8aaa4a8b95f9928c6a2c3",
     "assets/external-link-BIExVD2b.js": "cfff171b2ecb161bb9dc0ee652d2a7fd3f9a5eeeeaedb3bfcb8e52a7aab3bfe6",
-    "assets/index-CnTJ7Ihq.js": "ab1d07a181f385129411fb73f816c31928f39c74a6a21b3d2fc706bcdda345bf",
     "assets/index-CzyA_anO.css": "eff4e20536b0eed128328c3763bed66af33fd0ed9555e9794050ad06b8148476",
+    "assets/index-DAuOdXT6.js": "12dbf8d8f473cc9cd9eb7e08479022c5c41009cee8554d33adf92f7dee337973",
     "assets/inter-latin-300-normal-BVlfKGgI.woff2": "be0276550393a72b94d673505567dceba801511d5e1ca5a87793190dc5d5a6ca",
     "assets/inter-latin-300-normal-i8F0SvXL.woff": "635cf706b3a3528c1617ce8edaa4e767489c1c61320a97b4aa649495ee49ac2a",
     "assets/inter-latin-400-normal-C38fXH4l.woff2": "8909904ab6c872eb994093482a88a28eca2cd95912d7b6fecd72103b0dc07edc",
@@ -136,12 +136,12 @@
     "assets/useNeighborLocale-CRF9g0Jh.js": "c61d878f97d5f0faea510d34b8754d795ba46ed4b0c9b0ec559662feffbec7d0",
     "assets/useScreenMessages-BT-FpWXI.js": "36dca4f8eca4bd6469cc92d4df5f99a86d4dd32331ae7c07223f388def505e42",
     "favicon.ico": "9f5d28377086cc6e7a5d51ca462f5aaa3dfc9ed95d2af2f57279b6f2da6be78f",
-    "importmap.json": "be25da2cd0a51fa22288397f716b723906daa7f8fcd6d4236e55cb28e6130f04",
-    "index.html": "eeecb9425e81aa7ee87742956bac5c52b9287f4c0ce7eb24dce62273b6bbd553"
+    "importmap.json": "d5b5d9fbdc377bfbffc8d8e5dd2d6eeb940f07710f36934c44976cfee3b871c3",
+    "index.html": "759c84f582004428f63b07ab10c2897c37ee982a8da73ab8d422d1b65f429259"
   },
   "schema_version": 1,
   "source": {
-    "commit": "577a240f3ea41d4dafaea6091ae85c63bbb4a652",
+    "commit": "d631dd57e801cb01ff4d30234117d7fce64086f9",
     "package_lock_sha256": "9f428e9f93c8d50def64cf0ccbd3ff53af33a0264dbbbaf929e3edf4266cc21d",
     "repository": "https://github.com/rmurray484/OpenCoreHop-UI"
   }
