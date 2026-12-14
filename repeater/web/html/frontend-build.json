@@ -60,7 +60,7 @@
     "assets/SystemStats-DjGAck9J.js": "e7def7db7f1749902ee53ec4b1e998aa4ad6500cce4fa91e6a7afe66fda25f00",
     "assets/SystemStats-kWVtNslN.css": "8bd8203d8620b66c5d6a63cc7dcfb6108dee225ac9a68420dbb2a578d30543f2",
     "assets/Terminal-6a4l818U.css": "f49aa16528a556147114989e1d255d7795b4196b83ffacfb0524e914533b08da",
-    "assets/Terminal-CxgHu71G.js": "8ff7d297e5f2cfde475e47c46a3d63cbbe72992c4217e7557b1f260edd09c254",
+    "assets/Terminal-C6SXvPwq.js": "add1d3545f85369d8cd9fea536d60e1063df8831f5bba70f4b06c9d06bfdcb55",
     "assets/TxPowerNoticeModal-DfEJqa2G.js": "58a4b9dd41a079b3fdab1ed66e172685d35c3f2c207fad59bf87aaa1fa87f79a",
     "assets/api-jy-td-6l.js": "1160eb5cb2e0dfe5cc74206485aa12893dc93390709b63572deacc76ade0e299",
     "assets/chartjs-adapter-date-fns.esm-D2rvYnzC.js": "c8ab74f5dd4b4e5e4b9283d5f982283daa6b84884ff89fb0f81b103a64aca0a7",
@@ -69,7 +69,7 @@
     "assets/dataService-DJ4JlzlR.js": "e53dbbcfea4ef10316b79baa79bdcd6d2ee6260f432e20ac580152926865e69c",
     "assets/engine-DCh_D7Dm.js": "faaa8f483df452070cd9ae3c10764b0c22e0696eccc8aaa4a8b95f9928c6a2c3",
     "assets/external-link-BIExVD2b.js": "cfff171b2ecb161bb9dc0ee652d2a7fd3f9a5eeeeaedb3bfcb8e52a7aab3bfe6",
-    "assets/index-CcdFZuGA.js": "c6e66351fd09f52d18f614a6a679f2b53c987fa884e13fefbf66fc6a0b2fd1eb",
+    "assets/index-CeXa9EBg.js": "a0181de979fb803a1ba319252db6cc03da88bff2cdb200cb1e0eb54cecbf441b",
     "assets/index-CzyA_anO.css": "eff4e20536b0eed128328c3763bed66af33fd0ed9555e9794050ad06b8148476",
     "assets/inter-latin-300-normal-BVlfKGgI.woff2": "be0276550393a72b94d673505567dceba801511d5e1ca5a87793190dc5d5a6ca",
     "assets/inter-latin-300-normal-i8F0SvXL.woff": "635cf706b3a3528c1617ce8edaa4e767489c1c61320a97b4aa649495ee49ac2a",
@@ -126,7 +126,7 @@
     "assets/play-DagF_-NS.js": "201b1fd75178fe53e6309e367f70081f8e85440a5a0776577d79690bb8d9cdec",
     "assets/plotly.min-DOnGJ72B.js": "dc3773d79a0a5660f759563eb9669dce0899be70354ec94f1f157f7c29e967be",
     "assets/radioAnalytics-CJIk-GY1.js": "eab2e5b95e03012f2e239c09d4cbbaf8a0fb2f34ae74f31a7a355653b6a1392d",
-    "assets/radioFrontend-DnNe6IKa.js": "9764a8ce46fd06e3eaa0e79ed9d98271ca322d2dfb72e72ec7818fa866b58a1d",
+    "assets/radioFrontend-2APyw0an.js": "68ed74360f318035075255058f63fe0a079cbdfe154c355959ad748bec2ad65b",
     "assets/refresh-cw-BxkZhJjG.js": "b226001a7a6a03a5edeebddd0e638f2368f7b30c0d473238ecffceaab7e1352c",
     "assets/release-notes-banner-Cez6GEsc.webp": "ec9f1843f50e081c6fb1e58707a3e3dd7a92fd3f5aa0884ad80c90c969b54c70",
     "assets/rolldown-runtime-XKyaHtl9.js": "548d1dbf321e7d2ae804fcc158b588706a7c52f8ca175de1490c6ccb4dbe55b7",
@@ -136,12 +136,12 @@
     "assets/useNeighborLocale-CRF9g0Jh.js": "c61d878f97d5f0faea510d34b8754d795ba46ed4b0c9b0ec559662feffbec7d0",
     "assets/useScreenMessages-BT-FpWXI.js": "36dca4f8eca4bd6469cc92d4df5f99a86d4dd32331ae7c07223f388def505e42",
     "favicon.ico": "9f5d28377086cc6e7a5d51ca462f5aaa3dfc9ed95d2af2f57279b6f2da6be78f",
-    "importmap.json": "41bbdecea97cb7dc2f59c9f6c2d55845442f82d0b8155c8d210ae3cb0522e6cf",
-    "index.html": "dcdd83487a10d29d644a63845404180c13166f791570da7562286ed81959e0dd"
+    "importmap.json": "14d5d31c23f2c9e2690bbf9a97275eca48a35c9642baa1a08584024558efb1f3",
+    "index.html": "5ecd778db9bcb7e7d81e0f53b8667c88100ec09d2d8b5da3b34ea87de58b15dd"
   },
   "schema_version": 1,
   "source": {
-    "commit": "1fa1704d735b7e1d732cafc321c7b640321dd273",
+    "commit": "9693396953665c11ccdeb4e0e9efd4e1d9b800db",
     "package_lock_sha256": "9f428e9f93c8d50def64cf0ccbd3ff53af33a0264dbbbaf929e3edf4266cc21d",
     "repository": "https://github.com/rmurray484/OpenCoreHop-UI"
   }
