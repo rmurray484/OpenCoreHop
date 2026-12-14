@@ -211,7 +211,9 @@ async def test_a_device_hosted_here_is_named_though_no_radio_ever_heard_it(db, r
     assert api.access_guard()["data"]["devices"][0]["held"][0]["client_name"] == "My Phone"
 
 
-def test_what_the_operator_does_from_the_console_is_written_too(db, request_ctx):  # noqa: F811
+def test_what_the_operator_does_from_the_console_is_written_too(db, request_ctx, monkeypatch):  # noqa: F811
+    # The admin password is changed below: openHop keeps that to the owner's own session.
+    monkeypatch.setattr("repeater.web.api_endpoints.is_owner_session", lambda: True)
     """A key given a role or removed from the list, a command typed in the terminal:
     the device's log says it was the console, and who."""
     from types import SimpleNamespace

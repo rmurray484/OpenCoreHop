@@ -181,6 +181,9 @@ class StorageCollector:
         # rate-limit stats dict the sidebar's advert tier reads.
         self.advert_stats_getter = None
         self.modem_status_getter: Callable[[], list[str]] | None = None
+        # Wired by the daemon once the sensor manager exists; returns the
+        # node's battery voltage in millivolts, or 0 when it has none.
+        self.battery_mv_getter: Callable[[], int] | None = None
         self._last_noise_floor_dbm: Optional[float] = None
         self._stats_broadcast_seq = 0
         self._ws_stats_broadcast_interval_sec: float = 5.0
@@ -252,7 +255,7 @@ class StorageCollector:
                 "queue_len": 0,
             }
 
-        uptime_secs = int(time.time() - self.repeater_handler.start_time)
+        uptime_secs = int(self.repeater_handler.uptime_seconds)
 
         # Get airtime stats -- the node's, not the default radio's channel, so
         # a bridge's stored history covers every radio it transmits on.
@@ -301,6 +304,19 @@ class StorageCollector:
         # Add noise floor if available
         if noise_floor is not None:
             stats["noise_floor"] = noise_floor
+
+        # Battery voltage: other MeshCore MQTT senders report it as integer
+        # millivolts, so only publish one when a sensor actually has a usable
+        # reading -- a missing key beats a misleading 0 on a mains-powered node.
+        battery_mv = 0
+        getter = getattr(self, "battery_mv_getter", None)
+        if getter:
+            try:
+                battery_mv = int(getter() or 0)
+            except Exception as e:  # noqa: BLE001 - status must survive a bad lookup
+                logger.debug(f"Could not read battery voltage: {e}")
+        if battery_mv > 0:
+            stats["battery_mv"] = battery_mv
 
         return stats
 
@@ -495,7 +511,7 @@ class StorageCollector:
         """
         system_stats: Dict[str, Any] = {
             "uptime_seconds": (
-                time.time() - self.repeater_handler.start_time if self.repeater_handler else 0
+                self.repeater_handler.uptime_seconds if self.repeater_handler else 0
             ),
             "mode": self.config.get("repeater", {}).get("mode", "forward"),
         }
@@ -730,6 +746,14 @@ class StorageCollector:
 
     def get_packet_stats(self, hours: int = 24, radio_profiles: Optional[list] = None) -> dict:
         return self.sqlite_handler.get_packet_stats(hours, radio_profiles=radio_profiles)
+
+    def query_packet_metadata(self, **kwargs) -> dict:
+        """Strict bounded metadata projection; do not route through legacy packet decoders."""
+        return self.sqlite_handler.query_packet_metadata(**kwargs)
+
+    def get_monitoring_traffic(self, **kwargs) -> dict:
+        """Strict uncached traffic transaction, owned by its calling worker."""
+        return self.sqlite_handler.get_monitoring_traffic(**kwargs)
 
     def get_recent_packets(self, limit: int = 100) -> list:
         return self.sqlite_handler.get_recent_packets(limit)

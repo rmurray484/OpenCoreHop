@@ -15,6 +15,7 @@ from typing import Callable, Optional
 import cherrypy
 import cherrypy_cors
 
+from repeater.authentication import admin_credential_state
 from repeater.config import resolve_storage_dir
 from repeater.data_acquisition import SQLiteHandler
 
@@ -125,7 +126,7 @@ def _quiet_clients_that_went_away(error_log: logging.Logger) -> None:
 class LogBuffer(logging.Handler):
     _SECRET_PATTERNS = (
         re.compile(
-            r"(?i)\b(admin_password|guest_password|password|passwd|api[_-]?key|token|jwt_secret)\b(\s*[:=]\s*)(['\"]?)([^,'\"\s]+)(['\"]?)"
+            r"(?i)\b(admin_password|guest_password|ro_password|password|passwd|api[_-]?key|token|jwt_secret)\b(\s*[:=]\s*)(['\"]?)([^,'\"\s]+)(['\"]?)"
         ),
         re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]+"),
     )
@@ -704,7 +705,11 @@ class HTTPStatsServer:
         # console, when it asks to at login. 0 takes the choice off the login page.
         remember_days = security_config.get("remember_days", DEFAULT_REMEMBER_DAYS)
         self.jwt_handler = JWTHandler(
-            jwt_secret, expiry_minutes=jwt_expiry_minutes, remember_days=remember_days
+            jwt_secret,
+            expiry_minutes=jwt_expiry_minutes,
+            remember_days=remember_days,
+            # Read live so a committed password change ends every open session.
+            credential_state=lambda: admin_credential_state(self.config),
         )
         logger.info(
             f"JWT handler initialized (token expiry: {jwt_expiry_minutes} minutes, "

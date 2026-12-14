@@ -70,6 +70,7 @@ class CompanionFrameServer(_BaseFrameServer):
             control_handler=control_handler,
         )
         self.sqlite_handler = sqlite_handler
+        self._pending_message_writes: set[asyncio.Future] = set()
         self.batt_getter = batt_getter
         self.storage_dir = storage_dir
         self._unknown_cmds_reported: set[int] = set()
@@ -199,13 +200,13 @@ class CompanionFrameServer(_BaseFrameServer):
         if retention == 0:
             self._remove_queue_entry(queue_entry)
             return
-        # One message lives in exactly one place at a time. The store lock is shared with
-        # _cmd_sync_next_message: without it a client could be handed the in-memory copy
-        # while this write was in flight, then the SQLite copy on its next read.
-        async with self._message_store_lock():
-            if queue_entry is not None and not self._queue_holds(queue_entry):
-                # Already delivered from memory before we got here: nothing left to keep.
-                return
+        if queue_entry is not None and not self._queue_holds(queue_entry):
+            # OpenCoreHop: a client read it from memory before this write began (the
+            # write is a task of its own). Storing it now would hand it over twice.
+            return
+        pending = asyncio.get_running_loop().create_future()
+        self._pending_message_writes.add(pending)
+        try:
             persisted = await asyncio.to_thread(
                 self.sqlite_handler.companion_push_message,
                 self.companion_hash,
@@ -219,13 +220,9 @@ class CompanionFrameServer(_BaseFrameServer):
                     "Companion %s: retaining message in memory after SQLite queue rejection",
                     self.companion_hash,
                 )
-
-    def _message_store_lock(self) -> asyncio.Lock:
-        """Lock shared by the writer and the reader of the offline message store."""
-        lock = getattr(self, "_msg_store_lock", None)
-        if lock is None:
-            lock = self._msg_store_lock = asyncio.Lock()
-        return lock
+        finally:
+            self._pending_message_writes.remove(pending)
+            pending.set_result(None)
 
     def _queue_holds(self, queue_entry) -> bool:
         """True when this exact entry is still waiting in the in-memory queue."""
@@ -281,11 +278,15 @@ class CompanionFrameServer(_BaseFrameServer):
 
     async def _cmd_sync_next_message(self, data: bytes) -> None:
         """Sync next message; run persistence read in thread so SQLite does not block."""
-        async with self._message_store_lock():
-            # Stored messages first: they are older than anything still in memory.
-            msg = await asyncio.to_thread(self._sync_next_from_persistence)
-            if msg is None:
-                msg = self.bridge.sync_next_message()
+        # Finish each RAM-to-SQLite handoff before consuming either copy. Recheck
+        # for writes started while waiting; asyncio.wait does not cancel writers
+        # if the client disconnects and its sync request is cancelled.
+        while self._pending_message_writes:
+            await asyncio.wait(self._pending_message_writes)
+        # OpenCoreHop: stored messages first; they are older than anything still in memory.
+        msg = await asyncio.to_thread(self._sync_next_from_persistence)
+        if msg is None:
+            msg = self.bridge.sync_next_message()
         if msg is None:
             self._write_frame(bytes([RESP_CODE_NO_MORE_MESSAGES]))
             return

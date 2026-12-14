@@ -116,7 +116,6 @@ NODE_COMMANDS = [
     "http stop",
     "http start",
     "start ota",
-    "clear stats",
     "region load x",
     "neighbor.remove all",
     "discover.scopes",
@@ -164,7 +163,10 @@ ANSWERED_AS_A_REAL_ROOM = [
     ("get bridge.type", "> none"),
     ("set prv.key " + "5A" * 64, "Error: unsupported"),
     # The radio it transmits with: read, as a real room reads its own; never written.
-    ("get af", "> 15.6667"),
+    ("get af", "> 15.666667"),
+    # MeshCore 1.19 (openHop): a room restarts its own status counters. This room,
+    # built without the text helper, has none to restart.
+    ("clear stats", "Error: stats unavailable"),
     ("get dutycycle", "> 6.0%"),
     ("get int.thresh", "> 0"),
     ("get radio.fem.rxgain", "??: radio.fem.rxgain"),

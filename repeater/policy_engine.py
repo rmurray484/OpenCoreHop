@@ -145,8 +145,9 @@ class PolicyEngine:
             return False
 
         field = condition.get("field")
+        # Unsupported groups and malformed entries must not match as None == None.
         if not isinstance(field, str) or not field:
-            return False  # OpenCoreHop: a condition that names no field matches nothing
+            return False
         op = condition.get("op", "equals")
         try:
             expected = self._resolve_value(condition.get("value"))

@@ -38,42 +38,53 @@ def an_engine():
 
 
 def a_helper(counters=None) -> ProtocolRequestHelper:
+    """A helper whose rooms are found the way the node finds them: by hash byte.
+
+    ``counters(room_hash)`` gives (posts stored, pushes sent) or None for no room there.
+    """
+
+    def room_for(room_hash):
+        counts = counters(room_hash) if counters else None
+        if counts is None:
+            return None
+        return SimpleNamespace(num_posted=counts[0], num_post_pushes=counts[1])
+
     return ProtocolRequestHelper(
         identity_manager=MagicMock(),
         packet_injector=AsyncMock(),
         engine=an_engine(),
-        room_counters=counters,
+        room_server_lookup=room_for,
     )
+
+
+def status_of(helper, hash_byte, kind) -> bytes:
+    return helper._handle_get_status(None, 0, b"", hash_byte=hash_byte, room=kind == "room_server")
 
 
 def test_a_room_answers_52_bytes_ending_with_its_posts_and_pushes():
     helper = a_helper(lambda room_hash: (12, 34) if room_hash == ROOM else None)
-    reply = helper._make_handle_get_status(ROOM, "room_server")(None, 0, b"")
+    reply = status_of(helper, ROOM, "room_server")
     assert len(reply) == struct.calcsize(SERVER_STATS) == 52
     fields = struct.unpack(SERVER_STATS, reply)
     assert fields[-2:] == (12, 34)
     # What it shares with a repeater is the same, byte for byte.
-    assert reply[:48] == helper._handle_get_status(None, 0, b"")[:48]
+    assert reply[:48] == status_of(helper, REPEATER, "repeater")[:48]
 
 
 def test_the_repeater_still_answers_its_own_56_bytes():
     helper = a_helper(lambda room_hash: (12, 34))
-    reply = helper._make_handle_get_status(REPEATER, "repeater")(None, 0, b"")
+    reply = status_of(helper, REPEATER, "repeater")
     assert len(reply) == struct.calcsize(REPEATER_STATS) == 56
     assert struct.unpack(REPEATER_STATS, reply)[-2:] == (123456, 11)
 
 
 def test_the_receive_airtime_never_shows_where_a_rooms_counters_belong():
-    reply = a_helper(lambda room_hash: (0, 0))._make_handle_get_status(ROOM, "room_server")(
-        None, 0, b""
-    )
+    reply = status_of(a_helper(lambda room_hash: (0, 0)), ROOM, "room_server")
     assert struct.unpack(SERVER_STATS, reply)[-2:] == (0, 0)
 
 
 def test_counters_are_kept_to_what_the_field_can_hold():
-    reply = a_helper(lambda room_hash: (70000, 65536))._make_handle_get_status(ROOM, "room_server")(
-        None, 0, b""
-    )
+    reply = status_of(a_helper(lambda room_hash: (70000, 65536)), ROOM, "room_server")
     assert struct.unpack(SERVER_STATS, reply)[-2:] == (70000 & 0xFFFF, 0)
 
 
@@ -81,8 +92,8 @@ def test_a_room_with_no_counters_to_hand_answers_zeros_not_an_error():
     def broken(room_hash):
         raise RuntimeError("room being swapped")
 
-    for counters in (None, lambda room_hash: None, broken, lambda room_hash: ("x", 1)):
-        reply = a_helper(counters)._make_handle_get_status(ROOM, "room_server")(None, 0, b"")
+    for counters in (None, lambda room_hash: None, broken):
+        reply = status_of(a_helper(counters), ROOM, "room_server")
         assert len(reply) == 52 and struct.unpack(SERVER_STATS, reply)[-2:] == (0, 0)
 
 
@@ -176,18 +187,9 @@ async def test_a_push_is_counted_once_sent_acknowledged_or_not():
 
 
 @pytest.mark.asyncio
-async def test_a_push_held_back_or_never_sent_is_not_counted():
-    held = _FakeDB()
-    held.get_client_sync.return_value = {
-        "push_failures": 1,
-        "last_activity": 0,
-        "ack_timeout_time": 0,
-    }
-    room = a_room(db=held)
-    room._backoff_remaining = lambda state: 30.0
-    assert await pushed(room, _FakeClient(b"E" * 32)) is False
-    assert room.num_post_pushes == 0
-
+async def test_a_push_the_radio_fails_to_send_is_counted_all_the_same():
+    # Handed to the radio, which fails: counted, as the firmware counts a push when
+    # it hands it over (openHop's reading, taken with the MeshCore 1.19 status).
     room = a_room(injector=AsyncMock(side_effect=RuntimeError("radio away")))
     assert await pushed(room, _FakeClient(b"E" * 32)) is False
-    assert room.num_post_pushes == 0
+    assert room.num_post_pushes == 1

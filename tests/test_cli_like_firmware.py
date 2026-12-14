@@ -371,7 +371,7 @@ def test_af_and_dutycycle_read_the_limit_in_force():
     config["duty_cycle"] = {"max_airtime_per_minute": 3600, "enforcement_enabled": True}
     config["repeater"]["airtime_factor"] = 1.0  # the old figure nothing reads
     assert cli._cmd_get("dutycycle") == "> 6.0%"
-    assert cli._cmd_get("af") == "> 15.6667"
+    assert cli._cmd_get("af") == "> 15.666667"
 
     # No limit enforced: all of the time, no silence owed.
     config["duty_cycle"]["enforcement_enabled"] = False
@@ -386,7 +386,7 @@ def test_af_and_dutycycle_read_the_limit_in_force():
     del config["duty_cycle"]
     assert cli._cmd_get("dutycycle") == "> 6.0%"
     assert cli._cmd_set("af 0") == "OK"
-    assert config["duty_cycle"] == {"max_airtime_per_minute": 60000, "enforcement_enabled": True}
+    assert config["duty_cycle"] == {"max_airtime_per_minute": 60000}  # on unless switched off
     assert cli._cmd_get("af") == "> 0.0"
 
 
@@ -868,6 +868,15 @@ def test_a_hosted_room_answers_only_the_requests_a_real_room_server_knows():
         helper.register_identity("repeater", node, identity_type="repeater")
         helper.register_identity("room-a", room, identity_type="room_server")
 
-    room_requests = {REQ_TYPE_GET_STATUS, REQ_TYPE_GET_TELEMETRY_DATA, REQ_TYPE_GET_ACCESS_LIST}
+    # Status, keep-alive (openHop, as firmware's room server), telemetry, access list.
+    room_requests = {
+        REQ_TYPE_GET_STATUS,
+        0x02,
+        REQ_TYPE_GET_TELEMETRY_DATA,
+        REQ_TYPE_GET_ACCESS_LIST,
+    }
     assert seen[room] == room_requests
-    assert seen[node] > room_requests and len(seen[node]) == 5
+    # The repeater: all of these but the room's keep-alive, plus neighbours, owner
+    # info and MeshCore 1.19's telemetry subscriptions.
+    assert seen[node] > room_requests - {0x02} and 0x02 not in seen[node]
+    assert len(seen[node]) == 7

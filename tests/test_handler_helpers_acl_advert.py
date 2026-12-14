@@ -4,7 +4,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from repeater.handler_helpers.acl import ACL, PERM_ACL_ADMIN, PERM_ACL_GUEST
+from repeater.handler_helpers.acl import (
+    ACL,
+    PERM_ACL_ADMIN,
+    PERM_ACL_GUEST,
+    PERM_ACL_READ_WRITE,
+)
 from repeater.handler_helpers.advert import AdvertHelper, MeshActivityTier
 
 
@@ -143,8 +148,10 @@ def test_a_known_admin_keeps_admin_on_a_blank_password_with_no_guest_password():
     ) == (True, PERM_ACL_ADMIN)
 
 
-def test_a_room_server_without_a_guest_password_still_refuses_a_blank_password():
+def test_a_room_server_without_a_guest_password_admits_a_blank_password_read_write():
+    """Firmware simple_room_server: blank matches an empty guest_password."""
     acl = ACL(allow_read_only=False)
+    acl.open_without_guest_password = True  # OpenCoreHop: a room is open by choice only
     room_cfg = {"type": "room_server", "settings": {"admin_password": "roomadmin"}}
     result = acl.authenticate_client(
         client_identity=_FakeIdentity(b"F" * 32),
@@ -154,7 +161,31 @@ def test_a_room_server_without_a_guest_password_still_refuses_a_blank_password()
         target_identity_name="room-a",
         target_identity_config=room_cfg,
     )
-    assert result == (False, 0)
+    assert result == (True, PERM_ACL_READ_WRITE)
+    # A blank login proves nothing: it gets a session, not a stored grant.
+    assert acl.get_client(b"F" * 32).is_admin() is False
+    assert acl.is_persisted(b"F" * 32) is False
+
+
+def test_a_room_server_with_a_guest_password_follows_allow_read_only():
+    room_cfg = {
+        "type": "room_server",
+        "settings": {"admin_password": "roomadmin", "guest_password": "roomguest"},
+    }
+
+    def login(allow_read_only):
+        acl = ACL(allow_read_only=allow_read_only)
+        return acl.authenticate_client(
+            client_identity=_FakeIdentity(b"G" * 32),
+            shared_secret=b"s",
+            password="",
+            timestamp=10,
+            target_identity_name="room-a",
+            target_identity_config=room_cfg,
+        )
+
+    assert login(True) == (True, PERM_ACL_GUEST)
+    assert login(False) == (False, 0)
 
 
 def test_acl_admin_login_sets_client_state_and_replay_protection():
@@ -220,18 +251,18 @@ def test_acl_max_clients_invalid_password_and_remove_client_paths():
     assert ok_a is True
     assert acl.get_num_clients() == 1
 
-    # Full of admins: firmware putClient evicts the newest entry for B.
+    # Full of admins: MeshCore 1.19 putClient never evicts one.
     full_ok, _ = acl.authenticate_client(id_b, b"s", "a", timestamp=2)
-    assert full_ok is True
+    assert full_ok is False
     assert acl.get_num_clients() == 1
-    assert acl.get_client(b"C" * 32) is None
+    assert acl.get_client(b"D" * 32) is None
 
     bad_ok, bad_perms = acl.authenticate_client(id_a, b"s", "bad", timestamp=3)
     assert bad_ok is False
     assert bad_perms == 0
 
-    assert acl.remove_client(b"D" * 32) is True
-    assert acl.remove_client(b"D" * 32) is False
+    assert acl.remove_client(b"C" * 32) is True
+    assert acl.remove_client(b"C" * 32) is False
 
 
 @pytest.mark.asyncio

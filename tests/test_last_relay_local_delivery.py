@@ -59,6 +59,7 @@ def test_other_cases_are_left_to_the_ordinary_handling():
 # never reached it for a packet with a hop left. These tests go through the router.
 
 import asyncio  # noqa: E402
+from contextlib import nullcontext  # noqa: E402
 from unittest.mock import AsyncMock, MagicMock  # noqa: E402
 
 from openhop_core.node.handlers.protocol_request import ProtocolRequestHandler  # noqa: E402
@@ -73,6 +74,11 @@ from repeater.packet_router import PacketRouter  # noqa: E402
 def a_node(bridges=None, **helpers):
     daemon = MagicMock()
     daemon.repeater_handler = AsyncMock(return_value=True)  # the forwarding engine
+    # The engine's own memory of first copies (openHop): every packet here is a first one.
+    daemon.repeater_handler.claim_packet = MagicMock(
+        side_effect=lambda pkt: nullcontext(pkt.calculate_packet_hash().hex())
+    )
+    daemon.repeater_handler.mark_seen = MagicMock()
     daemon.repeater_handler.record_packet_only = MagicMock()
     daemon.repeater_handler.local_hash_bytes = US
     daemon.repeater_handler.policy_engine = None

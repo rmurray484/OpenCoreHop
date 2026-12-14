@@ -6,12 +6,41 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from openhop_core.protocol.packet_utils import calculate_lora_airtime_ms
 
 logger = logging.getLogger("SQLiteHandler")
+
+
+def _validate_transport_region_name(name: str) -> None:
+    if not isinstance(name, str) or not name:
+        raise ValueError("Transport region name must be a non-empty string")
+    # MeshCore RegionMap::is_name_char checks unsigned bytes, including UTF-8.
+    if any(byte not in b"-$#0123456789" and byte < ord("A") for byte in name.encode("utf-8")):
+        raise ValueError(f"Transport region name {name!r} contains characters MeshCore disallows")
+
+
+_room_push_state_resets: set[tuple[Path, str]] = set()
+_room_push_state_reset_lock = threading.Lock()
+
+# Only this fixed expression is interpolated in MCP queries. Values are bound separately.
+_MONITORING_DROP_REASON = """CASE
+    WHEN drop_reason IS NULL OR drop_reason = '' THEN NULL
+    WHEN drop_reason IN ('Duplicate', 'No TX mode', 'Repeat disabled', 'Duty cycle limit',
+        'Empty payload', 'Path too long', 'Invalid advert packet', 'Direct: no path',
+        'Direct: not for us', 'Max flood hops limit reached', 'Path hop count at maximum',
+        'Marked do not retransmit', 'Unscoped flood policy disabled',
+        'Transport code not allowed to flood', 'Multipart', 'Path would exceed MAX_PATH_SIZE',
+        'FLOOD loop detected (minimal)', 'FLOOD loop detected (moderate)',
+        'FLOOD loop detected (strict)', 'advert rate limit exceeded', 'trace_received')
+        THEN drop_reason
+    WHEN drop_reason GLOB 'Max flood hops limit reached (*)' THEN 'Max flood hops limit reached'
+    WHEN drop_reason GLOB 'advert penalty box active (*)' THEN 'advert penalty box active'
+    WHEN drop_reason GLOB 'advert min-interval hit (*)' THEN 'advert min-interval hit'
+    ELSE 'Other recorded reason' END"""
 
 # Every column the airtime charts read. idx_packets_airtime must hold all of
 # them: on slow storage the difference between an index-only range scan and a
@@ -761,6 +790,14 @@ def _packet_stats_by_radio(groups, resolver: RadioResolver) -> Tuple[dict, dict]
     }
 
 
+class MonitoringStorageError(Exception):
+    """Strict read failures, separate from legacy storage's empty-on-error APIs."""
+
+    def __init__(self, code="unavailable"):
+        self.code = code if code in ("unavailable", "timeout", "cancelled") else "unavailable"
+        super().__init__(self.code)
+
+
 class SQLiteHandler:
     def __init__(self, storage_dir: Path):
         self.storage_dir = storage_dir
@@ -831,6 +868,281 @@ class SQLiteHandler:
             conn.execute("PRAGMA busy_timeout=5000")
             self._local.conn = conn
         return conn
+
+    @contextmanager
+    def monitoring_read_connection(self, *, cancel_event, deadline):
+        """Own one existing-file-only connection in this worker, and always close it.
+
+        No persistent/thread-local connection, schema creation, WAL-mode change or
+        migration is permitted on this path. Busy waits and VM execution are bounded.
+        """
+        conn = None
+        try:
+            remaining = deadline - time.monotonic()
+            if cancel_event.is_set():
+                raise MonitoringStorageError("cancelled")
+            if remaining <= 0:
+                raise MonitoringStorageError("timeout")
+            uri = Path(self.sqlite_path).resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=min(0.05, remaining))
+            conn.row_factory = sqlite3.Row
+            conn.set_progress_handler(
+                lambda: int(cancel_event.is_set() or time.monotonic() >= deadline), 1000
+            )
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+            if cancel_event.is_set():
+                raise MonitoringStorageError("cancelled")
+            if time.monotonic() >= deadline:
+                raise MonitoringStorageError("timeout")
+        except (sqlite3.Error, OSError, ValueError):
+            code = (
+                "cancelled"
+                if cancel_event.is_set()
+                else "timeout"
+                if time.monotonic() >= deadline
+                else "unavailable"
+            )
+            raise MonitoringStorageError(code) from None
+        finally:
+            if conn is not None:
+                # close rolls back any still-open read transaction, including on
+                # progress-handler interrupts. It must run on the owning thread.
+                conn.close()
+
+    def query_packet_metadata(
+        self,
+        *,
+        start_timestamp,
+        end_timestamp,
+        packet_type=None,
+        route=None,
+        packet_hash=None,
+        before=None,
+        limit=50,
+        cancel_event,
+        deadline,
+    ) -> dict:
+        """Strict half-open metadata-only SQL read; never deserialize packet bodies."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("invalid row limit")
+        filters = " AND timestamp < ?"
+        params = [start_timestamp, end_timestamp]
+        if before is not None and before["timestamp"] < end_timestamp:
+            # Make the cursor the index seek bound instead of rescanning earlier pages.
+            filters = " AND (timestamp, id) < (?, ?)"
+            params = [start_timestamp, before["timestamp"], before["id"]]
+        if packet_hash is not None:
+            filters += " AND packet_hash = ?"
+            params.append(packet_hash)
+        with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            # The query fragments are fixed; every caller-supplied value is bound.
+            rows = conn.execute(
+                f"""SELECT id, timestamp, type, route, length, rssi, snr, score,
+                    transmitted, is_duplicate, payload_length,
+                    substr(packet_hash,1,64) AS packet_hash,
+                    substr(rx_radio_id,1,128) AS rx_radio_id,
+                    substr(tx_radio_id,1,128) AS tx_radio_id,
+                    {_MONITORING_DROP_REASON} AS drop_reason
+                    FROM packets WHERE timestamp >= ?{filters}
+                        AND (? IS NULL OR type = ?) AND (? IS NULL OR route = ?)
+                    ORDER BY timestamp DESC, id DESC LIMIT ?""",  # nosec B608
+                (*params, packet_type, packet_type, route, route, limit + 1),
+            ).fetchall()
+            return {"packets": [dict(row) for row in rows[:limit]], "truncated": len(rows) > limit}
+
+    def get_monitoring_radio_egress(
+        self,
+        *,
+        radio_ids,
+        start_timestamp: float,
+        end_timestamp: float,
+        row_limit=10000,
+        cancel_event,
+        deadline,
+    ) -> dict:
+        """Bounded physical-send observations, never inferred from packet rows.
+
+        Old writers persist zero both for an observed clear channel and for
+        missing driver LBT metadata. Only positive stored contention is evidence;
+        LBT sums are explicitly lower bounds, and zero remains unknown.
+        """
+
+        def finite(value):
+            try:
+                return type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:
+                return False
+
+        if (
+            type(radio_ids) not in (list, tuple)
+            or not 1 <= len(radio_ids) <= 64
+            or any(type(rid) is not str or not 0 < len(rid) <= 128 for rid in radio_ids)
+            or len(set(radio_ids)) != len(radio_ids)
+            or type(row_limit) is not int
+            or not 1 <= row_limit <= 10000
+            or not finite(start_timestamp)
+            or not finite(end_timestamp)
+            or not finite(deadline)
+            or not 0 < end_timestamp - start_timestamp <= 604800
+        ):
+            raise ValueError("invalid monitoring query")
+        try:
+            for identifier in radio_ids:
+                identifier.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("invalid monitoring query") from None
+        placeholders = ",".join("?" for _ in radio_ids)
+        with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            conn.execute("BEGIN")
+            rows = conn.execute(
+                # Only '?' placeholder count varies; every data value stays bound.
+                "SELECT timestamp, radio_id, success, lbt_attempts, lbt_backoff_ms_total, "  # nosec B608
+                "lbt_channel_busy FROM packet_egress INDEXED BY idx_packet_egress_time_radio "
+                "WHERE timestamp >= ? AND timestamp < ? "
+                f"AND radio_id IN ({placeholders}) "
+                "ORDER BY timestamp DESC, id DESC LIMIT ?",
+                (start_timestamp, end_timestamp, *radio_ids, row_limit + 1),
+            ).fetchall()
+            conn.commit()
+        summaries = {
+            rid: {
+                "local_send_count": 0,
+                "local_success_count": 0,
+                "local_failure_count": 0,
+                "unknown_outcome_count": 0,
+                "last_outcome": None,
+                "last_timestamp": None,
+                "lbt": {
+                    "basis": "stored-nonzero-lower-bounds",
+                    "extra_attempts_total": None,
+                    "backoff_ms_total": None,
+                    "busy_count": None,
+                    "zero_or_unknown_count": 0,
+                },
+            }
+            for rid in radio_ids
+        }
+        for row in rows[:row_limit]:
+            if cancel_event.is_set():
+                raise MonitoringStorageError("cancelled")
+            if time.monotonic() >= deadline:
+                raise MonitoringStorageError("timeout")
+            summary = summaries[row["radio_id"]]
+            summary["local_send_count"] += 1
+            success = row["success"]
+            if success == 1:
+                summary["local_success_count"] += 1
+                outcome = "local_send_succeeded"
+            elif success == 0:
+                summary["local_failure_count"] += 1
+                outcome = "local_send_failed"
+            else:
+                summary["unknown_outcome_count"] += 1
+                outcome = "unknown"
+            if summary["last_timestamp"] is None:
+                summary["last_timestamp"] = row["timestamp"]
+                summary["last_outcome"] = outcome
+            lbt = summary["lbt"]
+            observed = False
+            for field, raw in (
+                ("extra_attempts_total", row["lbt_attempts"]),
+                ("backoff_ms_total", row["lbt_backoff_ms_total"]),
+                ("busy_count", 1 if row["lbt_channel_busy"] == 1 else 0),
+            ):
+                valid_type = type(raw) is int or (
+                    field == "backoff_ms_total" and type(raw) is float
+                )
+                if valid_type and math.isfinite(raw) and 0 < raw <= 2**63 - 1:
+                    lbt[field] = (lbt[field] or 0) + raw
+                    observed = True
+            if not observed:
+                lbt["zero_or_unknown_count"] += 1
+        return {
+            "radios": summaries,
+            "rows_considered": min(len(rows), row_limit),
+            "row_limit": row_limit,
+            "truncated": len(rows) > row_limit,
+        }
+
+    def get_monitoring_traffic(
+        self,
+        *,
+        start_timestamp,
+        end_timestamp,
+        limit=50,
+        bucket_seconds=None,
+        cancel_event,
+        deadline,
+    ) -> dict:
+        """Coherent uncached record counts; local TX is not end-to-end receipt."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("invalid row limit")
+        params = (start_timestamp, end_timestamp)
+        counts = """COUNT(*) AS record_count,
+                    COALESCE(SUM(transmitted=1),0) AS local_tx_recorded_count,
+                    COALESCE(SUM(transmitted=0),0) AS not_transmitted_count,
+                    COALESCE(SUM(is_duplicate=1),0) AS duplicate_count"""
+        window = "FROM packets WHERE timestamp >= ? AND timestamp < ?"
+        with self.monitoring_read_connection(cancel_event=cancel_event, deadline=deadline) as conn:
+            conn.execute("BEGIN")
+            totals = dict(
+                conn.execute(
+                    f"SELECT {counts}, MAX(timestamp) AS last_observed_timestamp {window}", params
+                ).fetchone()
+            )
+            series = {}
+            if bucket_seconds is not None:
+                # Compare against actual bucket edges; subtracting two REAL
+                # timestamps can round an exact boundary into the previous bin.
+                rows = conn.execute(
+                    f"""WITH RECURSIVE bins(i) AS (
+                            SELECT 0 UNION ALL SELECT i+1 FROM bins
+                            WHERE i+1 < :limit AND :start + (i+1)*:step < :end
+                        ) SELECT :start + i*:step AS start_timestamp, {counts}
+                        FROM bins JOIN packets ON timestamp >= :start + i*:step
+                            AND timestamp < MIN(:end, :start + (i+1)*:step)
+                        GROUP BY i ORDER BY i""",  # nosec B608
+                    {
+                        "start": start_timestamp,
+                        "end": end_timestamp,
+                        "step": bucket_seconds,
+                        "limit": limit,
+                    },
+                )
+                series = {"bucket_seconds": bucket_seconds, "buckets": [dict(row) for row in rows]}
+            types = conn.execute(
+                """SELECT type AS packet_type, COUNT(*) AS record_count FROM packets
+                    WHERE timestamp >= ? AND timestamp < ? GROUP BY type
+                    ORDER BY record_count DESC, type LIMIT ?""",
+                (*params, limit + 1),
+            ).fetchall()
+            drops = conn.execute(
+                f"""SELECT COALESCE({_MONITORING_DROP_REASON}, 'No recorded reason') AS reason,
+                    COUNT(*) AS record_count FROM packets
+                    WHERE timestamp >= ? AND timestamp < ? AND transmitted=0
+                    GROUP BY reason ORDER BY record_count DESC, reason LIMIT ?""",  # nosec B608
+                (*params, limit + 1),
+            ).fetchall()
+            radios = conn.execute(
+                """SELECT substr(rx_radio_id,1,128) AS rx_radio_id,
+                    substr(tx_radio_id,1,128) AS tx_radio_id,
+                    CASE WHEN transmitted=1 THEN 1 ELSE 0 END AS local_tx_recorded,
+                    COUNT(*) AS record_count FROM packets
+                    WHERE timestamp >= ? AND timestamp < ?
+                    GROUP BY substr(rx_radio_id,1,128), substr(tx_radio_id,1,128), transmitted
+                    ORDER BY record_count DESC, rx_radio_id, tx_radio_id, transmitted LIMIT ?""",
+                (*params, limit + 1),
+            ).fetchall()
+            conn.commit()
+            return {
+                "totals": totals,
+                **series,
+                "packet_types": [dict(row) for row in types[:limit]],
+                "not_transmitted_reasons": [dict(row) for row in drops[:limit]],
+                "radios": [dict(row) for row in radios[:limit]],
+                "truncated": any(len(rows) > limit for rows in (types, drops, radios)),
+            }
 
     def store_usage_buckets(self, buckets: list) -> None:
         """Add a batch of minute deltas atomically; callers must not replay batches."""
@@ -2028,11 +2340,53 @@ class SQLiteHandler:
                         (migration_name, time.time()),
                     )
                     logger.info(f"Migration '{migration_name}' applied successfully")
+                # Migration 22: Replace unusable legacy public transport keys.
+                migration_name = "repair_legacy_transport_keys"
+                existing = conn.execute(
+                    "SELECT migration_name FROM migrations WHERE migration_name = ?",
+                    (migration_name,),
+                ).fetchone()
+                if not existing:
+                    claimed = conn.execute(
+                        "INSERT OR IGNORE INTO migrations (migration_name, applied_at) VALUES (?, ?)",
+                        (migration_name, time.time()),
+                    )
+                    if claimed.rowcount:
+                        self._repair_legacy_transport_keys(conn)
+                        logger.info(f"Migration '{migration_name}' applied successfully")
 
                 conn.commit()
 
         except Exception as e:
             logger.error(f"Failed to run migrations: {e}")
+
+    def _repair_legacy_transport_keys(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute("SELECT id, name, transport_key FROM transport_keys").fetchall()
+        for key_id, name, encoded_key in rows:
+            if not isinstance(name, str):
+                logger.warning(
+                    "Cannot repair legacy transport key for region %r (name is not text)", name
+                )
+                continue
+            try:
+                key = base64.b64decode(encoded_key)
+            except (TypeError, ValueError):
+                key = b""
+            if len(key) == 16:
+                continue
+
+            try:
+                if name.startswith("$"):
+                    raise ValueError("private regions require a shared key")
+                repaired = self.generate_transport_key(name)
+            except ValueError as exc:
+                logger.warning("Cannot repair legacy transport key for region %r (%s)", name, exc)
+                continue
+
+            conn.execute(
+                "UPDATE transport_keys SET transport_key = ?, updated_at = ? WHERE id = ?",
+                (repaired, time.time(), key_id),
+            )
 
     # Neighbour scope methods
     def get_neighbor_scopes(self) -> dict:
@@ -2553,6 +2907,7 @@ class SQLiteHandler:
     ) -> list:
         """Return CRC error records within the given time window (chronological).
 
+        Without an explicit limit, include the whole requested window.
         Rows carry ``radio_id`` only on a node with two or more radios, so a
         single-radio response is byte-for-byte what it was before per-radio
         sampling.
@@ -2560,7 +2915,7 @@ class SQLiteHandler:
         try:
             cutoff = time.time() - (hours * 3600)
             if limit is None:
-                limit = 1000
+                limit = -1  # SQLite's unlimited LIMIT; the time/radio filters still apply.
             resolver = RadioResolver(radio_profiles)
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
@@ -3391,7 +3746,7 @@ class SQLiteHandler:
                         transport_codes, payload, payload_length,
                         tx_delay_ms, rx_radio_id, tx_radio_id, tx_radio_ids,
                         packet_hash, original_path, forwarded_path,
-                        lbt_attempts, lbt_channel_busy
+                        lbt_attempts, lbt_backoff_delays_ms, lbt_channel_busy
                     FROM packets
                 """
 
@@ -4564,44 +4919,13 @@ class SQLiteHandler:
             logger.error(f"Failed to get adverts count for contact_type '{contact_type}': {e}")
             return 0
 
-    def generate_transport_key(self, name: str, key_length_bytes: int = 16) -> str:
-        """
-        Generate a transport key using MeshCore-compatible key derivation.
+    def generate_transport_key(self, name: str) -> str:
+        """Return a base64-encoded key for a MeshCore region."""
+        from openhop_core.protocol.transport_keys import get_auto_key_for
 
-        Args:
-            name: The key name to derive the key from
-            key_length_bytes: Fallback random key length in bytes (default: 16)
-
-        Returns:
-            A base64-encoded transport key derived from the name
-        """
-        try:
-            from openhop_core.protocol.transport_keys import get_auto_key_for
-
-            key_bytes = get_auto_key_for(name)
-
-            # Encode to base64 for safe storage and transmission
-            key = base64.b64encode(key_bytes).decode("utf-8")
-
-            logger.debug(
-                f"Generated transport key for '{name}' with {len(key_bytes)} bytes ({len(key)} base64 chars)"
-            )
-            return key
-
-        except Exception as e:
-            logger.error(f"Failed to generate transport key using get_auto_key_for: {e}")
-            # Fallback to a transport-compatible random key if derivation fails.
-            try:
-                fallback_length = max(1, int(key_length_bytes))
-                random_bytes = secrets.token_bytes(fallback_length)
-                key = base64.b64encode(random_bytes).decode("utf-8")
-                logger.warning(
-                    f"Using fallback random key generation for '{name}' with {fallback_length} bytes"
-                )
-                return key
-            except Exception as fallback_e:
-                logger.error(f"Fallback key generation also failed: {fallback_e}")
-                raise
+        _validate_transport_region_name(name)
+        key = secrets.token_bytes(16) if name.startswith("$") else get_auto_key_for(name)
+        return base64.b64encode(key).decode("ascii")
 
     def create_transport_key(
         self,
@@ -4611,11 +4935,12 @@ class SQLiteHandler:
         parent_id: Optional[int] = None,
         last_used: Optional[float] = None,
     ) -> Optional[int]:
-        try:
-            # Generate key if not provided
-            if transport_key is None:
-                transport_key = self.generate_transport_key(name)
+        if transport_key is None:
+            transport_key = self.generate_transport_key(name)
+        else:
+            _validate_transport_region_name(name)
 
+        try:
             current_time = time.time()
             with self._connect() as conn:
                 cursor = conn.execute(
@@ -4740,6 +5065,16 @@ class SQLiteHandler:
             )
 
             with self._connect() as conn:
+                if has_name:
+                    # Keep the name comparison and update in the same write transaction.
+                    conn.execute("BEGIN IMMEDIATE")
+                    current = conn.execute(
+                        "SELECT name FROM transport_keys WHERE id = ?", (key_id,)
+                    ).fetchone()
+                    if current is None:
+                        return False
+                    if name != current[0]:
+                        _validate_transport_region_name(name)
                 cursor = conn.execute(
                     """
                     UPDATE transport_keys
@@ -4758,6 +5093,8 @@ class SQLiteHandler:
             if changed:
                 self._notify_transport_keys_changed()
             return changed
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(f"Failed to update transport key: {e}")
             return False
@@ -4774,7 +5111,7 @@ class SQLiteHandler:
             logger.error(f"Failed to delete transport key: {e}")
             return False
 
-    def sync_transport_keys(self, entries: List[Dict[str, Any]]) -> Dict[str, int]:
+    def sync_transport_keys(self, entries: List[Dict[str, Any]]) -> Dict[str, Any]:
         """
         Replace transport key tree from a canonical Glass payload.
 
@@ -4787,27 +5124,39 @@ class SQLiteHandler:
                 - parent_node_id: optional parent node reference
 
         Returns:
-            Dict containing applied node count and generated key count.
+            Applied node and generated key counts, plus details of any skipped nodes.
         """
         if not isinstance(entries, list):
             raise ValueError("transport_keys payload must be a list")
 
         normalized: Dict[str, Dict[str, Any]] = {}
+        skipped: Dict[str, Dict[str, str]] = {}
         used_names: set[str] = set()
         for raw in entries:
             if not isinstance(raw, dict):
                 raise ValueError("Each transport key entry must be an object")
             node_id = str(raw.get("node_id", "")).strip()
-            name = str(raw.get("name", "")).strip()
+            raw_name = raw.get("name", "")
+            name = raw_name.strip() if isinstance(raw_name, str) else raw_name
             flood_policy = str(raw.get("flood_policy", "")).strip().lower()
             parent_node_id = raw.get("parent_node_id")
             transport_key = raw.get("transport_key")
             if not node_id:
                 raise ValueError("transport key entry is missing node_id")
-            if node_id in normalized:
+            if node_id in normalized or node_id in skipped:
                 raise ValueError(f"Duplicate node_id in payload: {node_id}")
-            if not name:
-                raise ValueError(f"transport key entry '{node_id}' is missing name")
+            try:
+                _validate_transport_region_name(name)
+            except ValueError as exc:
+                logger.warning(
+                    "Skipping transport key node %r with name %r: %s", node_id, name, exc
+                )
+                skipped[node_id] = {
+                    "node_id": node_id,
+                    "name": name if isinstance(name, str) else repr(name),
+                    "reason": str(exc),
+                }
+                continue
             if name in used_names:
                 raise ValueError(f"Duplicate transport key name in payload: {name}")
             if flood_policy not in {"allow", "deny"}:
@@ -4825,10 +5174,20 @@ class SQLiteHandler:
 
         for node in normalized.values():
             parent_node_id = node.get("parent_node_id")
-            if parent_node_id and parent_node_id not in normalized:
+            if parent_node_id in skipped:
+                # Keep valid children when their parent has an invalid name.
+                node["parent_node_id"] = None
+            elif parent_node_id and parent_node_id not in normalized:
                 raise ValueError(
                     f"Parent node '{parent_node_id}' does not exist for '{node['node_id']}'"
                 )
+
+        result: Dict[str, Any] = {"applied_nodes": len(normalized), "generated_keys": 0}
+        if skipped:
+            result["skipped_nodes"] = list(skipped.values())
+            if not normalized:
+                # Only an explicitly empty payload should clear the entire tree.
+                return result
 
         ordered: List[Dict[str, Any]] = []
         pending = dict(normalized)
@@ -4887,7 +5246,8 @@ class SQLiteHandler:
             conn.commit()
 
         self._notify_transport_keys_changed()
-        return {"applied_nodes": len(ordered), "generated_keys": generated_keys}
+        result["generated_keys"] = generated_keys
+        return result
 
     def delete_advert(self, advert_id: int) -> bool:
         try:
@@ -4952,6 +5312,25 @@ class SQLiteHandler:
     # Room Server Methods
     # ------------------------------------------------------------------
 
+    def get_latest_room_post_timestamp(self, room_hash: str) -> Optional[float]:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT MAX(post_timestamp) FROM room_messages WHERE room_hash = ?",
+                (room_hash,),
+            ).fetchone()[0]
+
+    def get_first_room_post_timestamp_in_second(
+        self, room_hash: str, second: int
+    ) -> Optional[float]:
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                SELECT MIN(post_timestamp) FROM room_messages
+                WHERE room_hash = ? AND post_timestamp >= ? AND post_timestamp < ?
+                """,
+                (room_hash, second, second + 1),
+            ).fetchone()[0]
+
     def insert_room_message(
         self,
         room_hash: str,
@@ -4989,12 +5368,7 @@ class SQLiteHandler:
     def get_unsynced_messages(
         self, room_hash: str, client_pubkey: str, sync_since: float, limit: int = 100
     ) -> List[Dict]:
-        """Get messages for a room that client hasn't synced yet.
-
-        Compared in whole seconds: the wire timestamp (and so the sync_since a
-        client logs in with) is a uint32, while older rows hold fractional
-        times. Comparing those directly re-pushed the client's newest post.
-        """
+        """Get messages for a room that client hasn't synced yet."""
         try:
             with self._connect() as conn:
                 conn.row_factory = sqlite3.Row
@@ -5002,7 +5376,7 @@ class SQLiteHandler:
                     """
                     SELECT * FROM room_messages
                     WHERE room_hash = ?
-                    AND CAST(post_timestamp AS INTEGER) > CAST(? AS INTEGER)
+                    AND post_timestamp > ?
                     AND author_pubkey != ?
                     ORDER BY post_timestamp ASC
                     LIMIT ?
@@ -5124,6 +5498,24 @@ class SQLiteHandler:
             logger.error(f"Failed to upsert client sync: {e}")
             return False
 
+    def reset_stale_room_push_state(self, room_hash: str) -> None:
+        # Firmware loses this state on reboot. Room re-registration can leave a push in flight.
+        key = (self.sqlite_path.resolve(), room_hash)
+        with _room_push_state_reset_lock:
+            if key in _room_push_state_resets:
+                return
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE room_client_sync
+                    SET pending_ack_crc = 0, push_post_timestamp = 0, ack_timeout_time = 0,
+                        push_failures = 0
+                    WHERE room_hash = ?
+                    """,
+                    (room_hash,),
+                )
+            _room_push_state_resets.add(key)
+
     def get_client_sync(self, room_hash: str, client_pubkey: str) -> Optional[Dict]:
         """Get client sync state."""
         try:
@@ -5230,7 +5622,7 @@ class SQLiteHandler:
                     SELECT COUNT(*) FROM room_messages
                     WHERE room_hash = ?
                     AND author_pubkey != ?
-                    AND CAST(post_timestamp AS INTEGER) > CAST(? AS INTEGER)
+                    AND post_timestamp > ?
                 """,
                     (room_hash, client_pubkey, sync_since),
                 )

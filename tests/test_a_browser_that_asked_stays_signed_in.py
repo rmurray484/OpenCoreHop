@@ -67,7 +67,11 @@ def call(route, token=None, body=None):
         with urllib.request.urlopen(request, timeout=5) as response:
             return response.status, json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as exc:
-        return exc.code, {}
+        # A refused renewal answers 401 with its reason (openHop, since the 1.19 merge).
+        try:
+            return exc.code, json.loads(exc.read() or b"{}")
+        except ValueError:
+            return exc.code, {}
 
 def login(remember):
     body = {"username": "admin", "password": password, "client_id": "browser-1"}
@@ -282,3 +286,33 @@ def test_no_deadline_when_the_node_allows_none():
 def test_the_setting_is_a_whole_number_of_days_within_bounds(configured, days):
     assert clamp_remember_days(configured) == days
     assert a_handler(configured).remember_days == days
+
+
+def test_a_password_change_ends_the_sessions_that_wait():
+    """A browser that stays signed in is signed out by a change of the admin password.
+
+    openHop binds every token to the admin credential it was issued under (MeshCore
+    1.19 merge). That holds for the expired token a browser comes back with too:
+    without it, changing a leaked password would not end the sessions it opened.
+    """
+    import jwt as pyjwt
+
+    from repeater.web.auth.jwt_handler import JWTHandler
+
+    secret, credential = "test-secret-only-for-this-test", ["first"]
+    handler = JWTHandler(
+        secret, expiry_minutes=60, remember_days=30, credential_state=lambda: credential[0]
+    )
+    kept = handler.create_jwt("admin", "browser-1", resume_until=handler.resume_deadline())
+    claims = pyjwt.decode(kept, secret, algorithms=["HS256"])
+    for date in ("exp", "iat"):
+        claims[date] -= 9 * 3600  # the morning after
+    morning = pyjwt.encode(claims, secret, algorithm="HS256")
+
+    assert handler.verify_for_refresh(morning, "browser-1")["resumed"] is True
+    assert handler.verify_for_refresh(kept, "browser-1")["sub"] == "admin"
+
+    credential[0] = "second"  # the admin password was changed
+    assert handler.verify_for_refresh(morning, "browser-1") is None
+    assert handler.verify_for_refresh(kept, "browser-1") is None
+    assert handler.verify_jwt(kept) is None

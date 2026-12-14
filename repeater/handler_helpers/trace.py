@@ -257,7 +257,11 @@ class TraceHelper:
             ),
             "type": packet.get_payload_type(),  # 0x09 for trace
             "route": packet.get_route_type(),  # Should be direct (1)
-            "length": len(packet.payload or b""),
+            "length": (
+                packet.get_raw_length()
+                if hasattr(packet, "get_raw_length")
+                else len(packet.payload or b"")
+            ),
             "rssi": getattr(packet, "rssi", 0),
             "snr": getattr(packet, "snr", 0.0),
             "score": (
@@ -406,7 +410,7 @@ class TraceHelper:
 
         # Inject packet into router for proper routing and transmission
         if self.packet_injector:
-            await self.packet_injector(packet, wait_for_ack=False)
+            await self.packet_injector(packet, wait_for_ack=False, relayed=True)
         else:
             logger.warning("No packet injector available - trace packet not forwarded")
 

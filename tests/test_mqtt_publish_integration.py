@@ -11,10 +11,12 @@ to end. paho-mqtt's network layer is mocked so no real broker is required.
 """
 
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import paho.mqtt.client as mqtt
+import pytest
 
 from repeater.airtime import AirtimeManager
 from repeater.data_acquisition.mqtt_handler import MeshCoreToMqttPusher
@@ -34,7 +36,7 @@ class _FakeIdentity:
         return self._pk
 
 
-def _make_config(format_value: str = "letsmesh", iata_code: str = "LAX") -> dict:
+def _make_config(format_value: str = "letsmesh", iata_code: str | None = "LAX") -> dict:
     """Minimal openhop-repeater config sufficient to construct MeshCoreToMqttPusher."""
     return {
         "repeater": {"node_name": "test-node"},
@@ -297,3 +299,57 @@ def test_broker_counts_only_publishes_paho_accepted():
 
     assert len(payloads) == 2
     assert conn.sent == {"messages": 1, "payload_bytes": len(payloads[0].encode("utf-8"))}
+
+
+def test_missing_iata_code_defaults_to_xxx_and_warns(caplog):
+    """A config with no ``mqtt_brokers.iata_code`` must fall back to the
+    broker's "not set" region, not the special "test" region, and say so once.
+    """
+    config = _make_config()
+    del config["mqtt_brokers"]["iata_code"]
+    public_key_hex = "EF" * 32
+
+    with caplog.at_level(logging.WARNING, logger="MQTTHandler"):
+        pusher = MeshCoreToMqttPusher(local_identity=_FakeIdentity(public_key_hex), config=config)
+
+    assert pusher.iata_code == "XXX"
+    assert pusher.connections[0].base_topic == f"meshcore/XXX/{public_key_hex.upper()}"
+    iata_warnings = [r for r in caplog.records if "IATA" in r.getMessage()]
+    assert len(iata_warnings) == 1
+
+
+@pytest.mark.parametrize(
+    ("configured_code", "topic_code", "warning_count"),
+    [
+        ("", "XXX", 1),
+        (None, "XXX", 1),
+        ("  ", "XXX", 1),
+        ("XXX", "XXX", 1),
+        ("xxx", "xxx", 1),
+        ("Test", "Test", 1),
+        ("test", "test", 1),
+        ("SEA", "SEA", 0),
+    ],
+)
+def test_observer_iata_topic_and_warning(configured_code, topic_code, warning_count, caplog):
+    config = _make_config(iata_code=configured_code)
+    mqtt_config = config["mqtt_brokers"]
+    mqtt_config["brokers"].append({**mqtt_config["brokers"][0], "name": "waev", "format": "waev"})
+    public_key_hex = "EF" * 32
+
+    with caplog.at_level(logging.WARNING, logger="MQTTHandler"):
+        pusher = MeshCoreToMqttPusher(local_identity=_FakeIdentity(public_key_hex), config=config)
+
+    assert pusher.iata_code == topic_code
+    assert mqtt_config["iata_code"] == configured_code
+    expected_base_topic = f"meshcore/{topic_code}/{public_key_hex}"
+    assert [conn.base_topic for conn in pusher.connections] == [expected_base_topic] * 2
+    iata_warnings = [r for r in caplog.records if "MQTT observer IATA code" in r.getMessage()]
+    assert len(iata_warnings) == warning_count
+
+
+def test_iata_code_surrounding_whitespace_is_trimmed():
+    from repeater.config import get_node_info
+
+    info = get_node_info({"repeater": {"node_name": "n"}, "mqtt_brokers": {"iata_code": " sea "}})
+    assert info["iata_code"] == "sea"

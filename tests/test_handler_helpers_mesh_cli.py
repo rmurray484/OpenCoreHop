@@ -258,7 +258,8 @@ def test_cmd_set_updates_and_validation_errors():
 
     # af sets the duty-cycle limit the node really enforces: 1/(1+2.5) of a minute.
     assert cli._cmd_set("af 2.5") == "OK"
-    assert cfg["duty_cycle"] == {"max_airtime_per_minute": 17143, "enforcement_enabled": True}
+    # The limit was not switched off: nothing else of the section is touched.
+    assert cfg["duty_cycle"] == {"max_airtime_per_minute": 17143}
     assert cfg["repeater"]["airtime_factor"] == 1.1  # the old figure nothing read is left alone
 
     assert cli._cmd_set("name node-z") == "OK"
@@ -778,7 +779,8 @@ def test_cli_set_commands_persist_with_real_config_manager(tmp_path):
 
     saved = yaml.safe_load(config_path.read_text())
     assert saved["duty_cycle"]["max_airtime_per_minute"] == 24000  # af 1.5: 40 % of a minute
-    assert saved["duty_cycle"]["enforcement_enabled"] is True
+    assert "enforcement_enabled" not in saved["duty_cycle"]  # never switched off: left alone
+    assert saved["repeater"]["airtime_factor"] == 1.1  # the old figure nothing read
     assert saved["repeater"]["node_name"] == "node-b"
     assert saved["repeater"]["mode"] == "monitor"
     assert saved["radio"]["frequency"] == 915125000
@@ -1110,6 +1112,8 @@ def test_neighbor_remove_rejects_a_malformed_key(key):
 
 def test_neighbor_remove_help_lists_remove_all():
     cli, _ = _neighbor_cli()
+    # The full listing is for the operator's console: over the mesh a reply
+    # is cut to firmware's 160-byte budget.
     assert "neighbor.remove all" in cli.handle_command(b"\x00" * 32, "help", True, local=True)
 
 
@@ -1257,3 +1261,28 @@ def test_what_follows_a_misspelt_setting_name_is_never_sent_back():
         reply = cli.handle_command(b"", typed, True)
         assert reply == "unknown config: " + typed.split()[1]
         assert "hunter2" not in reply
+
+
+def test_http_start_lazily_initializes_server_when_booted_disabled(monkeypatch):
+    import repeater.service_utils as su
+
+    monkeypatch.setattr(su, "_is_cherrypy_engine_running", lambda: False)
+    started = []
+
+    class _LazyDaemon:
+        def __init__(self):
+            self.http_server = None
+
+        def ensure_http_server(self):
+            self.http_server = SimpleNamespace(
+                start=MagicMock(side_effect=lambda: started.append(True))
+            )
+            return self.http_server
+
+    mgr = _cfg_mgr()
+    mgr.daemon = _LazyDaemon()
+    cli = MeshCLI("/tmp/cfg.yaml", _base_config(), mgr)
+
+    assert cli.handle_command(b"\x00" * 32, "http start", True) == "OK - HTTP server started"
+    assert mgr.daemon.http_server is not None
+    assert started == [True]

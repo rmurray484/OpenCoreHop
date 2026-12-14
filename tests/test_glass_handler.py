@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+
 _MODULE_PATH = (
     Path(__file__).resolve().parents[1] / "repeater" / "data_acquisition" / "glass_handler.py"
 )
@@ -50,7 +52,7 @@ class _DummyDaemon:
     def __init__(self):
         self.local_identity = _DummyIdentity()
         self.repeater_handler = type(
-            "RH", (), {"start_time": time.time() - 60, "policy_engine": None}
+            "RH", (), {"start_time": time.time() - 60, "uptime_seconds": 60, "policy_engine": None}
         )()
         self.sensor_manager = None
 
@@ -239,6 +241,21 @@ def test_build_inform_payload_contains_expected_fields():
     assert payload["command_results"][0]["command_id"] == "cmd-1"
 
 
+@pytest.mark.parametrize("elapsed", [0.25, 120.25])
+def test_inform_uptime_fallback_ignores_wall_clock_correction(monkeypatch, elapsed):
+    daemon = _DummyDaemon()
+    daemon.repeater_handler.start_time = 1000
+    daemon.repeater_handler.uptime_seconds = elapsed
+    stats = daemon.get_stats()
+    stats["uptime_seconds"] = 0
+    daemon.get_stats = lambda: stats
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000)
+    handler = GlassHandler(config=_make_config(), daemon_instance=daemon)
+
+    payload = asyncio.run(handler._build_inform_payload())
+    assert payload["uptime_seconds"] == int(elapsed)
+
+
 def test_build_inform_payload_includes_sensors_when_manager_exists():
     config = _make_config()
     daemon = _DummyDaemon()
@@ -279,6 +296,32 @@ def test_execute_set_mode_command_updates_config():
     assert details is None
     assert manager.calls
     assert manager.calls[-1]["updates"]["repeater"]["mode"] == "monitor"
+
+
+def test_execute_transport_keys_sync_reports_skipped_nodes(tmp_path, monkeypatch):
+    sqlite_handler = SQLiteHandler(tmp_path)
+    handler = GlassHandler(config=_make_config(), daemon_instance=_DummyDaemon())
+    monkeypatch.setattr(handler, "_get_sqlite_handler", lambda: sqlite_handler)
+
+    ok, message, details = asyncio.run(
+        handler._execute_command_action(
+            "transport_keys_sync",
+            {
+                "payload_hash": "sync-hash",
+                "transport_keys": [
+                    {"node_id": "1", "name": "eu west", "flood_policy": "allow"},
+                    {"node_id": "2", "name": "eu-west", "flood_policy": "allow"},
+                ],
+            },
+        )
+    )
+
+    assert ok is True
+    assert "skipped 1" in message
+    assert details["applied_nodes"] == 1
+    assert details["payload_hash"] == "sync-hash"
+    assert details["skipped_nodes"][0]["name"] == "eu west"
+    assert [row["name"] for row in sqlite_handler.get_transport_keys()] == ["eu-west"]
 
 
 def test_execute_policy_sync_validate_only_does_not_write_or_apply_runtime(tmp_path):

@@ -1,7 +1,10 @@
 import concurrent.futures
+import copy
 import logging
 import math
+import os
 import re
+import struct
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -9,8 +12,111 @@ import openhop_core
 
 from repeater import __version__ as repeater_version
 from repeater.config import AGC_RESET_INTERVAL_MAX_SEC, agc_reset_interval_error
+from repeater.config_manager import _CONFIG_WRITE_LOCK, ConfigManager
+from repeater.passwords import password_matches
+from repeater.radio_pending import pending_radio_configuration
+from repeater.utils_packet import resolve_advert_location
+
+# _save_setting: saved, but the live ACL still checks the old password.
+_NOT_ACTIVE = object()
 
 logger = logging.getLogger(__name__)
+
+
+# Reply text after the optional "XX|" prefix (firmware: 160 bytes + NUL).
+CLI_REPLY_TEXT_MAX = 160
+
+
+def _cut_utf8_text(text: str, max_bytes: int) -> str:
+    """``text`` cut to ``max_bytes`` of UTF-8 without splitting a character."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+# Firmware keeps passwords in 16-byte NUL-terminated buffers, so it compares
+# the first 15 bytes of each.
+_PASSWORD_BYTES = 15
+_ADVERT_LOC_POLICIES = ("none", "share", "prefs")
+# firmware strtof/atof: the longest leading number; the rest is ignored.
+_LEADING_NUMBER = re.compile(r"\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _pw15(value) -> bytes:
+    return str(value or "").encode("utf-8")[:_PASSWORD_BYTES]
+
+
+def _leading_float(text: str) -> Optional[float]:
+    """Firmware ``looksLikeANumber`` + ``strtof``: None unless a number leads."""
+    match = _LEADING_NUMBER.match(text or "")
+    if match is None:
+        return None
+    try:
+        return float(match.group(0))
+    except ValueError:
+        return None
+
+
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _duty_cycle_text(af: float) -> str:
+    """firmware ``%d.%d%%`` of ``100 / (af + 1)``, in single precision."""
+    dc = _f32(100.0 / _f32(af + 1.0))
+    whole = int(dc)
+    frac = int(_f32((dc - whole) * 10.0) + 0.5)
+    return f"{whole}.{frac}%"
+
+
+# The limiter's fallback when no duty_cycle section is configured.
+_DEFAULT_MAX_AIRTIME_PER_MINUTE = 3600
+
+
+def _max_airtime_from_af(af: float) -> int:
+    """The TX budget the limiter reads: MeshCore's fraction is 1 / (1 + af)."""
+    return int(round(60000.0 / (1.0 + af)))
+
+
+def _radio_budget_note(config: Dict[str, Any]) -> str:
+    """A ``set af``/``set dutycycle`` reply suffix naming the radios that keep
+    their own budget: the CLI sets the node-wide limit, and a per-radio limit
+    (a band's legal maximum) is left for the operator to change."""
+    radios = config.get("radios")
+    overridden = [
+        str(entry.get("id") or entry.get("radio_id") or "?")
+        for entry in (radios if isinstance(radios, list) else [])
+        if isinstance(entry, dict)
+        and isinstance(entry.get("duty_cycle"), dict)
+        and "max_airtime_per_minute" in entry["duty_cycle"]
+    ]
+    return f" (own budget kept: {', '.join(overridden)})" if overridden else ""
+
+
+def _af_from_max_airtime(config: Dict[str, Any]) -> float:
+    """The operator-facing airtime factor for the effective TX budget."""
+    duty_cycle = config.get("duty_cycle")
+    max_airtime = duty_cycle.get("max_airtime_per_minute") if isinstance(duty_cycle, dict) else None
+    if (
+        not isinstance(max_airtime, (int, float))
+        or isinstance(max_airtime, bool)
+        or not math.isfinite(max_airtime)
+        or max_airtime <= 0
+    ):
+        max_airtime = _DEFAULT_MAX_AIRTIME_PER_MINUTE
+    return 60000.0 / max_airtime - 1.0
+
+
+def _format_af(af: float) -> str:
+    return f"{af:.2f}".rstrip("0").rstrip(".")
+
+
+def _redact_password(command: str, text: str = None) -> str:
+    """``text`` (default ``command``) with credentials hidden when ``command``
+    sets or reads a password, so CLI logs never carry one in clear."""
+    shown = command if text is None else text
+    return "<redacted>" if "password" in (command or "").lower() else shown
 
 
 class MeshCLI:
@@ -27,6 +133,9 @@ class MeshCLI:
         acl=None,
         identity_name: Optional[str] = None,
         post_callback: Optional[Callable] = None,
+        *,
+        room_config_lookup: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+        gps_service=None,
     ):
 
         self.config_path = Path(config_path)
@@ -35,6 +144,8 @@ class MeshCLI:
         self.identity_type = identity_type
         # The hosted identity this console belongs to (a room's config name).
         self.identity_name = identity_name
+        self.room_config_lookup = room_config_lookup
+        self.gps_service = gps_service
         self.enable_regions = enable_regions
         self.send_advert_callback = send_advert_callback
         self.identity = identity
@@ -43,6 +154,8 @@ class MeshCLI:
         self.acl = acl
         # A room's own way to post in its own name (``room.post``).
         self.post_callback = post_callback
+        # fn() -> bool restarting this identity's status counters; set by TextHelper.
+        self.clear_stats_callback: Optional[Callable] = None
 
         # Store event loop reference for thread-safe scheduling
         import asyncio
@@ -56,6 +169,17 @@ class MeshCLI:
         self.repeater_config = config.get("repeater", {})
         self.mesh_config = config.setdefault("mesh", {})
 
+    def _get_room_config(self) -> Optional[Dict[str, Any]]:
+        if self.room_config_lookup:
+            return self.room_config_lookup()
+        # OpenCoreHop: a room's console also knows its room by name.
+        return self._room_entry() if self.identity_name else None
+
+    def _has_pending_radio_configuration(self) -> bool:
+        mgr_path = getattr(self.config_manager, "config_path", None)
+        path = mgr_path if isinstance(mgr_path, (str, os.PathLike)) else self.config_path
+        return bool(path) and pending_radio_configuration(path) is not None
+
     def _save_config_and_apply(self, sections=None) -> bool:
         """Persist the config, then live-apply the changed sections.
 
@@ -65,13 +189,47 @@ class MeshCLI:
         no sections to stage a change: saved to disk, applied on restart
         (radio parameters, matching firmware's reboot-to-apply).
         """
-        result = self.config_manager.save_to_file()
+        if sections and isinstance(self.config_manager, ConfigManager):
+            result = self.config_manager.save_to_file(sections=sections)
+        else:
+            result = self.config_manager.save_to_file()
         saved = result[0] if isinstance(result, tuple) else bool(result)
         if not saved:
             return False
         if sections:
             self.config_manager.live_update_daemon(sections)
         return True
+
+    def _save_radio_fields(self, updates: Dict[str, Any]) -> str:
+        """Persist default radio fields without mutating shared config on conflict or failure."""
+        with _CONFIG_WRITE_LOCK:
+            if self._has_pending_radio_configuration():
+                return "Error: Apply or restore pending radio configuration first"
+            had_radio = "radio" in self.config
+            previous_radio = copy.deepcopy(self.config.get("radio")) if had_radio else None
+            radio_config = self.config.get("radio")
+            if not isinstance(radio_config, dict):
+                radio_config = {}
+                self.config["radio"] = radio_config
+            radio_config.update(updates)
+            saved = False
+            try:
+                saved = self._save_config_and_apply()
+            finally:
+                if not saved:
+                    if had_radio:
+                        if isinstance(previous_radio, dict) and isinstance(
+                            self.config.get("radio"), dict
+                        ):
+                            self.config["radio"].clear()
+                            self.config["radio"].update(previous_radio)
+                        else:
+                            self.config["radio"] = previous_radio
+                    else:
+                        self.config.pop("radio", None)
+            if not saved:
+                return "Error: Failed to save config"
+            return "OK - reboot to apply"  # OpenCoreHop: firmware's own words
 
     # CLI key -> (get_fem_state key, KissModemWrapper capability check)
     _FEM_KEYS = {
@@ -204,6 +362,9 @@ class MeshCLI:
 
         # Route to appropriate handler
         reply = self._route_command(command, local=local)
+        if not local:
+            # Firmware's reply buffer holds 160 bytes of text after the prefix.
+            reply = _cut_utf8_text(reply, CLI_REPLY_TEXT_MAX)
 
         # Add prefix back to reply if present
         if prefix:
@@ -384,7 +545,8 @@ class MeshCLI:
     def _room_entry(self) -> Optional[Dict[str, Any]]:
         """This room's own entry in ``identities.room_servers``, found by name."""
         if not self.identity_name:
-            return None
+            # openHop's way of naming the room: a lookup handed to the console.
+            return self.room_config_lookup() if self.room_config_lookup else None
         identities = self.config.get("identities")
         rooms = identities.get("room_servers") if isinstance(identities, dict) else None
         for entry in rooms if isinstance(rooms, list) else []:
@@ -467,6 +629,8 @@ class MeshCLI:
             return self._cmd_get_acl() if local else "??: acl"
         if command.startswith("room.post"):
             return self._room_post(command[len("room.post") :])
+        if command == "clear stats":
+            return self._cmd_clear_stats()  # this room's own counters
         if command.startswith("password "):
             return self._room_password(command)
         if command.startswith("get "):
@@ -495,7 +659,8 @@ class MeshCLI:
         return (
             "=== Hosted room CLI ===\n"
             "A hosted room answers for its own settings only.\n"
-            "  get|set name, lat, lon, guest.password, allow.read.only, owner.info,\n"
+            "  get|set name, lat, lon, guest.password, ro.password, allow.read.only,\n"
+            "          owner.info, advert.loc (none|share|prefs),\n"
             "          advert.interval (minutes, whole hours), flood.advert.interval (hours)\n"
             "  get radio, freq, tx, af, dutycycle, radio.rxgain   (the shared radio: read only)\n"
             "  get public.key, role, repeat\n"
@@ -507,16 +672,15 @@ class MeshCLI:
         )
 
     def _room_password(self, command: str) -> str:
-        """``password <new>``: the room's own admin password, never the node's."""
-        new_password = command[9:].strip()
-        if not new_password:
-            return "Error: Password cannot be empty"
-        settings = self._room_settings()
-        if settings is None:
+        """``password <new>``: the room's own admin password, never the node's.
+
+        Saved the way openHop saves a login password: under the config write lock,
+        with MeshCore 1.19's "must differ" rule, and handed at once to the room's
+        own access list. _password_home keeps it on this room.
+        """
+        if self._get_room_config() is None:
             return "Error: room settings unavailable"
-        if not self._room_write(settings, "admin_password", new_password):
-            return "Error: Failed to save config"
-        return f"password now: {new_password}"
+        return self._cmd_password(command)
 
     def _room_get(self, param: str) -> str:
         param = param.strip()
@@ -541,6 +705,10 @@ class MeshCLI:
             return f"> {self._decimal(settings.get('longitude', 0.0))}"
         if param == "guest.password":
             return f"> {settings.get('guest_password') or ''}"
+        if param == "ro.password":
+            return f"> {settings.get('ro_password') or ''}"
+        if param == "advert.loc":
+            return self._cmd_get(param)  # reads this room's own policy
         if param == "allow.read.only":
             return f"> {'on' if settings.get('allow_read_only', False) else 'off'}"
         if param == "owner.info":
@@ -563,9 +731,17 @@ class MeshCLI:
     def _room_set(self, param: str) -> str:
         key, separator, value = param.partition(" ")
         value = value.strip()
+        if key == "ro.password":
+            # MeshCore 1.19, the room's own; no value clears it.
+            return self._set_ro_password(value)
         if not separator:
             # "set name": no value at all, a setting firmware does not know.
             return self._unknown_config(param)
+        if key in ("advert.loc", "guest.password"):
+            # The room's own, through openHop's handlers: both find this room by
+            # itself (_get_room_config, _password_home) and save under the write
+            # lock. An empty guest password clears it, as firmware.
+            return self._cmd_set(param)
         if key == "repeat":
             # Firmware's room server no longer takes "set repeat on". Off is
             # what a room is: nothing to change.
@@ -594,9 +770,6 @@ class MeshCLI:
             if number is None or not -limit <= number <= limit:
                 return f"Error: {key} must be -{limit:g} to {limit:g}"
             target, stored = ("latitude" if key == "lat" else "longitude"), number
-        elif key == "guest.password":
-            # An empty value clears it, as firmware.
-            target, stored = "guest_password", value
         elif key == "allow.read.only":
             # Firmware: on when the value starts with "on", off for anything else.
             target, stored = "allow_read_only", value.lower().startswith("on")
@@ -651,8 +824,9 @@ class MeshCLI:
         """``(command, reply)`` with any password replaced by ``***``.
 
         A command and its answer go to the service journal, which the console
-        shows. ``password <new>`` and ``set guest.password <new>`` spell the new
-        password, and their answers (as ``get guest.password``'s) repeat it.
+        shows. ``password <new>``, ``set guest.password <new>`` and ``set
+        ro.password <new>`` spell the new password, and their answers (as
+        ``get guest.password``'s and ``get ro.password``'s) repeat it.
         ``set prv.key <key>`` spells a private key.
         """
         text = command or ""
@@ -670,17 +844,29 @@ class MeshCLI:
             body = "password ***"
             if answer.startswith("password now:"):
                 answer = "password now: ***"
-        elif re.match(r"set\s+guest\.password\b", lowered):
-            body = "set guest.password ***"
+        elif re.match(r"set\s+(guest|ro)\.password\b", lowered):
+            body = f"set {lowered.split()[1]} ***"
         elif re.match(r"set\s+prv\.key\b", lowered):
             # Firmware takes a new private key this way; someone will try it here.
             body = "set prv.key ***"
         elif lowered.startswith("room.post"):
             # What people are told in a room is not for the journal.
             body = f"room.post ({len(body[len('room.post') :].strip())} chars)"
-        elif re.match(r"get\s+guest\.password\s*$", lowered):
+        elif re.match(r"get\s+(guest|ro)\.password\s*$", lowered):
             if answer.startswith(">"):
                 answer = "> ***"
+        elif "password" in lowered:
+            # Any other spelling that names a password (a misspelt setting, a
+            # command yet to come): nothing of it is worth the risk.
+            body = "*** (a password command)"
+        if "password" in lowered and answer and not answer.startswith("password now: ***"):
+            # The answer to a password command is kept only when it is one of the
+            # fixed ones; anything else may repeat the password.
+            plain = answer.strip().lower()
+            if not (
+                plain == "ok" or plain.startswith(("error", "err ", "unknown config", "> ***"))
+            ):
+                answer = "***"
         return prefix + body, answer_prefix + answer
 
     # ==================== Help Command ====================
@@ -759,6 +945,9 @@ class MeshCLI:
             "  get role            Identity role",
             "  get owner.info      Owner info text",
             "  get guest.password  Guest password",
+            "  get ro.password     Read-only password",
+            "  get advert.loc      Advert location policy",
+            "  get dutycycle       Duty cycle from the airtime budget",
             "  get allow.read.only Read-only access setting",
             "  get advert.interval Advert interval (minutes)",
             "  get flood.advert.interval  Flood advert interval (hours)",
@@ -809,6 +998,8 @@ class MeshCLI:
                 "  set lat <deg>          Latitude\n"
                 "  set lon <deg>          Longitude\n"
                 "  set guest.password <pw> Guest password\n"
+                "  set ro.password [pw]   Read-only password (blank clears)\n"
+                "  set advert.loc none|share|prefs  Advert location policy\n"
                 "  set owner.info <text>  Owner info text\n"
                 "  set allow.read.only on|off  Read-only access\n"
                 "  set advert.interval <min>   60-240 minutes\n"
@@ -947,29 +1138,201 @@ class MeshCLI:
         return f"Error: {message}"
 
     def _cmd_password(self, command: str) -> str:
-        """Change admin password."""
+        """Change this identity's admin password."""
         new_password = command[9:].strip()
-
         if not new_password:
             return "Error: Password cannot be empty"
 
-        # LoginHelper authenticates from repeater.security.admin_password.
-        self.repeater_config.setdefault("security", {})["admin_password"] = new_password
+        def check(security):
+            password = _pw15(new_password)
+            if password_matches(password, _pw15(security.get("guest_password"))) or (
+                password_matches(password, _pw15(security.get("ro_password")))
+            ):
+                return "Error, must differ from guest and ro passwords"
+            return None
 
-        # Save config and live update
         try:
-            if not self._save_config_and_apply(["repeater"]):
+            saved = self._save_login_password("admin_password", new_password, check)
+            if not saved:
                 logger.error("Failed to save password: config save failed")
-                return "Error: Failed to save config"
-            return f"password now: {new_password}"
+            return self._password_reply(saved, f"password now: {new_password}")
         except Exception as e:
             logger.error(f"Failed to save password: {e}")
             return "Error: Failed to save password"
 
+    def _password_home(self, create: bool = False):
+        """Return this identity's password settings and live config sections."""
+        if self.identity_type == "room_server":
+            room = self._get_room_config()
+            if room is None:
+                return None, None
+            if create:
+                return room.setdefault("settings", {}), None
+            return room.get("settings") or {}, None
+        if create:
+            return self.repeater_config.setdefault("security", {}), ["repeater"]
+        return self._get_security_config(), ["repeater"]
+
+    def _save_login_password(self, key, value, check):
+        if self.identity_type == "room_server":
+
+            def refresh():
+                room = self._get_room_config()
+                refresh_room = getattr(self.config_manager, "refresh_room_security", None)
+                if callable(refresh_room):
+                    return refresh_room(room["name"])
+                # OpenCoreHop: a console handed its room's access list applies
+                # the saved passwords to it itself.
+                self._apply_room_settings(room.get("settings") or {})
+                return None
+
+            return self._save_setting(
+                lambda: self._password_home(create=True)[0],
+                key,
+                value,
+                None,
+                refresh_acl=refresh,
+                check=check,
+            )
+        return self._save_setting(
+            self._repeater_security,
+            key,
+            value,
+            ["repeater"],
+            refresh_acl=getattr(self.config_manager, "refresh_repeater_security", None),
+            check=check,
+        )
+
+    def _repeater_security(self) -> Dict[str, Any]:
+        """``repeater.security``, looked up afresh: an import can replace it."""
+        return self.config.setdefault("repeater", {}).setdefault("security", {})
+
+    def _save_setting(
+        self,
+        settings,
+        key: str,
+        value,
+        sections,
+        *,
+        refresh_acl: Optional[Callable[[], Optional[bool]]] = None,
+        check: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
+    ):
+        """Set ``settings[key]`` and save; on a failed save put the old value back.
+
+        The config is saved from the live dict, so a change left behind after
+        an error would be written by the next unrelated save. Returns False
+        when not saved. If ``refresh_acl`` fails it returns _NOT_ACTIVE, else
+        True. ``settings`` may be a callable that finds the dict,
+        and ``check(settings)`` may return an error reply; both run under the
+        lock, so they see the dict that is saved, not one an import replaced.
+        """
+        # Held from the change to the rollback: another writer (the web API)
+        # saving in between would write a value this command then takes back,
+        # and a rollback could undo that writer's own change. The ACL is
+        # refreshed under the same hold, so its answer is about this value.
+        active = True
+        with _CONFIG_WRITE_LOCK:
+            if callable(settings):
+                settings = settings()
+            if settings is None:
+                return False
+            if check is not None:
+                error = check(settings)
+                if error:
+                    return error
+            repeater_security = (self.config.get("repeater") or {}).get("security")
+            if settings is repeater_security and isinstance(self.config_manager, ConfigManager):
+                # Login passwords commit from a private candidate: authentication
+                # never sees a value the file does not hold, and the manager
+                # stamps the credential epoch and keeps a pending radio save.
+                security = copy.deepcopy(settings)
+                security[key] = value
+                result = self.config_manager.update_and_save(
+                    {"repeater": {"security": security}}, live_update=False
+                )
+                saved = result.get("saved") is True
+            else:
+                had_previous = key in settings
+                previous = settings.get(key)
+                settings[key] = value
+                saved = False
+                try:
+                    # Named sections keep a pending radio configuration on disk.
+                    if sections and isinstance(self.config_manager, ConfigManager):
+                        result = self.config_manager.save_to_file(sections=sections)
+                    else:
+                        result = self.config_manager.save_to_file()
+                    saved = result[0] if isinstance(result, tuple) else bool(result)
+                finally:
+                    if not saved:
+                        if had_previous:
+                            settings[key] = previous
+                        else:
+                            settings.pop(key, None)
+            if saved and callable(refresh_acl):
+                active = refresh_acl() is not False
+        if not saved:
+            return False
+        # Outside the hold: a live update can wait on modem I/O, and other
+        # config writers must not queue behind it.
+        if sections:
+            self.config_manager.live_update_daemon(sections)
+        return True if active else _NOT_ACTIVE
+
+    @staticmethod
+    def _password_reply(saved, ok_reply: str) -> str:
+        if isinstance(saved, str):
+            return saved
+        if not saved:
+            return "Error: Failed to save config"
+        if saved is _NOT_ACTIVE:
+            return "Error: saved, but not active until restart"
+        return ok_reply
+
+    def _set_ro_password(self, value: str) -> str:
+        """``set ro.password [pw]``: the read-only password; blank clears it.
+
+        Stored as firmware stores it, in 15 bytes, so the value shown is the
+        one a companion can send.
+        """
+        _, sections = self._password_home()
+        value = _pw15(value).decode("utf-8", errors="ignore")
+
+        def check(settings):
+            password = _pw15(value)
+            if password and (
+                password_matches(password, _pw15(settings.get("admin_password")))
+                or password_matches(password, _pw15(settings.get("guest_password")))
+            ):
+                return "Error, must differ from admin and guest passwords"
+            return None
+
+        # A room's own ro_password has no live login to refresh.
+        saved = self._save_setting(
+            lambda: self._password_home(create=True)[0],
+            "ro_password",
+            value,
+            sections,
+            refresh_acl=(
+                getattr(self.config_manager, "refresh_repeater_security", None)
+                if sections
+                else None
+            ),
+            check=check,
+        )
+        return self._password_reply(saved, "OK")
+
     def _cmd_clear_stats(self) -> str:
-        """Clear statistics."""
-        # TODO: Implement stats clearing
-        return "Error: Not yet implemented"
+        """Restart the status counters and error flags (firmware CommonCLI)."""
+        callback = self.clear_stats_callback
+        if callback is None:
+            return "Error: stats unavailable"
+        try:
+            callback()
+        except Exception as e:
+            logger.error(f"Failed to clear stats: {e}")
+            return "Error: Failed to clear stats"
+        return "(OK - stats reset)"
 
     def _cmd_version(self) -> str:
         """Report the installed openHop repeater and core versions.
@@ -1078,48 +1441,36 @@ class MeshCLI:
 
     # ---- Airtime: firmware's `af` and `dutycycle`, this node's duty cycle ----
     #
-    # Firmware's airtime factor is the silence owed after each transmission:
-    # after t ms on the air a node stays quiet for t x af, so it transmits at most
-    # 1/(1+af) of the time. This node meters the same thing as milliseconds of
-    # transmission per minute (duty_cycle.max_airtime_per_minute). `af` and
-    # `dutycycle` read and write that one limit. They used to read and write
-    # repeater.airtime_factor, a figure nothing else looked at.
+    # openHop's reading of both (see _af_from_max_airtime and its neighbours at the
+    # top of this file). OpenCoreHop adds one thing: duty_cycle.enforcement_enabled.
+    # With the limit switched off nothing is metered, so `get` answers "no limit"
+    # (af 0, 100 %) instead of a figure nothing applies, and `set` switches the
+    # limit back on: a setting that nothing applies never answers OK.
 
-    def _duty_cycle_percent(self) -> float:
-        """Share of the time this node may transmit, in percent (100 = no limit)."""
+    def _airtime_factor(self) -> float:
         duty = self.config.get("duty_cycle")
-        duty = duty if isinstance(duty, dict) else {}
-        if not duty.get("enforcement_enabled", True):
-            return 100.0
-        try:
-            budget_ms = float(duty.get("max_airtime_per_minute", 3600))
-        except (TypeError, ValueError):
-            budget_ms = 3600.0
-        return min(100.0, max(0.0, budget_ms / 600.0))
+        if isinstance(duty, dict) and duty.get("enforcement_enabled", True) is False:
+            return 0.0
+        return _af_from_max_airtime(self.config)
 
-    def _set_duty_cycle_percent(self, percent: float) -> bool:
-        """Set the node's duty-cycle limit and apply it. Nothing changes if the save fails."""
-        duty = self.config.get("duty_cycle")
-        if not isinstance(duty, dict):
-            duty = {}
-            self.config["duty_cycle"] = duty
+    def _save_airtime_budget(self, af: float) -> bool:
+        """Save the TX budget ``af`` stands for, with the limit on. Nothing changes on failure."""
+        duty = self.config.setdefault("duty_cycle", {})
         absent = object()
-        before = {
-            key: duty.get(key, absent) for key in ("max_airtime_per_minute", "enforcement_enabled")
-        }
-        duty["max_airtime_per_minute"] = int(round(percent * 600.0))
-        duty["enforcement_enabled"] = True
+        enforcement = duty.get("enforcement_enabled", absent)
+        if enforcement is False:
+            duty["enforcement_enabled"] = True
         saved = False
         try:
-            saved = self._save_config_and_apply(["duty_cycle"])
-        except Exception as e:
-            logger.error(f"Failed to save the duty-cycle limit: {e}")
-        if not saved:
-            for key, value in before.items():
-                if value is absent:
-                    duty.pop(key, None)
-                else:
-                    duty[key] = value
+            saved = (
+                self._save_setting(
+                    duty, "max_airtime_per_minute", _max_airtime_from_af(af), ["duty_cycle"]
+                )
+                is True
+            )
+        finally:
+            if not saved and enforcement is False:
+                duty["enforcement_enabled"] = False
         return saved
 
     # ==================== Get Commands ====================
@@ -1130,12 +1481,33 @@ class MeshCLI:
         logger.debug(f"_cmd_get called with param: '{param}' (len={len(param)})")
 
         if param == "af":
-            # Rounded: the limit is kept in whole milliseconds per minute.
-            percent = max(self._duty_cycle_percent(), 0.1)
-            return f"> {self._decimal(round(100.0 / percent - 1.0, 4))}"
+            # OpenCoreHop: printed as firmware's ftoa prints its float ("> 1.0").
+            return f"> {self._decimal(_f32(self._airtime_factor()))}"
 
         elif param == "dutycycle":
-            return f"> {self._duty_cycle_percent():.1f}%"
+            return f"> {_duty_cycle_text(self._airtime_factor())}"
+
+        elif param == "advert.loc":
+            settings = self.repeater_config
+            if self.identity_type == "room_server":
+                settings = (self._get_room_config() or {}).get("settings", {})
+            policy = str(settings.get("advert_loc_policy") or "").lower()
+            if not policy:
+                _, _, source = resolve_advert_location(
+                    policy,
+                    settings.get("latitude", 0.0),
+                    settings.get("longitude", 0.0),
+                    self.gps_service,
+                    use_gps_when_unset=self.identity_type == "repeater",
+                )
+                policy = "share" if source == "gps" else "prefs"
+            if policy not in _ADVERT_LOC_POLICIES:
+                return "Error, invalid policy"
+            return f"> {policy}"
+
+        elif param == "ro.password":
+            settings, _ = self._password_home()
+            return f"> {(settings or {}).get('ro_password') or ''}"
 
         elif param == "name":
             return f"> {self._get_node_name()}"
@@ -1184,7 +1556,8 @@ class MeshCLI:
             return f"> {role}"
 
         elif param == "guest.password":
-            guest_pw = self._get_security_config().get("guest_password") or ""
+            settings, _ = self._password_home()
+            guest_pw = (settings or {}).get("guest_password") or ""
             return f"> {guest_pw}"
 
         elif param == "owner.info":
@@ -1291,26 +1664,61 @@ class MeshCLI:
         """
         key, separator, value = param.partition(" ")
         value = value.strip()
+        if key == "ro.password" and not value:
+            return self._set_ro_password("")  # firmware 1.19: no value clears it
         if not separator:
             # "set name": no value at all, a setting firmware does not know.
             return self._unknown_config(param)
 
         try:
             if key == "af":
-                af = self._number(value)
-                if af is None or af < 0 or af > 9:
+                af = _leading_float(value)
+                # OpenCoreHop: firmware's own bounds (CommonRadioPrefs.cpp, 1.19.0).
+                # openHop takes 0-99, every factor `set dutycycle` can produce.
+                if af is None or not math.isfinite(af) or af < 0 or af > 9:
                     return "ERROR: af must be 0-9"
-                if not self._set_duty_cycle_percent(100.0 / (af + 1.0)):
+                if not self._save_airtime_budget(af):
+                    return "Error: Failed to save config"
+                return "OK" + _radio_budget_note(self.config)
+
+            elif key == "dutycycle":
+                dc = _leading_float(value)
+                if dc is None or not math.isfinite(dc) or dc < 1 or dc > 100:
+                    return "ERROR: dutycycle must be 1-100"
+                af = _f32(_f32(100.0 / dc) - 1.0)
+                if not self._save_airtime_budget(af):
+                    return "Error: Failed to save config"
+                return f"OK - {_duty_cycle_text(af)}" + _radio_budget_note(self.config)
+
+            elif key == "advert.loc":
+                policy = next((p for p in _ADVERT_LOC_POLICIES if value.startswith(p)), None)
+                if policy is None:
+                    return "Error, invalid policy"
+                if self.identity_type == "room_server":
+                    room_config = self._get_room_config()
+                    if room_config is None:
+                        return "Error: Failed to save config"
+                    settings = room_config.setdefault("settings", {})
+                    sections = None
+                else:
+                    settings = self.repeater_config
+                    sections = ["repeater"]
+                # The config is saved from the live dict, so it changes
+                # first; a failed save puts it back, or the next advert
+                # could share a position the error said was not set.
+                had_previous = "advert_loc_policy" in settings
+                previous = settings.get("advert_loc_policy")
+                settings["advert_loc_policy"] = policy
+                if not self._save_config_and_apply(sections):
+                    if had_previous:
+                        settings["advert_loc_policy"] = previous
+                    else:
+                        settings.pop("advert_loc_policy", None)
                     return "Error: Failed to save config"
                 return "OK"
 
-            elif key == "dutycycle":
-                percent = self._number(value.rstrip("%"))
-                if percent is None or percent < 1 or percent > 100:
-                    return "ERROR: dutycycle must be 1-100"
-                if not self._set_duty_cycle_percent(percent):
-                    return "Error: Failed to save config"
-                return f"OK - {self._duty_cycle_percent():.1f}%"
+            elif key == "ro.password":
+                return self._set_ro_password(value)
 
             elif key == "name":
                 problem = self._name_problem(value)
@@ -1364,14 +1772,14 @@ class MeshCLI:
                 ):
                     return "Error, invalid radio params"
 
-                radio_config = self.config.setdefault("radio", {})
-                radio_config["frequency"] = int(round(freq_mhz * 1_000_000))
-                radio_config["bandwidth"] = int(round(bw_khz * 1_000))
-                radio_config["spreading_factor"] = sf
-                radio_config["coding_rate"] = cr
-                if not self._save_config_and_apply():
-                    return "Error: Failed to save config"
-                return "OK - reboot to apply"
+                return self._save_radio_fields(
+                    {
+                        "frequency": int(round(freq_mhz * 1_000_000)),
+                        "bandwidth": int(round(bw_khz * 1_000)),
+                        "spreading_factor": sf,
+                        "coding_rate": cr,
+                    }
+                )
 
             elif key == "freq":
                 if not local:
@@ -1382,10 +1790,7 @@ class MeshCLI:
                 if freq_mhz is None or not 150.0 <= freq_mhz <= 2500.0:
                     return "Error, invalid radio params"
                 # CLI input is MHz (firmware parity); the config stores Hz.
-                self.config.setdefault("radio", {})["frequency"] = int(round(freq_mhz * 1_000_000))
-                if not self._save_config_and_apply():
-                    return "Error: Failed to save config"
-                return "OK - reboot to apply"
+                return self._save_radio_fields({"frequency": int(round(freq_mhz * 1_000_000))})
 
             elif key == "tx":
                 # OpenCoreHop: a power the radio would refuse is not stored. The chip
@@ -1396,18 +1801,21 @@ class MeshCLI:
                 if refused:
                     logger.warning("set tx %s refused: %s", value[:8], refused)
                     return f"Error: {refused}"
-                self.config.setdefault("radio", {})["tx_power"] = int(value)
-                if not self._save_config_and_apply():
-                    return "Error: Failed to save config"
-                return "OK - reboot to apply"
+                return self._save_radio_fields({"tx_power": int(value)})
 
             elif key == "guest.password":
-                # LoginHelper authenticates from repeater.security.guest_password.
-                # An empty value clears it, as firmware.
-                self.repeater_config.setdefault("security", {})["guest_password"] = value
-                if not self._save_config_and_apply(["repeater"]):
-                    return "Error: Failed to save config"
-                return "OK"
+
+                def check(security):
+                    password = _pw15(value)
+                    if password and (
+                        password_matches(password, _pw15(security.get("admin_password")))
+                        or password_matches(password, _pw15(security.get("ro_password")))
+                    ):
+                        return "Error, must differ from admin and ro passwords"
+                    return None
+
+                saved = self._save_login_password("guest_password", value, check)
+                return self._password_reply(saved, "OK")
 
             elif key == "owner.info":
                 # "|" stands for a line break; an empty value clears the text.
@@ -1538,16 +1946,19 @@ class MeshCLI:
                 error = agc_reset_interval_error(radio, interval)
                 if error:
                     return f"Error: {error}"
-                try:
-                    effective = radio.set_agc_reset_interval(interval)
-                except ValueError:
-                    return "Error: radio did not apply setting"
-                if effective is None:
-                    return "Error: radio did not apply setting"
-                if not self.config_manager.persist_default_kiss_settings(
-                    {"agc_reset_interval_seconds": effective}
-                ):
-                    return "Error: applied to radio but failed to save config"
+                with _CONFIG_WRITE_LOCK:
+                    if self._has_pending_radio_configuration():
+                        return "Error: Apply or restore pending radio configuration first"
+                    try:
+                        effective = radio.set_agc_reset_interval(interval)
+                    except ValueError:
+                        return "Error: radio did not apply setting"
+                    if effective is None:
+                        return "Error: radio did not apply setting"
+                    if not self.config_manager.persist_default_kiss_settings(
+                        {"agc_reset_interval_seconds": effective}
+                    ):
+                        return "Error: applied to radio but failed to save config"
                 return f"OK - interval rounded to {effective}"
 
             elif key in self._FEM_KEYS:
@@ -1565,12 +1976,15 @@ class MeshCLI:
                 else:
                     return "Error: state must be on or off"
                 setter = radio.set_fem_rx_gain if state_key == "rx_gain" else radio.set_fem_tx_gain
-                if not setter(enabled):
-                    return f"Error: failed to apply LoRa FEM {label} gain"
-                if not self.config_manager.persist_default_kiss_settings(
-                    {f"fem_{state_key}": enabled}
-                ):
-                    return "Error: applied to radio but failed to save config"
+                with _CONFIG_WRITE_LOCK:
+                    if self._has_pending_radio_configuration():
+                        return "Error: Apply or restore pending radio configuration first"
+                    if not setter(enabled):
+                        return f"Error: failed to apply LoRa FEM {label} gain"
+                    if not self.config_manager.persist_default_kiss_settings(
+                        {f"fem_{state_key}": enabled}
+                    ):
+                        return "Error: applied to radio but failed to save config"
                 return f"OK - LoRa FEM {label} gain {'on' if enabled else 'off'}"
 
             elif key == "radio.rxgain":
@@ -1581,12 +1995,15 @@ class MeshCLI:
                 if radio is None:
                     return "Error: unsupported"
                 enabled = value == "on"
-                if radio.set_rx_boosted_gain(enabled) != enabled:
-                    return "Error: radio did not apply setting"
-                if not self.config_manager.persist_default_kiss_settings(
-                    {"rx_boosted_gain": enabled}
-                ):
-                    return "Error: applied to radio but failed to save config"
+                with _CONFIG_WRITE_LOCK:
+                    if self._has_pending_radio_configuration():
+                        return "Error: Apply or restore pending radio configuration first"
+                    if radio.set_rx_boosted_gain(enabled) != enabled:
+                        return "Error: radio did not apply setting"
+                    if not self.config_manager.persist_default_kiss_settings(
+                        {"rx_boosted_gain": enabled}
+                    ):
+                        return "Error: applied to radio but failed to save config"
                 return "OK"
 
             elif key in ("prv.key", "adc.multiplier"):

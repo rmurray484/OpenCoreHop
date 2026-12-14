@@ -138,16 +138,12 @@ if [ -z "$API_RESPONSE" ]; then
     fi
 fi
 
-# Parse JSON entries - one per line, extracting each field
-SETTINGS=$(echo "$API_RESPONSE" | grep -o '{[^{}]*"title"[^{}]*"coding_rate"[^{}]*}' | sed 's/.*"title":"\([^"]*\)".*/\1/' | while read title; do
-    entry=$(echo "$API_RESPONSE" | grep -o "{[^{}]*\"title\":\"$title\"[^{}]*\"coding_rate\"[^{}]*}")
-    desc=$(echo "$entry" | sed 's/.*"description":"\([^"]*\)".*/\1/')
-    freq=$(echo "$entry" | sed 's/.*"frequency":"\([^"]*\)".*/\1/')
-    sf=$(echo "$entry" | sed 's/.*"spreading_factor":"\([^"]*\)".*/\1/')
-    bw=$(echo "$entry" | sed 's/.*"bandwidth":"\([^"]*\)".*/\1/')
-    cr=$(echo "$entry" | sed 's/.*"coding_rate":"\([^"]*\)".*/\1/')
-    echo "$title|$desc|$freq|$sf|$bw|$cr"
-done)
+# Parse API and local JSON independently of whitespace and field order.
+SETTINGS=$(printf '%s\n' "$API_RESPONSE" | jq -r '
+    .config.suggested_radio_settings.entries[]
+    | [.title, .description, .frequency, .spreading_factor, .bandwidth, .coding_rate]
+    | join("|")
+')
 
 if [ -z "$SETTINGS" ]; then
     echo "Error: Could not parse radio settings from API response"
@@ -279,6 +275,8 @@ else
     irq_pin=$(echo "$hw_config" | jq -r '.irq_pin // empty')
     txen_pin=$(echo "$hw_config" | jq -r '.txen_pin // empty')
     rxen_pin=$(echo "$hw_config" | jq -r '.rxen_pin // empty')
+    en_pin=$(echo "$hw_config" | jq -r '.en_pin // empty')
+    en_pins=$(echo "$hw_config" | jq -r '.en_pins // empty | map(tostring) | join(", ")')
     txled_pin=$(echo "$hw_config" | jq -r '.txled_pin // empty')
     rxled_pin=$(echo "$hw_config" | jq -r '.rxled_pin // empty')
     tx_power=$(echo "$hw_config" | jq -r '.tx_power // empty')
@@ -318,6 +316,27 @@ else
     [ -n "$irq_pin" ] && sed "${SED_OPTS[@]}" "s/^  irq_pin:.*/  irq_pin: $irq_pin/" "$CONFIG_FILE"
     [ -n "$txen_pin" ] && sed "${SED_OPTS[@]}" "s/^  txen_pin:.*/  txen_pin: $txen_pin/" "$CONFIG_FILE"
     [ -n "$rxen_pin" ] && sed "${SED_OPTS[@]}" "s/^  rxen_pin:.*/  rxen_pin: $rxen_pin/" "$CONFIG_FILE"
+
+    if [ -n "$en_pins" ]; then
+        # en_pins wins over en_pin in the driver, so leave en_pin alone.
+        if sed -n '/^sx1262:/,/^[^[:space:]#]/p' "$CONFIG_FILE" | grep -q '^  en_pins:'; then
+            # Drop any block-style list entries before rewriting the key.
+            sed "${SED_OPTS[@]}" "/^  en_pins:/,/^[^[:space:]#]/{/^  *- /d;}" "$CONFIG_FILE"
+            sed "${SED_OPTS[@]}" "/^sx1262:/,/^[^[:space:]#]/s/^  en_pins:.*/  en_pins: [$en_pins]/" "$CONFIG_FILE"
+        else
+            sed "${SED_OPTS[@]}" "/^sx1262:/a\\
+  en_pins: [$en_pins]" "$CONFIG_FILE"
+        fi
+    elif [ -n "$en_pin" ]; then
+        # A stale en_pins list would override the preset's en_pin.
+        sed "${SED_OPTS[@]}" "/^  en_pins:/,/^[^[:space:]#]/{/^  en_pins:/d;/^  *- /d;}" "$CONFIG_FILE"
+        if sed -n '/^sx1262:/,/^[^[:space:]#]/p' "$CONFIG_FILE" | grep -q '^  en_pin:'; then
+            sed "${SED_OPTS[@]}" "/^sx1262:/,/^[^[:space:]#]/s/^  en_pin:.*/  en_pin: $en_pin/" "$CONFIG_FILE"
+        else
+            sed "${SED_OPTS[@]}" "/^sx1262:/a\\
+  en_pin: $en_pin" "$CONFIG_FILE"
+        fi
+    fi
 
     # Handle LED pins - add if missing, update if present
     if [ -n "$txled_pin" ]; then
@@ -426,6 +445,11 @@ if [ "$RADIO_TYPE" = "sx1262" ] && [ -n "$bus_id" ]; then
     echo "  IRQ Pin: $irq_pin"
     [ "$txen_pin" != "-1" ] && echo "  TX Enable Pin: $txen_pin"
     [ "$rxen_pin" != "-1" ] && echo "  RX Enable Pin: $rxen_pin"
+    if [ -n "$en_pins" ]; then
+        echo "  Enable Pins: $en_pins"
+    elif [ "$en_pin" != "-1" ]; then
+        echo "  Enable Pin: $en_pin"
+    fi
     [ "$txled_pin" != "-1" ] && echo "  TX LED Pin: $txled_pin"
     [ "$rxled_pin" != "-1" ] && echo "  RX LED Pin: $rxled_pin"
     echo "  TX Power: $tx_power dBm"

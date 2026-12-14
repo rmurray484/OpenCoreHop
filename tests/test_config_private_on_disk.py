@@ -6,7 +6,7 @@ import stat
 
 import yaml
 
-from repeater.config import config_for_disk, load_config, private_config_mode, save_config
+from repeater.config import config_for_disk, private_config_mode, save_config
 from repeater.config_manager import ConfigManager
 
 KEY = bytes(range(32))
@@ -16,14 +16,29 @@ def _mode(path):
     return stat.S_IMODE(os.stat(path).st_mode)
 
 
-def test_the_key_of_an_identity_file_is_not_written_back():
+def _key_file(tmp_path, key=KEY):
+    """An identity file as the loader reads it, holding ``key``."""
+    path = tmp_path / "identity.key"
+    path.write_bytes(base64.b64encode(key))
+    return str(path)
+
+
+def test_the_key_of_an_identity_file_is_not_written_back(tmp_path):
     config = {
-        "repeater": {"identity_file": "/x/identity.key", "identity_key": KEY, "mode": "forward"}
+        "repeater": {"identity_file": _key_file(tmp_path), "identity_key": KEY, "mode": "forward"}
     }
     written = config_for_disk(config)
     assert "identity_key" not in written["repeater"]
     assert written["repeater"]["mode"] == "forward"
     assert config["repeater"]["identity_key"] == KEY  # the running config keeps it
+
+
+def test_a_key_the_identity_file_does_not_hold_stays_in_the_config(tmp_path):
+    # openHop's rule, taken with the merge: config.yaml may be the only copy.
+    for identity_file in ("/x/no-such-file", _key_file(tmp_path, bytes(32))):
+        config = {"repeater": {"identity_file": identity_file, "identity_key": KEY}}
+        assert config_for_disk(config)["repeater"]["identity_key"] == KEY
+        assert config["repeater"]["identity_key"] == KEY
 
 
 def test_a_key_kept_in_the_config_stays_there():
@@ -53,7 +68,8 @@ def test_save_config_closes_the_file_and_its_backup(tmp_path):
 
 def test_save_config_creates_a_new_file_owner_only(tmp_path):
     path = tmp_path / "config.yaml"
-    assert save_config({"repeater": {"identity_file": "/x/k", "identity_key": KEY}}, str(path))
+    config = {"repeater": {"identity_file": _key_file(tmp_path), "identity_key": KEY}}
+    assert save_config(config, str(path))
     assert _mode(path) == 0o600
     assert "identity_key" not in yaml.safe_load(path.read_text())["repeater"]
 
@@ -64,19 +80,9 @@ def test_the_dashboard_save_does_the_same(tmp_path):
     os.chmod(path, 0o644)
     manager = ConfigManager.__new__(ConfigManager)
     manager.config_path = str(path)
-    config = {"repeater": {"identity_file": "/x/k", "identity_key": KEY}}
+    config = {"repeater": {"identity_file": _key_file(tmp_path), "identity_key": KEY}}
     assert manager._persist_config(config, normalize_modem=False)
     assert _mode(path) == 0o640
     assert "identity_key" not in yaml.safe_load(path.read_text())["repeater"]
-    assert config["repeater"]["identity_key"] == KEY
-
-
-def test_the_identity_file_wins_over_a_copy_left_in_the_config(tmp_path, monkeypatch):
-    key_file = tmp_path / "identity.key"
-    key_file.write_bytes(base64.b64encode(KEY))
-    path = tmp_path / "config.yaml"
-    path.write_text(
-        yaml.safe_dump({"repeater": {"identity_file": str(key_file), "identity_key": bytes(32)}})
-    )
-    monkeypatch.setenv("OPENHOP_REPEATER_CONFIG", str(path))
-    assert load_config(str(path))["repeater"]["identity_key"] == KEY
+    # _persist_config is handed a private candidate (save_to_file copies the running
+    # configuration first): the key stays in the node's memory.

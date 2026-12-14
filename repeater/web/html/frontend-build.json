@@ -62,7 +62,7 @@
     "assets/Terminal-6a4l818U.css": "f49aa16528a556147114989e1d255d7795b4196b83ffacfb0524e914533b08da",
     "assets/Terminal-FoqOsWGq.js": "7396e851d98f2c44fa5c8484a364cce12c307c0052c248ffb6566c2d1fb041f9",
     "assets/TxPowerNoticeModal-gJVUnIN1.js": "af11504931aaaa6d71581c0b7b64f17d829e1c1cc21e1d75dcb90aef7bf96a65",
-    "assets/api-DKleF-Zf.js": "0467af39a1285c204ba5ee28253745fa7cad09b53f93a73032fa2c417c55da0c",
+    "assets/api-BctJtNTZ.js": "7162f0a5022cb589fb0a7eb4e2ad3965a5d3fe482e12c6280d6dffa28cb68ce8",
     "assets/chartjs-adapter-date-fns.esm-D2rvYnzC.js": "c8ab74f5dd4b4e5e4b9283d5f982283daa6b84884ff89fb0f81b103a64aca0a7",
     "assets/check-CsAEQgeR.js": "615c9404e8651e05097e2ecb09c9046f4a43c352441394cf9c51328ca0011d0d",
     "assets/createLucideIcon-CIOoxqjy.js": "3a9a76c92270380ee47c2446bfb3d63553311a28afa2ee8ed9ec60a03194c77f",
@@ -136,12 +136,12 @@
     "assets/useScreenMessages-BBrH57Jo.js": "394c434d02060a316eae4163343ad6c99ee99cfdcc81586d5e78699d13ebc39a",
     "assets/vue-i18n.runtime-BV_iCJci.js": "e380019de220cabcc06d51b7a7be8587efc74666fcbb1b66003779a52e891aa3",
     "favicon.ico": "9f5d28377086cc6e7a5d51ca462f5aaa3dfc9ed95d2af2f57279b6f2da6be78f",
-    "importmap.json": "7c6951525bd45a710ba40086244ebf3cf814f0b0a87ac1a1018786d8b9915044",
-    "index.html": "5d2c830c5ed80848762c703de58c6967a5fa908baf996f43e7bc36d25347a754"
+    "importmap.json": "264e69089df7b0d1ddddd190723002b566b39fdcd1b187073c8f70a6cbf14f0f",
+    "index.html": "4eb4a8b9320af115175d7704344a5acae06841a74387b8a4b644ca655f111393"
   },
   "schema_version": 1,
   "source": {
-    "commit": "2c5f77fb80e0273d047113ecbc5053b118d5081a",
+    "commit": "85bc9c935c5bcc6569e57b48435538f4beb47282",
     "package_lock_sha256": "9f428e9f93c8d50def64cf0ccbd3ff53af33a0264dbbbaf929e3edf4266cc21d",
     "repository": "https://github.com/rmurray484/OpenCoreHop-UI"
   }

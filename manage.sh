@@ -96,11 +96,21 @@ determine_package_source() {
 
 build_package_requirement() {
     local package_source=$1
+    # The Linux base dependency already selects Core hardware, so no extra is
+    # needed for SDK-free use.
+    # OpenCoreHop: the MCP listener is off by default and so is the install of
+    # its SDK (mcp, uvicorn and what they pull in). OPENHOP_INSTALL_MCP=1 adds
+    # it; openHop installs it unless told OPENHOP_INSTALL_MCP=0.
+    local suffix=""
+
+    if [[ "${OPENHOP_INSTALL_MCP:-0}" == "1" ]]; then
+        suffix="[hardware,mcp]"
+    fi
 
     if [[ "$package_source" == git+* ]]; then
-        printf '%s\n' "${PACKAGE_DIST_NAME}[hardware] @ ${package_source}"
+        printf '%s\n' "${PACKAGE_DIST_NAME}${suffix} @ ${package_source}"
     else
-        printf '%s\n' "${package_source}[hardware]"
+        printf '%s\n' "${package_source}${suffix}"
     fi
 }
 
@@ -228,6 +238,15 @@ migrate_legacy_paths() {
     migrate_one_path "$LEGACY_PYMC_LOG_DIR" "$LOG_DIR" "log"
     migrate_one_path "$LEGACY_PYMC_DATA_DIR" "$DATA_DIR" "data"
     migrate_one_path "$LEGACY_PYMC_INSTALL_DIR" "$INSTALL_DIR" "install"
+}
+
+ensure_service_account() {
+    if ! getent group "$SERVICE_USER" >/dev/null 2>&1; then
+        groupadd --system "$SERVICE_USER" || return 1
+    fi
+    if ! id "$SERVICE_USER" &>/dev/null; then
+        useradd --system --gid "$SERVICE_USER" --home "$DATA_DIR" --shell /sbin/nologin "$SERVICE_USER" || return 1
+    fi
 }
 
 ensure_service_user_home() {
@@ -769,9 +788,7 @@ install_repeater() {
     echo ""
     
     echo ">>> Creating service user..."
-    if ! id "$SERVICE_USER" &>/dev/null; then
-        useradd --system --home "$DATA_DIR" --shell /sbin/nologin "$SERVICE_USER"
-    fi
+    ensure_service_account || return 1
     ensure_service_user_home
 
     disable_legacy_services
@@ -1349,6 +1366,7 @@ upgrade_repeater() {
 
     echo "[2/9] Ensuring required directories..."
     mkdir -p "$INSTALL_DIR" "$CONFIG_DIR" "$LOG_DIR" "$DATA_DIR"
+    ensure_service_account || return 1
     ensure_service_user_home
 
     echo "[3/9] Backing up configuration..."

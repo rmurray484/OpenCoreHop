@@ -1,4 +1,5 @@
 import base64
+import binascii
 import copy
 import inspect
 import logging
@@ -241,15 +242,60 @@ def get_node_info(config: Dict[str, Any]) -> Dict[str, Any]:
     # Handle getting the config from mqtt brokers, falling back to letsmesh if it doesn't exist
     mqtt_config = config.get("mqtt_brokers", config.get("letsmesh", {}))
 
+    # "XXX" is the MC2MQTT broker's "not set" region, which it auto-rejects.
+    # Never fall back to "test": that region is treated leniently, so an
+    # unconfigured node could publish packets the broker would otherwise drop.
+    iata_code = mqtt_config.get("iata_code")
+    iata_code = "" if iata_code is None else str(iata_code).strip()
+    if not iata_code:
+        iata_code = "XXX"
+
     return {
         "node_name": node_name,
         "radio_config": radio_config_str,
-        "iata_code": mqtt_config.get("iata_code", "TEST"),
+        "iata_code": iata_code,
         "status_interval": mqtt_config.get("status_interval", 60),
         "model": mqtt_config.get("model", "PyMC-Repeater"),
         "email": mqtt_config.get("email", ""),
         "owner": mqtt_config.get("owner", ""),
     }
+
+
+def clear_other_enable_pin(section: dict, updates: dict) -> None:
+    """Keep one enable-pin spelling after an explicit SX1262 update."""
+    if updates.get("en_pins"):
+        section.pop("en_pin", None)
+    elif "en_pin" in updates or "en_pins" in updates:
+        section.pop("en_pins", None)
+
+
+def normalize_radio_entry_enable_pins(radios: list) -> None:
+    for entry in radios:
+        hardware = entry.get("sx1262") if isinstance(entry, dict) else None
+        if isinstance(hardware, dict):
+            clear_other_enable_pin(hardware, hardware)
+
+
+def _warn_conflicting_enable_pins(section: str, hardware: Any) -> None:
+    if not isinstance(hardware, dict):
+        return
+    en_pin = hardware.get("en_pin")
+    en_pins = hardware.get("en_pins")
+    # Only a real disagreement is worth a warning: en_pin unset (-1) beside an
+    # en_pins list is the normal shape for boards that use the list.
+    if not en_pins or en_pin in (None, -1, "-1"):
+        return
+    try:
+        if int(en_pin) in [int(p) for p in en_pins]:
+            return
+    except (TypeError, ValueError):
+        pass
+    logger.warning(
+        "%s has both en_pin=%r and en_pins=%r; en_pins will be used.",
+        section,
+        hardware["en_pin"],
+        hardware["en_pins"],
+    )
 
 
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
@@ -276,6 +322,17 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             logger.info(f"Loaded config from {config_path}")
     except Exception as e:
         raise ConfigurationError(f"Failed to load configuration from {config_path}: {e}") from e
+
+    _warn_conflicting_enable_pins("sx1262", config.get("sx1262"))
+    radios = config.get("radios")
+    if isinstance(radios, list):
+        for index, entry in enumerate(radios):
+            if isinstance(entry, dict):
+                radio_id = entry.get("id") or entry.get("radio_id")
+                section = f"radios[{index}].sx1262"
+                if radio_id is not None:
+                    section += f" (radio {radio_id!r})"
+                _warn_conflicting_enable_pins(section, entry.get("sx1262"))
 
     storage_dir = resolve_storage_dir(config, config_path=config_path)
     if "storage" not in config or not isinstance(config.get("storage"), dict):
@@ -357,27 +414,21 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             "max_clients": 32,  # firmware MAX_CLIENTS
             "admin_password": None,
             "guest_password": None,
+            "ro_password": None,
             "allow_read_only": False,
             "jwt_secret": None,
             "jwt_expiry_minutes": 60,
             "remember_days": 30,
         }
 
-    # OpenCoreHop: with identity_file set, the file is the identity. A copy an
-    # older save left in config.yaml no longer takes precedence over it, and
-    # config_for_disk() keeps it from being written back.
-    identity_file = config["repeater"].get("identity_file")
-    if identity_file:
-        embedded = config["repeater"].get("identity_key")
-        config["repeater"]["identity_key"] = _load_or_create_identity_key(path=identity_file)
-        if embedded is not None and embedded != config["repeater"]["identity_key"]:
-            logger.warning(
-                "repeater.identity_key in the config differs from identity_file %s: "
-                "the file is used",
-                identity_file,
-            )
-    elif "identity_key" not in config["repeater"]:
-        config["repeater"]["identity_key"] = _load_or_create_identity_key()
+    # Only auto-generate identity_key if not provided under repeater section
+    if "identity_key" not in config["repeater"]:
+        # Check if identity_file is specified
+        identity_file = config["repeater"].get("identity_file")
+        if identity_file:
+            config["repeater"]["identity_key"] = _load_or_create_identity_key(path=identity_file)
+        else:
+            config["repeater"]["identity_key"] = _load_or_create_identity_key()
 
     env_log_level = os.getenv("OPENHOP_REPEATER_LOG_LEVEL", os.getenv("PYMC_REPEATER_LOG_LEVEL"))
     if env_log_level:
@@ -390,17 +441,79 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     return config
 
 
+def strip_file_backed_secrets(config_data: dict[str, Any]) -> dict[str, Any]:
+    """Remove file-backed secrets from a private candidate before it is written.
+
+    ``load_config()`` keeps the key it reads from ``repeater.identity_file`` in
+    memory as ``repeater.identity_key``. That key belongs in the file alone, so
+    a save must not copy it into ``config.yaml``. Callers pass a private
+    candidate; the running configuration is never modified here.
+    """
+    if not isinstance(config_data, dict):
+        return config_data
+
+    repeater = config_data.get("repeater")
+    if not isinstance(repeater, dict) or not repeater.get("identity_file"):
+        return config_data
+    if "identity_key" not in repeater:
+        return config_data
+
+    # Only drop the key when the file really holds it. If the file is missing,
+    # unreadable or holds a different key, config.yaml may be the only copy, and
+    # dropping it would make the next start generate a new identity.
+    if _identity_file_holds_key(repeater["identity_file"], repeater["identity_key"]):
+        repeater.pop("identity_key", None)
+    else:
+        logger.warning(
+            "Keeping identity_key in the config: %s does not hold the same key",
+            repeater["identity_file"],
+        )
+    return config_data
+
+
+def _identity_key_bytes(key: Any) -> list[bytes]:
+    """Return the byte forms an identity_key value may stand for."""
+    if isinstance(key, (bytes, bytearray)):
+        return [bytes(key)]
+    if not isinstance(key, str):
+        return []
+    text = key.strip()
+    forms: list[bytes] = []
+    try:
+        forms.append(bytes.fromhex(text))
+    except ValueError:
+        pass
+    try:
+        forms.append(base64.b64decode(text, validate=True))
+    except (ValueError, binascii.Error):
+        pass
+    return [form for form in forms if form]
+
+
+def _identity_file_holds_key(path: Any, key: Any) -> bool:
+    """True when ``path`` holds the same identity key as ``key``."""
+    # Read the file exactly as _load_or_create_identity_key does (no ~ expansion,
+    # lenient base64), so "holds the key" means "the loader would get this key".
+    try:
+        stored = base64.b64decode(Path(path).read_bytes())
+    except (OSError, TypeError, ValueError, binascii.Error):
+        return False
+    return bool(stored) and stored in _identity_key_bytes(key)
+
+
 def config_for_disk(config: Dict[str, Any]) -> Dict[str, Any]:
     """The config as it is written to config.yaml.
 
-    OpenCoreHop: with ``repeater.identity_file`` set, the private key lives in
-    that file only. ``load_config`` keeps it in memory as ``identity_key``;
-    writing that back would put the key in config.yaml. The input is not changed.
+    OpenCoreHop: ``strip_file_backed_secrets`` applied to a copy. ``save_config``
+    is also handed the running configuration (not a private candidate), and the
+    key read from ``repeater.identity_file`` must stay in memory. The input is
+    not changed.
     """
     repeater = config.get("repeater") if isinstance(config, dict) else None
     if isinstance(repeater, dict) and repeater.get("identity_file") and "identity_key" in repeater:
         config = dict(config)
-        config["repeater"] = {k: v for k, v in repeater.items() if k != "identity_key"}
+        config["repeater"] = dict(repeater)
+        return strip_file_backed_secrets(config)
     return config
 
 
@@ -458,7 +571,6 @@ def save_config(config_data: Dict[str, Any], config_path: Optional[str] = None) 
                 allow_unicode=True,
                 width=1000000,
             )
-
         logger.info(f"Saved configuration to {config_path}")
         return True
 

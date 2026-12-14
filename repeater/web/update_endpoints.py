@@ -6,6 +6,7 @@ SSE progress streaming, and release-channel switching.
 
 Endpoints (mounted at /api/update/):
     GET  /api/update/status        – current + latest version, channel, update state
+    GET  /api/update/release_notes – offline notes bundled with the installed release
     POST /api/update/check         – force a fresh GitHub version check
     POST /api/update/install       – start the upgrade in a background thread
     GET  /api/update/progress      – SSE stream of live install log lines
@@ -34,6 +35,7 @@ from urllib.parse import urlparse
 
 import cherrypy
 
+from repeater.release_notes import release_notes_response
 from repeater.service_utils import get_container_restart_message, is_buildroot, is_container
 
 logger = logging.getLogger("HTTPServer")
@@ -942,6 +944,16 @@ def _native_upgrade_environment() -> dict:
     }
 
 
+def _mcp_sdk_installed() -> bool:
+    """Whether the optional MCP SDK is installed beside this service (never imports it)."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec("mcp") is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _ensure_plugin_manager_service() -> bool:
     """Root-only fallback; the sudo wrapper provisions normal native OTA."""
     if os.geteuid() != 0 or is_buildroot() or is_container():
@@ -1096,7 +1108,10 @@ def _do_install() -> None:
         # Remove stale source trees that could shadow the venv package
         _cleanup_stale_source_trees()
 
-        install_spec = f"openhop_repeater[hardware] @ git+https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git@{channel}"
+        # OpenCoreHop: the MCP SDK is upgraded where it is already installed, and
+        # not brought to a node that never asked for it.
+        extras = "hardware,mcp" if _mcp_sdk_installed() else "hardware"
+        install_spec = f"openhop_repeater[{extras}] @ git+https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}.git@{channel}"
         _state.append_line("[pyMC updater] Running as root – venv pip install")
         _state.append_line(f"[pyMC updater] Target: {install_spec}")
         cmd = [
@@ -1205,6 +1220,19 @@ class UpdateAPIEndpoints:
     def _err(msg: str, status: int = 400) -> dict:
         cherrypy.response.status = status
         return {"success": False, "error": str(msg)}
+
+    # ------------------------------------------------------------------ #
+    # GET /api/update/release_notes                                        #
+    # ------------------------------------------------------------------ #
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def release_notes(self, **kwargs):
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        if cherrypy.request.method != "GET":
+            cherrypy.response.headers["Allow"] = "GET, OPTIONS"
+            raise cherrypy.HTTPError(405)
+        return self._ok(release_notes_response())
 
     # ------------------------------------------------------------------ #
     # GET /api/update/status                                               #

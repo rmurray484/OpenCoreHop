@@ -17,6 +17,8 @@ from typing import Any, Callable, Optional
 
 from openhop_core.companion import CompanionBridge
 from openhop_core.companion.constants import (
+    ADV_TYPE_REPEATER,
+    ADV_TYPE_SENSOR,
     TELEM_MODE_ALLOW_ALL,
     TELEM_MODE_ALLOW_FLAGS,
     TXT_TYPE_CLI_COMMAND,
@@ -111,7 +113,9 @@ class _Requester:
 class _CompanionRequestHandler(ProtocolRequestHandler):
     """A companion answers a telemetry request and nothing else (firmware onContactRequest)."""
 
-    async def _handle_request(self, client, timestamp: int, req_type: int, req_data: bytes):
+    async def _handle_request(
+        self, client, timestamp: int, req_type: int, req_data: bytes, packet=None
+    ):
         handler = self.request_handlers.get(req_type)
         payload = handler(client, timestamp, req_data) if handler else None
         if payload is None:
@@ -399,6 +403,10 @@ class RepeaterCompanionBridge(CompanionBridge):
         # "password now: <new>". Core does not report the CLI commands sent.
         if getattr(event, "txt_type", 0) in (TXT_TYPE_CLI_DATA, TXT_TYPE_CLI_COMMAND):
             return
+        if isinstance(event, MessageEvent) and self._is_admin_only_peer(
+            getattr(event, "sender_key", b"")
+        ):
+            return
         msg = {
             "sender_key": getattr(event, "sender_key", b""),
             "txt_type": getattr(event, "txt_type", 0),
@@ -418,6 +426,8 @@ class RepeaterCompanionBridge(CompanionBridge):
 
     def _record_sent(self, event) -> None:
         """Record a SentMessageEvent, whose sender is this companion."""
+        if event.channel_idx is None and self._is_admin_only_peer(event.recipient_key):
+            return
         msg = {
             "sender_key": self.get_public_key(),
             "recipient_key": event.recipient_key or b"",
@@ -442,6 +452,21 @@ class RepeaterCompanionBridge(CompanionBridge):
             self._queue_history({"_ack": int(crc), "_trip_ms": int(trip_ms or 0)})
         except (TypeError, ValueError):
             logger.debug("Companion %s: unreadable ACK %r", self._companion_hash, crc)
+
+    def _is_admin_only_peer(self, public_key) -> bool:
+        """True for a repeater or sensor contact: every direct text with one is CLI.
+
+        MeshCore's repeater and sensor still run a TXT_TYPE_PLAIN message as a
+        CLI command (legacy CLI), so "password <new>" or "set ro.password <new>"
+        can arrive as plain text, and neither node holds a conversation.
+        """
+        if not public_key:
+            return False
+        try:
+            contact = self.contacts.get_by_key(bytes(public_key))
+        except Exception:
+            return False
+        return getattr(contact, "adv_type", None) in (ADV_TYPE_REPEATER, ADV_TYPE_SENSOR)
 
     def _queue_history(self, msg: dict) -> None:
         """Queue a row for the history writer.
