@@ -1,0 +1,1 @@
+import{_ as e,f as t,k as n,y as r}from"./vue-i18n.runtime-kL2x9x8h.js";import{t as i}from"./PacketTable-ZYNY7H1v.js";var a={class:`ui-page`},o=r({name:`PacketArchiveView`,__name:`PacketArchive`,setup(r){return(r,o)=>(n(),t(`div`,a,[e(i,{mode:`archive`,"default-hours":24})]))}});export{o as default};
