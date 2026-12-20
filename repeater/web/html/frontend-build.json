@@ -43,7 +43,7 @@
     "assets/ReleaseNotesModal-BfYRA-M7.js": "f2087ed49dcb71fd94e96f8ae18fc7bf2d2605d0122917b32b51bf5ddf1930ab",
     "assets/ReleaseNotesModal-CkUGAiMZ.css": "d4ae424ecd2426ac566f37c277d1720cde61090b7eecded8ff608542f6d55341",
     "assets/RfHealthCorrelation-BBQh8EkT.css": "33655750fc554ea5ab461e4dba072cf2d7bc1101df67ac5fe8f6fd0dbc7cb6b1",
-    "assets/RfHealthCorrelation-BmUvgdEk.js": "4c3587bcc5278410d027ee4f3a31555e9a28e0b4743c23f240e4e1ae20f5ec33",
+    "assets/RfHealthCorrelation-BSVG45tk.js": "9ef7607e70aa897aae8c1bcdb93054f4ea962833d00830046fb398490fac7b7c",
     "assets/RoomServers-B90MZHrN.css": "5292360aaea9a4fc1c386e38430ac50bcade3be06eeeb5e254d2d61f2e0b58ad",
     "assets/RoomServers-XxkWcxfq.js": "fd9c5087294611f45c8d85ef5859b7189c8a336606ca512c0efa970c3cd64d60",
     "assets/Sensors-Bguon03Y.css": "075454b46f7cee024fd88c9bd386d44ab3eb3a5e71f3314ad66249073577f104",
@@ -62,7 +62,7 @@
     "assets/Terminal-6a4l818U.css": "f49aa16528a556147114989e1d255d7795b4196b83ffacfb0524e914533b08da",
     "assets/Terminal-FoqOsWGq.js": "7396e851d98f2c44fa5c8484a364cce12c307c0052c248ffb6566c2d1fb041f9",
     "assets/TxPowerNoticeModal-gJVUnIN1.js": "af11504931aaaa6d71581c0b7b64f17d829e1c1cc21e1d75dcb90aef7bf96a65",
-    "assets/api-BOfBfmjx.js": "807c975a62c8b293e9bfb42d581ff5ec7367cf3e466570f9a331aac06d226618",
+    "assets/api-cvJeS9mh.js": "e125c0d1851c7e6b9cae45fd07cdc648431b93c929ad61460990f9581d78f6fa",
     "assets/chartjs-adapter-date-fns.esm-D2rvYnzC.js": "c8ab74f5dd4b4e5e4b9283d5f982283daa6b84884ff89fb0f81b103a64aca0a7",
     "assets/check-CsAEQgeR.js": "615c9404e8651e05097e2ecb09c9046f4a43c352441394cf9c51328ca0011d0d",
     "assets/createLucideIcon-CIOoxqjy.js": "3a9a76c92270380ee47c2446bfb3d63553311a28afa2ee8ed9ec60a03194c77f",
@@ -136,12 +136,12 @@
     "assets/useScreenMessages-BBrH57Jo.js": "394c434d02060a316eae4163343ad6c99ee99cfdcc81586d5e78699d13ebc39a",
     "assets/vue-i18n.runtime-BV_iCJci.js": "e380019de220cabcc06d51b7a7be8587efc74666fcbb1b66003779a52e891aa3",
     "favicon.ico": "9f5d28377086cc6e7a5d51ca462f5aaa3dfc9ed95d2af2f57279b6f2da6be78f",
-    "importmap.json": "459beaa64752bd373bbe9a5db0beab56ddf3c3fa88834f7935092f63e646a4e3",
-    "index.html": "06dda2d20b320a6b771c16478f63a15d31ac0c9c38b9ced10c03bad2a7136628"
+    "importmap.json": "d197dbcac2e8ab03ae52373ae25f66c085592b775f3222c2f0333219a523dd10",
+    "index.html": "bcd48277bb60e3f4e210759ea56f2d66c85838d09abd76ff498bbff5bd384b29"
   },
   "schema_version": 1,
   "source": {
-    "commit": "65a75ad8b8b0bd64c0f1587ba914c81b69389057",
+    "commit": "569ebec62544a60700ea1ab833c1b356d9d7f053",
     "package_lock_sha256": "9f428e9f93c8d50def64cf0ccbd3ff53af33a0264dbbbaf929e3edf4266cc21d",
     "repository": "https://github.com/rmurray484/OpenCoreHop-UI"
   }
