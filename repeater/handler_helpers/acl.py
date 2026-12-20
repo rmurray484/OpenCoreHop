@@ -183,11 +183,12 @@ WELL_KNOWN_ADMIN_PASSWORDS = frozenset({"admin123", "room_admin_password", "soci
 
 
 def _wire_password(value: Optional[str]) -> str:
-    """The read-only password as a client can send it.
+    """A configured password as a client can send it by radio.
 
-    Firmware keeps ``ro_password`` in ``char[16]`` and companions send at most
-    15 bytes, so a longer configured value only ever matches its first 15
-    bytes. Cut at a codepoint boundary.
+    Firmware keeps each of its passwords in ``char[16]`` and a client sends at
+    most 15 bytes (``BaseChatMesh::sendLogin``), so a longer configured value
+    only ever matches its first 15 bytes. Cut at a codepoint boundary, as the
+    received bytes are decoded.
     """
     return str(value or "").encode("utf-8")[:15].decode("utf-8", errors="ignore")
 
@@ -961,7 +962,13 @@ class ACL:
         logger.debug(
             f"Admin pwd len={len(admin_pwd) if admin_pwd else 0}, Guest pwd len={len(guest_pwd) if guest_pwd else 0}"
         )
-        if password_matches(password, admin_pwd) and admin_pwd in WELL_KNOWN_ADMIN_PASSWORDS:
+        # OpenCoreHop: by radio a password is its first 15 bytes, on both sides
+        # (see _wire_password). The whole configured value was compared, so a
+        # longer admin or guest password could never log in, whatever the user
+        # typed. The web console still asks for the password in full.
+        admin_wire = _wire_password(admin_pwd)
+        guest_wire = _wire_password(guest_pwd)
+        if password_matches(password, admin_wire) and admin_pwd in WELL_KNOWN_ADMIN_PASSWORDS:
             # OpenCoreHop: the password everyone can read in config.yaml.example is not a
             # password. Until the operator sets their own, nobody administers this node by radio.
             logger.warning(
@@ -971,14 +978,14 @@ class ACL:
             )
             self._refusal = REFUSED_DEFAULT_PASSWORD
             return False, 0
-        if password_matches(password, admin_pwd):
+        if password_matches(password, admin_wire):
             permissions = PERM_ACL_ADMIN
             logger.info(f"Admin password validated for '{target_identity_name or 'unknown'}'")
         elif not is_room_server and password_matches(password, self.ro_password):
             # MeshCore 1.19 repeater: admin, then read-only, then guest.
             permissions = PERM_ACL_READ_ONLY
             logger.info(f"Read-only password validated for '{target_identity_name or 'unknown'}'")
-        elif password_matches(password, guest_pwd):
+        elif password_matches(password, guest_wire):
             # Firmware splits the guest password by server type. simple_repeater
             # grants GUEST (may fetch base telemetry, may not change settings);
             # simple_room_server grants READ_WRITE (may post and read messages).
