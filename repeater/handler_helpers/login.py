@@ -17,6 +17,23 @@ from .login_guard import GuardSettings, LoginGuard, current_packet, heard_from_p
 logger = logging.getLogger("LoginHelper")
 
 
+def _warn_of_long_passwords(name: str, **passwords) -> None:
+    """Say once, at registration, that a kept password is longer than the radio carries.
+
+    A new or changed password must fit in 15 bytes (repeater.passwords). One
+    already in the configuration is kept: by radio it is its first 15 bytes,
+    as on a firmware device, and its owner should know. The value is never logged.
+    """
+    for which, value in passwords.items():
+        if isinstance(value, str) and len(value.encode("utf-8", errors="ignore")) > 15:
+            logger.warning(
+                "The %s password of '%s' is longer than 15 bytes: by radio only its first "
+                "15 bytes count, as on a MeshCore device. Set a password of 15 bytes or fewer.",
+                which,
+                name,
+            )
+
+
 class LoginHelper:
     def __init__(
         self,
@@ -84,6 +101,7 @@ class LoginHelper:
             # Empty strings ('') are treated as "not set" by using 'or None'
             admin_password = settings.get("admin_password") or None
             guest_password = settings.get("guest_password") or None
+            _warn_of_long_passwords(name, admin=admin_password, guest=guest_password)
 
             # Validate room servers have passwords configured
             if not admin_password and not guest_password:
@@ -126,6 +144,7 @@ class LoginHelper:
             security = config.get("repeater", {}).get("security", {})
             admin_password = security.get("admin_password") or None
             guest_password = security.get("guest_password") or None
+            _warn_of_long_passwords(name, admin=admin_password, guest=guest_password)
             final_security = {
                 # Firmware MAX_CLIENTS. Admins survive restarts, and only another
                 # admin grant evicts one, so a small table fills up with them.

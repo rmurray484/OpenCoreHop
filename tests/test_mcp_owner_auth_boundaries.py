@@ -30,7 +30,7 @@ from repeater.web.auth_endpoints import AuthEndpoints, _LoginThrottle
 
 SECRET = "synthetic-jwt-secret-with-32-bytes!!"
 RESOURCE = "http://192.168.1.10:8001/mcp"
-OLD, NEW = "synthetic-old-password", "synthetic-new-password"
+OLD, NEW = "synth-old-pass", "synth-new-pass"
 
 
 def _config(password=OLD):
@@ -213,7 +213,7 @@ def test_password_change_invalidates_issued_jwts_and_blocks_their_refresh(env):
     assert env.handler.verify_jwt(token) is None
     out, status = env.call("refresh", {"client_id": "client-a"}, Authorization="Bearer " + token)
     assert status == 401 and "token" not in out
-    out, status = env.change(NEW, "another-password", token)
+    out, status = env.change(NEW, "another-pass", token)
     assert status == 401 and env.config["repeater"]["security"]["admin_password"] == NEW
 
     # Changing back to the original password does not revive the original session.
@@ -514,11 +514,11 @@ def test_setup_wizard_password_write_rotates_the_epoch(api_call, monkeypatch):
             "node_name": "provisioned-node",
             "hardware_key": "kiss",
             "radio_preset": {"frequency": 869.618, "bandwidth": 62.5},
-            "admin_password": "wizard-set-password",
+            "admin_password": "wizard-set-pw",
         },
     )
     result = api_call.api.setup_wizard()
     assert result["success"] is True and response.status == 200
     security = env.saved()["repeater"]["security"]
-    assert security["admin_password"] == "wizard-set-password"
+    assert security["admin_password"] == "wizard-set-pw"
     assert type(security[CREDENTIAL_EPOCH_KEY]) is str and len(security[CREDENTIAL_EPOCH_KEY]) == 64

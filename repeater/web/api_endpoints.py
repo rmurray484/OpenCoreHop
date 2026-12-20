@@ -47,7 +47,7 @@ from repeater.modem_config import (
     normalize_modem_config,
     redact_modem_tokens_in_place,
 )
-from repeater.passwords import password_matches
+from repeater.passwords import password_matches, validate_password
 from repeater.policy_engine import PolicyEngine
 from repeater.radio_pending import (
     RADIO_CONFIG_KEYS,
@@ -75,6 +75,12 @@ from .news_endpoints import NewsAPIEndpoints
 from .os_update_endpoints import OsUpdateAPIEndpoints
 
 logger = logging.getLogger("HTTPServer")
+
+# openHop's own wording (their pull request 659), so the console says it the same way.
+TOO_LONG_FOR_A_ROOM = (
+    "Room password must fit within 15 UTF-8 bytes and contain no NUL; "
+    "previous settings remain active"
+)
 REDACTED_CONFIG_VALUE = "*** REDACTED ***"
 
 # OpenCoreHop: a setting kept under one of these names is a secret wherever it
@@ -1776,6 +1782,13 @@ class APIEndpoints:
             admin_password = data.get("admin_password", "").strip()
             if not admin_password or len(admin_password) < 8:
                 return {"success": False, "error": "Admin password must be at least 8 characters"}
+            try:
+                validate_password(admin_password)
+            except ValueError:
+                return {
+                    "success": False,
+                    "error": "Admin password must fit within 15 UTF-8 bytes and contain no NUL; previous settings remain active",
+                }
 
             import json
 
@@ -7072,6 +7085,11 @@ class APIEndpoints:
             if identity_type == "room_server":
                 admin_pw = settings.get("admin_password")
                 guest_pw = settings.get("guest_password")
+                try:
+                    validate_password(admin_pw)
+                    validate_password(guest_pw)
+                except ValueError:
+                    return self._error(TOO_LONG_FOR_A_ROOM)
                 if admin_pw and password_matches(admin_pw, guest_pw):
                     return self._error("admin_password and guest_password must be different")
                 interval_error = _validate_room_server_advert_intervals(settings)
@@ -7565,6 +7583,15 @@ class APIEndpoints:
                 # Validate passwords are different if both are now set
                 admin_pw = identity["settings"].get("admin_password")
                 guest_pw = identity["settings"].get("guest_password")
+                # A password already there is kept as it is, even a long one (by
+                # radio it is its first 15 bytes); a new or changed one must fit.
+                before = snapshot.get("settings") or {}
+                try:
+                    for key, value in (("admin_password", admin_pw), ("guest_password", guest_pw)):
+                        if value != before.get(key):
+                            validate_password(value)
+                except ValueError:
+                    return refuse(TOO_LONG_FOR_A_ROOM)
                 if admin_pw and password_matches(admin_pw, guest_pw):
                     return refuse("admin_password and guest_password must be different")
 

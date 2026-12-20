@@ -14,7 +14,7 @@ from repeater.authentication import (
     get_local_authentication,
 )
 from repeater.config_manager import ConfigManager, _CONFIG_WRITE_LOCK
-from repeater.passwords import password_matches
+from repeater.passwords import password_matches, validate_password
 
 from .auth.middleware import require_auth
 
@@ -482,6 +482,18 @@ class AuthEndpoints:
                 cherrypy.response.status = 400
                 return json.dumps(
                     {"success": False, "error": "New password must be at least 8 characters long"}
+                ).encode("utf-8")
+            try:
+                # The admin password also opens the node by radio, where MeshCore
+                # carries 15 bytes: a longer one would only be as strong as those.
+                validate_password(new_password)
+            except ValueError:
+                cherrypy.response.status = 400
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": "Password must fit within 15 UTF-8 bytes and contain no NUL; previous settings remain active",
+                    }
                 ).encode("utf-8")
 
             # Verify current password against one committed credential state.

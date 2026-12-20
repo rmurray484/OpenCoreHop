@@ -17,8 +17,8 @@ from repeater.handler_helpers.mesh_cli import MeshCLI
 from repeater.web.auth.jwt_handler import JWTHandler
 from repeater.web.auth_endpoints import AuthEndpoints
 
-OLD = "synthetic-old-password"
-NEW = "synthetic-new-password"
+OLD = "synth-old-pass"
+NEW = "synth-new-pass"
 SECRET = "synthetic-signing-key-at-least-32-bytes"
 
 
