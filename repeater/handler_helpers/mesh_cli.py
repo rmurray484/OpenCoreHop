@@ -13,7 +13,7 @@ import openhop_core
 from repeater import __version__ as repeater_version
 from repeater.config import AGC_RESET_INTERVAL_MAX_SEC, agc_reset_interval_error
 from repeater.config_manager import _CONFIG_WRITE_LOCK, ConfigManager
-from repeater.passwords import password_matches
+from repeater.passwords import password_matches, validate_password
 from repeater.radio_pending import pending_radio_configuration
 from repeater.utils_packet import resolve_advert_location
 
@@ -1173,7 +1173,25 @@ class MeshCLI:
             return self.repeater_config.setdefault("security", {}), ["repeater"]
         return self._get_security_config(), ["repeater"]
 
+    # OpenCoreHop: openHop's rule (their pull request 659) and their sentence. Firmware
+    # would keep the first 15 bytes without a word; a refusal tells the admin, and never
+    # stores a character cut in half.
+    REFUSED_TOO_LONG = (
+        "Error: password must fit within 15 UTF-8 bytes and contain no NUL; "
+        "previous settings remain active"
+    )
+
+    def _validate_login_password(self, value, key):
+        try:
+            validate_password(value, key)
+        except ValueError:
+            return self.REFUSED_TOO_LONG
+        return None
+
     def _save_login_password(self, key, value, check):
+        error = self._validate_login_password(value, key)
+        if error:
+            return error
         if self.identity_type == "room_server":
 
             def refresh():
@@ -1292,11 +1310,12 @@ class MeshCLI:
     def _set_ro_password(self, value: str) -> str:
         """``set ro.password [pw]``: the read-only password; blank clears it.
 
-        Stored as firmware stores it, in 15 bytes, so the value shown is the
-        one a companion can send.
+        A new value must fit the firmware's 15-byte wire limit.
         """
+        error = self._validate_login_password(value, "ro_password")
+        if error:
+            return error
         _, sections = self._password_home()
-        value = _pw15(value).decode("utf-8", errors="ignore")
 
         def check(settings):
             password = _pw15(value)

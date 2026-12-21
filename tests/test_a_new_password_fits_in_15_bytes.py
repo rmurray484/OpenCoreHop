@@ -162,3 +162,46 @@ def test_a_long_room_password_already_there_does_not_block_other_changes(api_env
 
     assert result.get("error") != ROOM_ERROR
     assert api.config["identities"]["room_servers"][0]["settings"]["admin_password"] == kept
+
+
+# --- the node's command line, by radio or from the console's terminal ------------------
+# openHop's rule and sentence (their pull request 659): a new password of more than 15
+# bytes is refused there too, and what was set before stays. The node used to keep the
+# whole value, which is how a password longer than the radio carries could end up stored.
+
+REFUSED = (
+    "Error: password must fit within 15 UTF-8 bytes and contain no NUL; "
+    "previous settings remain active"
+)
+
+
+def _command_line():
+    from tests.test_handler_helpers_mesh_cli import _base_config, _cfg_mgr
+
+    from repeater.handler_helpers.mesh_cli import MeshCLI
+
+    cfg = _base_config()
+    return MeshCLI("/tmp/cfg.yaml", cfg, _cfg_mgr(save_ok=True)), cfg
+
+
+def test_the_password_command_refuses_16_bytes_and_takes_15():
+    cli, cfg = _command_line()
+    assert cli._cmd_password("password " + FIFTEEN) == "password now: " + FIFTEEN
+    assert cli._cmd_password("password " + SIXTEEN) == REFUSED
+    assert cfg["repeater"]["security"]["admin_password"] == FIFTEEN
+
+
+def test_set_guest_password_refuses_16_bytes_and_keeps_the_one_before():
+    cli, cfg = _command_line()
+    assert cli._cmd_set("guest.password " + FIFTEEN) == "OK"
+    assert cli._cmd_set("guest.password " + SIXTEEN) == REFUSED
+    assert cli._cmd_set("guest.password " + "é" * 8) == REFUSED  # 8 letters, 16 bytes
+    assert cli._cmd_get("guest.password") == "> " + FIFTEEN
+    assert cfg["repeater"]["security"]["guest_password"] == FIFTEEN
+
+
+def test_set_ro_password_refuses_16_bytes():
+    cli, cfg = _command_line()
+    assert cli._cmd_set("ro.password " + SIXTEEN) == REFUSED
+    assert not cfg["repeater"]["security"].get("ro_password")
+    assert cli._cmd_set("ro.password") == "OK"  # blank still clears it

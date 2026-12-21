@@ -60,9 +60,9 @@
     "assets/SystemStats-Ca6oLQ0u.js": "dd5deaeb07e6b73c4336da4c2b51f784ec54335d14d19a841f3e966e9c60007f",
     "assets/SystemStats-kWVtNslN.css": "8bd8203d8620b66c5d6a63cc7dcfb6108dee225ac9a68420dbb2a578d30543f2",
     "assets/Terminal-6a4l818U.css": "f49aa16528a556147114989e1d255d7795b4196b83ffacfb0524e914533b08da",
-    "assets/Terminal-FoqOsWGq.js": "7396e851d98f2c44fa5c8484a364cce12c307c0052c248ffb6566c2d1fb041f9",
+    "assets/Terminal-DfBOB2lO.js": "01529d6d8a2fa07ebb4cbbc54c2c9039990d4c4c4f0af85fd2c7ba19e3e15e3e",
     "assets/TxPowerNoticeModal-gJVUnIN1.js": "af11504931aaaa6d71581c0b7b64f17d829e1c1cc21e1d75dcb90aef7bf96a65",
-    "assets/api-FXWHkmt9.js": "ca30d372abe314ceff3be34961439845a10a5aa9a20ec6374428fa03512f1cc1",
+    "assets/api-BxEZqFXi.js": "ff2c0e1164192f1039f0fed8713ad80e384a6ae78c238acc378fc6d90ca05fb4",
     "assets/chartjs-adapter-date-fns.esm-D2rvYnzC.js": "c8ab74f5dd4b4e5e4b9283d5f982283daa6b84884ff89fb0f81b103a64aca0a7",
     "assets/check-CsAEQgeR.js": "615c9404e8651e05097e2ecb09c9046f4a43c352441394cf9c51328ca0011d0d",
     "assets/createLucideIcon-CIOoxqjy.js": "3a9a76c92270380ee47c2446bfb3d63553311a28afa2ee8ed9ec60a03194c77f",
@@ -136,12 +136,12 @@
     "assets/useScreenMessages-BBrH57Jo.js": "394c434d02060a316eae4163343ad6c99ee99cfdcc81586d5e78699d13ebc39a",
     "assets/vue-i18n.runtime-BV_iCJci.js": "e380019de220cabcc06d51b7a7be8587efc74666fcbb1b66003779a52e891aa3",
     "favicon.ico": "9f5d28377086cc6e7a5d51ca462f5aaa3dfc9ed95d2af2f57279b6f2da6be78f",
-    "importmap.json": "6ed677e326949d9a227b92b458809ea35dbdb21ed6bfd568082a466831de3216",
-    "index.html": "7ff030365b0883f5dabff12d7e423a0ac6aa9251ef25f05ba425c9048576eace"
+    "importmap.json": "357260a20a99745f3f07faf577cc16fc4b785d0aa82d831dcac97fe36e395d17",
+    "index.html": "c1c94236bcc5ff3d14535533d4e5ae15f5a7a3e5d54104a4a0e86a7ac69350fb"
   },
   "schema_version": 1,
   "source": {
-    "commit": "ebb932fb22a61b2347452f6bc17ecce1cf3950da",
+    "commit": "f2e8fee9bb5a00ecb4d2c94c7a610b23de7c25e7",
     "package_lock_sha256": "9f428e9f93c8d50def64cf0ccbd3ff53af33a0264dbbbaf929e3edf4266cc21d",
     "repository": "https://github.com/rmurray484/OpenCoreHop-UI"
   }
