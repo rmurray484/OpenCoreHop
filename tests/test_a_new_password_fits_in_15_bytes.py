@@ -17,7 +17,7 @@ import pytest
 import yaml
 
 from repeater.handler_helpers import login as login_module
-from repeater.passwords import PASSWORD_MAX_BYTES, validate_password
+from repeater.passwords import PASSWORD_MAX_BYTES, password_matches, validate_password
 from repeater.web.auth_endpoints import AuthEndpoints
 from tests.test_auth_endpoints import _jwt_handler, _token_mgr, cp_ctx  # noqa: F401
 from tests.test_setup_authorization_hardening import api_env, make_config  # noqa: F401
@@ -67,7 +67,9 @@ def test_the_setup_wizard_refuses_a_longer_admin_password(api_env):  # noqa: F81
 def test_the_setup_wizard_takes_a_password_of_15_bytes(api_env):  # noqa: F811
     api, path = api_env
     assert _wizard(api, path, FIFTEEN)["success"] is True
-    assert yaml.safe_load(path.read_text())["repeater"]["security"]["admin_password"] == FIFTEEN
+    # openHop: a node set up by the wizard keeps its passwords hashed (Argon2id).
+    stored = yaml.safe_load(path.read_text())["repeater"]["security"]["admin_password"]
+    assert password_matches(FIFTEEN, stored) and not password_matches(SIXTEEN, stored)
 
 
 def _change_password(cp_ctx, new_password):  # noqa: F811

@@ -14,6 +14,8 @@ import cherrypy
 
 from repeater.data_acquisition.guarded_websocket import GuardedWebSocket
 
+from .auth.live import LiveAuthorization
+
 logger = logging.getLogger("CompanionWSProxy")
 
 # Set by http_server.py before CherryPy starts
@@ -60,6 +62,7 @@ class CompanionFrameWebSocket(GuardedWebSocket):
                 payload = jwt_handler.verify_jwt(token)
                 if payload:
                     user = payload.get("sub", "unknown")
+                    self._authorization = LiveAuthorization("jwt", token)
             except Exception as e:
                 logger.warning(f"Auth error: {e}")
 
@@ -70,6 +73,7 @@ class CompanionFrameWebSocket(GuardedWebSocket):
                     token_info = token_manager.verify_token(api_token)
                     if token_info:
                         user = f"api_token:{token_info.get('name', 'unknown')}"
+                        self._authorization = LiveAuthorization("api_token", api_token)
                 except Exception as e:
                     logger.warning(f"API key auth error: {e}")
 
@@ -97,7 +101,7 @@ class CompanionFrameWebSocket(GuardedWebSocket):
             self._tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self._tcp.settimeout(5.0)
             self._tcp.connect((tcp_host, tcp_port))
-            self._tcp.settimeout(None)
+            # Retain the bounded read timeout so idle sessions recheck authority.
             logger.debug(f"TCP connected to {tcp_host}:{tcp_port} for '{companion_name}'")
         except Exception as e:
             logger.error(f"TCP connect failed for '{companion_name}' {tcp_host}:{tcp_port}: {e}")
@@ -121,6 +125,8 @@ class CompanionFrameWebSocket(GuardedWebSocket):
         tcp = getattr(self, "_tcp", None)
         if tcp is None or getattr(self, "_closing", True):
             return
+        if not self._authorized():
+            return
         try:
             data = message.data
             if isinstance(data, str):
@@ -137,6 +143,13 @@ class CompanionFrameWebSocket(GuardedWebSocket):
         self._teardown()
 
     # ── internal ─────────────────────────────────────────────────────────
+
+    def _authorized(self):
+        authorization = getattr(self, "_authorization", None)
+        if authorization is not None and authorization.valid():
+            return True
+        self._teardown()
+        return False
 
     def _resolve_tcp_endpoint(self, companion_name):
         """Look up companion TCP host + port from daemon config.
@@ -209,10 +222,17 @@ class CompanionFrameWebSocket(GuardedWebSocket):
             return
         try:
             while not getattr(self, "_closing", True):
-                data = tcp.recv(4096)
+                if not self._authorized():
+                    return
+                try:
+                    data = tcp.recv(4096)
+                except socket.timeout:
+                    continue
                 if not data:
                     logger.info(f"TCP→WS: frame server closed connection for '{name}'")
                     break
+                if not self._authorized():
+                    return
                 try:
                     self.send(data, binary=True)
                 except Exception as e:

@@ -6,7 +6,9 @@ import re
 import secrets
 import time
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import nullcontext
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from threading import RLock
 from typing import Callable, Optional
@@ -32,11 +34,12 @@ from repeater.companion.utils import (
 )
 from repeater.config import (
     clear_other_enable_pin,
+    modem_tcp_token_status,
     normalize_radio_entry_enable_pins,
     resolve_storage_dir,
     validate_fabric_config,
 )
-from repeater.config_manager import _CONFIG_WRITE_LOCK
+from repeater.config_manager import ConfigManager, _CONFIG_WRITE_LOCK
 from repeater.data_acquisition.gps_service import public_gps_source
 from repeater.handler_helpers.acl import role_name as acl_role_name
 from repeater.handler_helpers.login_guard import NODE_DEVICE
@@ -47,7 +50,12 @@ from repeater.modem_config import (
     normalize_modem_config,
     redact_modem_tokens_in_place,
 )
-from repeater.passwords import password_matches, validate_password
+from repeater.passwords import (
+    passwords_conflict,
+    is_password_hash,
+    is_default_admin,
+    validate_password,
+)
 from repeater.policy_engine import PolicyEngine
 from repeater.radio_pending import (
     RADIO_CONFIG_KEYS,
@@ -60,6 +68,7 @@ from repeater.utils_packet import create_scoped_advert_packet, resolve_advert_lo
 from .auth.middleware import is_owner_session, require_auth
 from .auth_endpoints import AuthAPIEndpoints
 from .cad_calibration_engine import CADCalibrationEngine
+from .radio_lease import DEFAULT_TTL_S, RadioLeaseEngine, RadioLeaseError
 from .companion_endpoints import CompanionAPIEndpoints
 from .mcp_endpoints import MCPAdminAPI
 from .plugin_endpoints import PluginAPIEndpoints
@@ -147,6 +156,15 @@ def restore_redacted_fields(incoming, current) -> None:
                 restore_redacted_fields(item, named.get(item.get("name")))
 
 
+def _safe_identity(identity):
+    result = copy.deepcopy(identity)
+    settings = result.get("settings", {})
+    for key in ("admin_password", "guest_password", "ro_password"):
+        if is_password_hash(settings.get(key)):
+            settings[key] = REDACTED_CONFIG_VALUE
+    return result
+
+
 def _redact_mqtt_broker_passwords(mqtt_brokers):
     """Copy of an mqtt_brokers section with each broker password replaced by the sentinel."""
     redacted = copy.deepcopy(mqtt_brokers)
@@ -226,6 +244,12 @@ POLICY_GROUP_KINDS = {
 # POST   /api/cad_calibration_stop - Stop CAD calibration
 # POST   /api/save_cad_settings {"peak": 127, "min_val": 64} - Save CAD settings
 # GET    /api/cad_calibration_stream - CAD calibration SSE stream
+
+# Radio Lease (lend the LoRa chip to a plugin; the mesh pauses meanwhile)
+# GET    /api/radio_lease - Lease state and whether this radio can be lent
+# POST   /api/radio_lease/acquire {"holder": "plugin.id", "ttl_s": 120, "confirm_mesh_suspend": true}
+# POST   /api/radio_lease/renew {"lease_id": "...", "ttl_s": 120}
+# POST   /api/radio_lease/release {"lease_id": "..."}
 
 # Adverts & Contacts
 # GET    /api/adverts_by_contact_type?contact_type=X&limit=100&hours=24 - Get adverts by contact type
@@ -327,6 +351,165 @@ POLICY_GROUP_KINDS = {
 # ============================================================================
 
 
+def _radio_exclusive(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if cherrypy.request.method in ("POST", "PUT", "DELETE", "PATCH"):
+            try:
+                engine = getattr(self, "radio_lease_engine", None)
+                with (
+                    engine.radio_operation()
+                    if isinstance(engine, RadioLeaseEngine)
+                    else nullcontext()
+                ):
+                    return method(self, *args, **kwargs)
+            except RadioLeaseError as exc:
+                cherrypy.response.status = exc.status
+                return {"success": False, "error": str(exc), "error_code": exc.code}
+        return method(self, *args, **kwargs)
+
+    return guarded
+
+
+class RadioLeaseAPIEndpoints:
+    """CherryPy nested app for /api/radio_lease/*.
+
+    Lends the LoRa chip to an out-of-process plugin: the mesh pauses and the
+    SPI/GPIO/CH341 handles are closed until the lease is released, expires or
+    the holder plugin is stopped. See ``repeater.web.radio_lease``.
+    """
+
+    def __init__(self, engine: RadioLeaseEngine, set_cors_headers: Optional[Callable] = None):
+        self.engine = engine
+        self._set_cors = set_cors_headers or (lambda: None)
+
+    def _require_post(self):
+        if cherrypy.request.method != "POST":
+            cherrypy.response.headers["Allow"] = "POST"
+            raise cherrypy.HTTPError(405, "Method not allowed. This endpoint requires POST.")
+
+    @staticmethod
+    def _principal():
+        user = getattr(cherrypy.request, "user", None) or {}
+        if user.get("auth_type") == "api_token" and user.get("token_id") is not None:
+            return ("api_token", user["token_id"])
+        if user.get("auth_type") == "jwt":
+            return ("jwt", user.get("username"), user.get("client_id"))
+        raise cherrypy.HTTPError(401, "A header JWT or API key is required")
+
+    def _run(self, fn):
+        self._set_cors()
+        body = getattr(cherrypy.request, "json", None) or {}
+        if not isinstance(body, dict):
+            cherrypy.response.status = 400
+            return {"success": False, "error": "Request body must be a JSON object"}
+        try:
+            return {"success": True, "data": fn(body)}
+        except RadioLeaseError as exc:
+            cherrypy.response.status = exc.status
+            return {"success": False, "error": str(exc), "error_code": exc.code}
+        except Exception as exc:
+            logger.exception("Radio lease request failed")
+            cherrypy.response.status = 500
+            return {"success": False, "error": str(exc)}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def index(self, **kwargs):
+        """GET /api/radio_lease: lease state and whether this radio can be lent."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        if cherrypy.request.method not in ("GET", "HEAD"):
+            raise cherrypy.HTTPError(405)
+        self._set_cors()
+        return {"success": True, "data": self.engine.status(owner=self._principal())}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def acquire(self, **kwargs):
+        """POST /api/radio_lease/acquire: select a single endpoint or a legacy radio."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        body = getattr(cherrypy.request, "json", None) or {}
+        if isinstance(body, dict) and body.get("protocol_version") != 2:
+            cherrypy.response.status = 409
+            return {
+                "success": False,
+                "error_code": "lease_protocol_required",
+                "error": "Update the plugin to radio lease protocol 2 before acquiring",
+            }
+        return self._run(
+            lambda body: self.engine.acquire(
+                body.get("holder"),
+                ttl_s=body.get("ttl_s", DEFAULT_TTL_S),
+                confirm_mesh_suspend=body.get("confirm_mesh_suspend", False),
+                gfsk_tx=body.get("gfsk_tx", False),
+                radio_id=body.get("radio_id"),
+                pause_all=body.get("pause_all", False),
+                owner=self._principal(),
+            )
+        )
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def gfsk_tx(self, **kwargs):
+        """Send one opaque GFSK packet. The response is not a remote ACK."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        return self._run(
+            lambda body: self.engine.gfsk_tx(
+                body.get("lease_id"), self._principal(), body.get("tag"), body.get("packet")
+            )
+        )
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def gfsk_rx(self, **kwargs):
+        """Read one GFSK packet using the existing authenticated lease owner."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        return self._run(lambda body: self.engine.gfsk_rx(body.get("lease_id"), self._principal()))
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def renew(self, **kwargs):
+        """POST /api/radio_lease/renew {lease_id, ttl_s}."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        return self._run(
+            lambda body: self.engine.renew(
+                body.get("lease_id"),
+                ttl_s=body.get("ttl_s", DEFAULT_TTL_S),
+                owner=self._principal(),
+            )
+        )
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    @cherrypy.tools.json_in(force=False)
+    def release(self, **kwargs):
+        """POST /api/radio_lease/release {lease_id}; idempotent."""
+        if cherrypy.request.method == "OPTIONS":
+            return ""
+        self._require_post()
+        return self._run(
+            lambda body: self.engine.release(
+                body.get("lease_id"),
+                reason="released by holder",
+                owner=self._principal(),
+                radio_closed=body.get("radio_closed") is True,
+            )
+        )
+
+
 class APIEndpoints:
     # Serialize both provisioning routes across mounts in this process, from
     # authorization through persistence. Do not reuse ConfigManager's locks:
@@ -357,7 +540,31 @@ class APIEndpoints:
         self.daemon_instance = daemon_instance
         self._config_path = config_path or "/etc/openhop_repeater/config.yaml"
 
-        self.cad_calibration = CADCalibrationEngine(daemon_instance, event_loop)
+        cad = getattr(daemon_instance, "_cad_calibration_engine", None)
+        if not isinstance(cad, CADCalibrationEngine):
+            cad = CADCalibrationEngine(daemon_instance, event_loop)
+            if daemon_instance is not None:
+                daemon_instance._cad_calibration_engine = cad
+        self.cad_calibration = cad
+        existing = getattr(daemon_instance, "radio_lease_engine", None)
+        new_engine = not isinstance(existing, RadioLeaseEngine)
+        if new_engine:
+            from repeater.radio_handover import RadioLeaseStore
+
+            store = getattr(daemon_instance, "_radio_lease_store", None)
+            existing = RadioLeaseEngine(
+                daemon_instance,
+                event_loop,
+                store=store if isinstance(store, RadioLeaseStore) else None,
+            )
+            if daemon_instance is not None:
+                daemon_instance.radio_lease_engine = existing
+        self.radio_lease_engine = existing
+        existing.busy_checks = [self._radio_busy_reason]
+        existing._stop_holder = self._stop_lease_holder
+        existing._validate_holder = self._validate_lease_holder
+        # Nested /api/radio_lease/* routes.
+        self.radio_lease = RadioLeaseAPIEndpoints(self.radio_lease_engine, self._set_cors_headers)
 
         # Initialize ConfigManager for centralized config management
         from repeater.config_manager import ConfigManager
@@ -401,6 +608,10 @@ class APIEndpoints:
 
         # Create nested plugins object for /api/plugins/* routes
         self.plugins = PluginAPIEndpoints(self.config, self._config_path)
+        # A plugin stopped through the API gives back any radio lease it holds.
+        self.plugins.on_plugin_stopped = self.radio_lease_engine.release_holder
+        if new_engine:
+            self.radio_lease_engine.recover_checkpoint()
 
         # OpenCoreHop: offline map tiles served by the repeater (/api/tiles/*)
         from .tile_endpoints import TileAPIEndpoints
@@ -499,7 +710,7 @@ class APIEndpoints:
             current = {}
         return any(
             incoming.get(field) not in (REDACTED_CONFIG_VALUE, current.get(field))
-            for field in ("admin_password", "jwt_secret")
+            for field in ("admin_password", "jwt_secret", "hash_passwords", "credentials_file")
         )
 
     @staticmethod
@@ -518,6 +729,47 @@ class APIEndpoints:
                 "error_code": "pending_radio_configuration",
                 "error": "Restart or restore the pending radio configuration before another radio edit.",
             }
+        return None
+
+    def _validate_lease_holder(self, holder):
+        try:
+            status = self.plugins._client_or_raise().status(holder)
+            return (
+                status.get("id") == holder
+                and str(status.get("state")).upper() == "RUNNING"
+                and type(status.get("pid")) is int
+                and status["pid"] > 1
+            )
+        except Exception as exc:
+            raise RadioLeaseError(
+                "Cannot confirm the managed plugin is running", 503, "plugin_manager_unavailable"
+            ) from exc
+
+    def _stop_lease_holder(self, holder):
+        try:
+            client = self.plugins._client_or_raise()
+            client.stop(holder)
+            status = client.status(holder)
+            return status.get("pid") is None and str(status.get("state")).upper() in (
+                "STOPPED",
+                "DISABLED",
+                "FAILED",
+            )
+        except Exception:
+            logger.warning("Could not confirm radio borrower stopped", exc_info=True)
+            return False
+
+    def _radio_busy_reason(self):
+        """Why the radio cannot be lent right now (another in-process user), or None."""
+        cad = getattr(self, "cad_calibration", None)
+        if cad is not None and getattr(cad, "running", False):
+            return "CAD calibration is running"
+        # Spectrum sweep engine, where present (not every build ships one).
+        sweep = getattr(self, "spectrum_sweep", None)
+        if sweep is not None and (
+            getattr(sweep, "running", False) or getattr(sweep, "active", False)
+        ):
+            return "a spectrum sweep is running"
         return None
 
     def _get_params(self, defaults):
@@ -741,19 +993,6 @@ class APIEndpoints:
 
         return local_pubkey.startswith(candidate) or candidate.startswith(local_pubkey)
 
-    def _process_counter_data(self, data_points, timestamps_ms):
-        rates = []
-        prev_value = None
-        for value in data_points:
-            if value is None:
-                rates.append(0)
-            elif prev_value is None:
-                rates.append(0)
-            else:
-                rates.append(max(0, value - prev_value))
-            prev_value = value
-        return [[timestamps_ms[i], rates[i]] for i in range(min(len(rates), len(timestamps_ms)))]
-
     def _process_gauge_data(self, data_points, timestamps_ms):
         values = [v if v is not None else 0 for v in data_points]
         return [[timestamps_ms[i], values[i]] for i in range(min(len(values), len(timestamps_ms)))]
@@ -789,116 +1028,19 @@ class APIEndpoints:
         rounded = ((target + 59) // 60) * 60
         return max(60, min(rounded, 3600))
 
-    def _build_rrd_bucket_metrics(self, rrd_data: Optional[dict], bucket_seconds: int) -> dict:
-        if not rrd_data:
-            return {}
-
-        timestamps = rrd_data.get("timestamps") or []
-        metrics = rrd_data.get("metrics") or {}
-        if not isinstance(timestamps, list) or not isinstance(metrics, dict):
-            return {}
-
-        def _counter_delta(values: list) -> list[float]:
-            output = []
-            previous = None
-            for item in values:
-                if item is None:
-                    output.append(0.0)
-                elif previous is None:
-                    output.append(0.0)
-                    previous = item
-                else:
-                    output.append(float(max(0, item - previous)))
-                    previous = item
-            return output
-
-        def _counter_values(values: list) -> list[float]:
-            return [float(item or 0.0) for item in values]
-
-        counter_mode = rrd_data.get("counter_mode")
-        counter_processor = _counter_values if counter_mode == "bucket_count" else _counter_delta
-
-        rx_values = counter_processor(metrics.get("rx_count", []))
-        tx_values = counter_processor(metrics.get("tx_count", []))
-        drop_values = counter_processor(metrics.get("drop_count", []))
-        rssi_values = metrics.get("avg_rssi", []) or []
-        snr_values = metrics.get("avg_snr", []) or []
-
-        bucket_map: dict = {}
-
-        max_len = len(timestamps)
-        for i in range(max_len):
-            ts = int(timestamps[i])
-            bucket_ts = int(ts / bucket_seconds) * bucket_seconds
-            bucket = bucket_map.setdefault(
-                bucket_ts,
-                {
-                    "rx_count": 0.0,
-                    "tx_count": 0.0,
-                    "drop_count": 0.0,
-                    "avg_rssi_sum": 0.0,
-                    "avg_rssi_samples": 0,
-                    "avg_snr_sum": 0.0,
-                    "avg_snr_samples": 0,
-                },
-            )
-
-            if i < len(rx_values):
-                bucket["rx_count"] += float(rx_values[i] or 0.0)
-            if i < len(tx_values):
-                bucket["tx_count"] += float(tx_values[i] or 0.0)
-            if i < len(drop_values):
-                bucket["drop_count"] += float(drop_values[i] or 0.0)
-
-            if i < len(rssi_values) and rssi_values[i] is not None:
-                bucket["avg_rssi_sum"] += float(rssi_values[i])
-                bucket["avg_rssi_samples"] += 1
-
-            if i < len(snr_values) and snr_values[i] is not None:
-                bucket["avg_snr_sum"] += float(snr_values[i])
-                bucket["avg_snr_samples"] += 1
-
-        finalized: dict = {}
-        for bucket_ts, raw in bucket_map.items():
-            rx_count = float(raw["rx_count"])
-            tx_count = float(raw["tx_count"])
-            drop_count = float(raw["drop_count"])
-            tx_drop_total = tx_count + drop_count
-
-            avg_rssi = None
-            if raw["avg_rssi_samples"] > 0:
-                avg_rssi = raw["avg_rssi_sum"] / raw["avg_rssi_samples"]
-
-            avg_snr = None
-            if raw["avg_snr_samples"] > 0:
-                avg_snr = raw["avg_snr_sum"] / raw["avg_snr_samples"]
-
-            packet_loss_rate_pct = None
-            if tx_drop_total > 0:
-                packet_loss_rate_pct = (drop_count * 100.0) / tx_drop_total
-
-            finalized[bucket_ts] = {
-                "rx_count": int(round(rx_count)),
-                "tx_count": int(round(tx_count)),
-                "drop_count": int(round(drop_count)),
-                "traffic_volume": int(round(rx_count + tx_count)),
-                "packet_loss_rate_pct": packet_loss_rate_pct,
-                "avg_rssi": avg_rssi,
-                "avg_snr": avg_snr,
-            }
-
-        return finalized
-
     def _setup_status_from_config(self, config: dict) -> tuple[bool, dict]:
         """Return whether first-run setup should still be available."""
         node_name = config.get("repeater", {}).get("node_name", "")
         has_default_name = node_name in ["mesh-repeater-01", ""]
 
+        from repeater.credential_store import load_credentials
+
+        security = config.get("repeater", {}).get("security", {})
+        if security.get("credentials_file") and "admin_password" not in security:
+            config = copy.deepcopy(config)
+            load_credentials(config, self._config_path)
         admin_password = config.get("repeater", {}).get("security", {}).get("admin_password", "")
-        has_default_password = admin_password is None or (
-            isinstance(admin_password, str)
-            and (not admin_password.strip() or admin_password == "admin123")  # nosec B105
-        )
+        has_default_password = is_default_admin(admin_password)
 
         radio_type_raw = config.get("radio_type")
         radio_type = "" if radio_type_raw is None else str(radio_type_raw).lower().strip()
@@ -1785,10 +1927,16 @@ class APIEndpoints:
             try:
                 validate_password(admin_password)
             except ValueError:
-                return {
-                    "success": False,
-                    "error": "Admin password must fit within 15 UTF-8 bytes and contain no NUL; previous settings remain active",
-                }
+                from repeater.credential_store import PasswordStorageError
+                from repeater.password_diagnostics import set_storage_error
+
+                set_storage_error(
+                    self.config,
+                    PasswordStorageError("invalid_password", "repeater.security.admin_password"),
+                )
+                return self._error(
+                    "Admin password must fit within 15 UTF-8 bytes and contain no NUL; previous settings remain active"
+                )
 
             import json
 
@@ -1825,6 +1973,7 @@ class APIEndpoints:
             if "security" not in config_yaml["repeater"]:
                 config_yaml["repeater"]["security"] = {}
             config_yaml["repeater"]["security"]["admin_password"] = admin_password
+            config_yaml["repeater"]["security"].setdefault("hash_passwords", True)
             # This direct write bypasses ConfigManager; rotate the epoch here too.
             config_yaml["repeater"]["security"][CREDENTIAL_EPOCH_KEY] = new_credential_epoch()
 
@@ -1993,14 +2142,9 @@ class APIEndpoints:
             # Explicit setup writes canonical names only.
             config_yaml = normalize_modem_config(config_yaml)
             config_yaml["setup_completed"] = True
-            with open(self._config_path, "w", encoding="utf-8") as f:
-                yaml.safe_dump(
-                    config_yaml,
-                    f,
-                    default_flow_style=False,
-                    sort_keys=False,
-                    allow_unicode=True,
-                    width=1000000,
+            if not ConfigManager(self._config_path, config_yaml)._persist_config(config_yaml):
+                return self._error(
+                    "Failed to securely save setup configuration; previous settings remain active"
                 )
             self.config["setup_completed"] = True
 
@@ -2065,9 +2209,46 @@ class APIEndpoints:
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
+    @require_auth
+    def password_storage(self):
+        """Preview or commit local password hashing using current owner authority."""
+        from repeater.password_activation import (
+            enable_password_storage,
+            preflight_password_storage,
+        )
+
+        with _CONFIG_WRITE_LOCK:
+            handler = cherrypy.config.get("jwt_handler")
+            if (
+                not is_owner_session()
+                or not handler
+                or not handler.verify_jwt(cherrypy.request.headers["Authorization"][7:])
+            ):
+                return self._owner_session_required("enable password hashing")
+            if cherrypy.request.method == "GET":
+                return self._success(preflight_password_storage(self.config_manager))
+            if cherrypy.request.method != "POST":
+                raise cherrypy.HTTPError(405)
+            try:
+                body = json.loads(cherrypy.request.body.read(4097))
+            except (ValueError, UnicodeError):
+                body = None
+            if not isinstance(body, dict) or body.get("acknowledge_backups") is not True:
+                cherrypy.response.status = 400
+                return {"success": False, "error_code": "backup_acknowledgement_required"}
+            success, data = enable_password_storage(self.config_manager)
+            if not success:
+                cherrypy.response.status = 409
+            return {"success": success, "data": data}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
     def stats(self):
         try:
             stats = self.stats_getter() if self.stats_getter else {}
+            from repeater.password_diagnostics import password_storage_status
+
+            stats["password_storage"] = password_storage_status(self.config)
             if isinstance(stats.get("config", {}).get("mqtt_brokers"), dict):
                 # The engine embeds the live section. Send broker passwords as the
                 # sentinel, which update_mqtt_config turns back into the stored one.
@@ -2075,6 +2256,7 @@ class APIEndpoints:
                     stats["config"]["mqtt_brokers"]
                 )
             runtime_config = normalize_modem_config(self.config, warn=False)
+            stats["modem_tcp_token_status"] = modem_tcp_token_status(runtime_config)
             redact_modem_tokens_in_place(runtime_config)
             # Include active radio configuration in stats so UI can hydrate
             # directly from this endpoint without additional config fetches.
@@ -2245,6 +2427,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def send_advert(self):
         # Enable CORS for this endpoint
         self._set_cors_headers()
@@ -2364,6 +2547,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in(force=False)
+    @_radio_exclusive
     def radio_frontend(self):
         """RF front-end controls of the default radio (KISS or OpenHop modem).
 
@@ -3723,8 +3907,22 @@ class APIEndpoints:
                 admin_password = (
                     security.get("admin_password") if isinstance(security, dict) else ""
                 ) or ""
-                if not str(admin_password).strip():
+                if not str(admin_password).strip() and not security.get("credentials_file"):
                     add_error("repeater.security.admin_password", "Admin password is required")
+                from repeater.credential_store import PasswordStorageError, validate_password_fields
+
+                try:
+                    validate_password_fields(config_yaml, self.config)
+                except PasswordStorageError as exc:
+                    from repeater.password_diagnostics import set_storage_error
+
+                    set_storage_error(self.config, exc)
+                    message = (
+                        "Password must fit within 15 UTF-8 bytes and contain no NUL"
+                        if exc.code == "invalid_password"
+                        else "Invalid password storage configuration"
+                    )
+                    add_error(exc.path, message)
 
                 radio_type_raw = config_yaml.get("radio_type")
                 radio_type = "" if radio_type_raw is None else str(radio_type_raw).strip().lower()
@@ -4725,8 +4923,6 @@ class APIEndpoints:
                 "neighbor_count": "Neighbor Count",
             }
 
-            counter_metrics = ["rx_count", "tx_count", "drop_count"]
-
             if metrics != "all":
                 requested_metrics = [m.strip() for m in metrics.split(",")]
             else:
@@ -4763,19 +4959,11 @@ class APIEndpoints:
                     continue
 
                 if metric_key in metrics_data["metrics"]:
-                    if metric_key in counter_metrics:
-                        if metrics_data.get("counter_mode") == "bucket_count":
-                            chart_data = self._process_gauge_data(
-                                metrics_data["metrics"][metric_key], timestamps_ms
-                            )
-                        else:
-                            chart_data = self._process_counter_data(
-                                metrics_data["metrics"][metric_key], timestamps_ms
-                            )
-                    else:
-                        chart_data = self._process_gauge_data(
-                            metrics_data["metrics"][metric_key], timestamps_ms
-                        )
+                    # RRDtool fetch already turns COUNTERs into per-second rates.
+                    # SQLite returns counts per step. Neither is a running total.
+                    chart_data = self._process_gauge_data(
+                        metrics_data["metrics"][metric_key], timestamps_ms
+                    )
 
                     series.append(
                         {
@@ -4792,6 +4980,7 @@ class APIEndpoints:
                 "timestamps": metrics_data["timestamps"],
                 "series": series,
                 "data_source": metrics_data.get("data_source", "rrd"),
+                "counter_mode": metrics_data.get("counter_mode", "rate_per_second"),
             }
 
             return self._success(graph_data)
@@ -4859,50 +5048,26 @@ class APIEndpoints:
                 radio_profiles=self._active_radio_profiles(),
             )
 
-            rrd_data = storage.get_rrd_data(
-                start_time=int(start_ts),
-                end_time=int(end_ts),
-                resolution="average",
-            )
-            rf_by_bucket = self._build_rrd_bucket_metrics(rrd_data, bucket_s)
+            # Packet rows retain the exact interval and transmission outcome;
+            # trailing RRD samples may still be open or missing entirely.
+            rf_by_bucket = lbt.get("rf_by_bucket", {})
+            empty_rf = {
+                "avg_rssi": None,
+                "avg_snr": None,
+                "packet_loss_rate_pct": None,
+                "traffic_volume": 0,
+                "rx_count": 0,
+                "tx_count": 0,
+                "drop_count": 0,
+            }
 
-            merged_buckets = []
-            for bucket in lbt.get("buckets", []):
-                bucket_ts = int(bucket.get("timestamp", 0))
-                rf = rf_by_bucket.get(bucket_ts, {})
-                merged_buckets.append(
-                    {
-                        **bucket,
-                        "rf": {
-                            "avg_rssi": rf.get("avg_rssi"),
-                            "avg_snr": rf.get("avg_snr"),
-                            "packet_loss_rate_pct": rf.get("packet_loss_rate_pct"),
-                            "traffic_volume": rf.get("traffic_volume", 0),
-                            "rx_count": rf.get("rx_count", 0),
-                            "tx_count": rf.get("tx_count", 0),
-                            "drop_count": rf.get("drop_count", 0),
-                        },
-                    }
-                )
+            def with_rf(bucket):
+                return {**bucket, "rf": rf_by_bucket.get(bucket["timestamp"], empty_rf)}
 
-            merged_packet_type_buckets = []
-            for bucket in lbt.get("packet_type_buckets", []):
-                bucket_ts = int(bucket.get("timestamp", 0))
-                rf = rf_by_bucket.get(bucket_ts, {})
-                merged_packet_type_buckets.append(
-                    {
-                        **bucket,
-                        "rf": {
-                            "avg_rssi": rf.get("avg_rssi"),
-                            "avg_snr": rf.get("avg_snr"),
-                            "packet_loss_rate_pct": rf.get("packet_loss_rate_pct"),
-                            "traffic_volume": rf.get("traffic_volume", 0),
-                            "rx_count": rf.get("rx_count", 0),
-                            "tx_count": rf.get("tx_count", 0),
-                            "drop_count": rf.get("drop_count", 0),
-                        },
-                    }
-                )
+            merged_buckets = [with_rf(bucket) for bucket in lbt.get("buckets", [])]
+            merged_packet_type_buckets = [
+                with_rf(bucket) for bucket in lbt.get("packet_type_buckets", [])
+            ]
 
             def _build_correlation(metric_getter):
                 left = []
@@ -4946,7 +5111,7 @@ class APIEndpoints:
             limitations = [
                 "LBT attempts are derived from stored per-packet retry counts (lbt_attempts + 1).",
                 "Per-attempt RSSI/SNR and channel frequency are not recorded for each LBT attempt.",
-                "Airtime utilisation is not available in the current RRD metric set for direct alignment.",
+                "packet_loss_rate_pct is the share of records not transmitted, not measured RF loss.",
             ]
 
             diagnostics = {
@@ -4963,9 +5128,7 @@ class APIEndpoints:
             }
 
             if "radios" in lbt:
-                # Per-radio buckets carry no rf block: the RRD series behind it is
-                # node-wide, so attaching it to one radio would read as that
-                # radio's own RSSI, SNR and loss.
+                # Node-wide RF observations cannot be assigned to one radio.
                 diagnostics["radios"] = lbt["radios"]
                 diagnostics["unattributed_transmissions"] = lbt.get("unattributed_transmissions", 0)
                 limitations.append(
@@ -4984,6 +5147,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def cad_calibration_start(self):
 
         try:
@@ -5042,6 +5206,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def cad_manual_check(self):
 
         try:
@@ -5157,6 +5322,9 @@ class APIEndpoints:
                 }
 
             future = asyncio.run_coroutine_threadsafe(run_manual_checks(), self.event_loop)
+            engine = getattr(self, "radio_lease_engine", None)
+            if isinstance(engine, RadioLeaseEngine):
+                engine.track_radio_operation(future)
             timeout_seconds = max(2.0, (cad_timeout_seconds * samples) + 2.0)
             payload = future.result(timeout=timeout_seconds)
             return self._success(payload)
@@ -5172,6 +5340,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def save_cad_settings(self):
         with _CONFIG_WRITE_LOCK:
             if cherrypy.request.method == "POST":
@@ -5268,6 +5437,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def update_radio_config(self):
         """Update radio and repeater configuration with live updates.
 
@@ -6876,7 +7046,7 @@ class APIEndpoints:
             for room_config in room_servers:
                 name = room_config.get("name")
                 identity_key = room_config.get("identity_key", "")
-                settings = room_config.get("settings", {})
+                settings = _safe_identity(room_config).get("settings", {})
 
                 # Find matching registered identity for additional data
                 matching = next(
@@ -7000,7 +7170,7 @@ class APIEndpoints:
                 else:
                     identity_config["runtime"] = {"registered": False}
 
-            return self._success(identity_config)
+            return self._success(_safe_identity(identity_config))
 
         except Exception as e:
             logger.error(f"Error getting identity: {e}")
@@ -7083,14 +7253,27 @@ class APIEndpoints:
 
             # Room server: validate passwords are different if both provided
             if identity_type == "room_server":
+                for key in ("admin_password", "guest_password", "ro_password"):
+                    value = settings.get(key)
+                    try:
+                        if not is_password_hash(value):
+                            validate_password(value)
+                    except ValueError:
+                        from repeater.credential_store import PasswordStorageError
+                        from repeater.password_diagnostics import set_storage_error
+
+                        set_storage_error(
+                            self.config,
+                            PasswordStorageError(
+                                "invalid_password", f"identities.room_servers.settings.{key}"
+                            ),
+                        )
+                        return self._error(
+                            "Room password must fit within 15 UTF-8 bytes and contain no NUL; previous settings remain active"
+                        )
                 admin_pw = settings.get("admin_password")
                 guest_pw = settings.get("guest_password")
-                try:
-                    validate_password(admin_pw)
-                    validate_password(guest_pw)
-                except ValueError:
-                    return self._error(TOO_LONG_FOR_A_ROOM)
-                if admin_pw and password_matches(admin_pw, guest_pw):
+                if admin_pw and passwords_conflict(admin_pw, guest_pw):
                     return self._error("admin_password and guest_password must be different")
                 interval_error = _validate_room_server_advert_intervals(settings)
                 if interval_error:
@@ -7331,7 +7514,9 @@ class APIEndpoints:
                 and not companion_activation_error
                 and not room_waits_for_password
             )
-            return self._success(new_identity, message=message, restart_required=restart_required)
+            return self._success(
+                _safe_identity(new_identity), message=message, restart_required=restart_required
+            )
 
         except cherrypy.HTTPError:
             raise
@@ -7567,7 +7752,11 @@ class APIEndpoints:
                 # Merge settings
                 if "settings" not in identity:
                     identity["settings"] = {}
-                identity["settings"].update(data["settings"])
+                incoming_settings = dict(data["settings"])
+                for key in ("admin_password", "guest_password", "ro_password"):
+                    if incoming_settings.get(key) == REDACTED_CONFIG_VALUE:
+                        incoming_settings.pop(key)
+                identity["settings"].update(incoming_settings)
 
                 for field in ("flood_advert_interval_hours", "direct_advert_interval_hours"):
                     if field in identity["settings"]:
@@ -7587,12 +7776,13 @@ class APIEndpoints:
                 # radio it is its first 15 bytes); a new or changed one must fit.
                 before = snapshot.get("settings") or {}
                 try:
-                    for key, value in (("admin_password", admin_pw), ("guest_password", guest_pw)):
-                        if value != before.get(key):
+                    for key in ("admin_password", "guest_password", "ro_password"):
+                        value = identity["settings"].get(key)
+                        if value != before.get(key) and not is_password_hash(value):
                             validate_password(value)
                 except ValueError:
                     return refuse(TOO_LONG_FOR_A_ROOM)
-                if admin_pw and password_matches(admin_pw, guest_pw):
+                if admin_pw and passwords_conflict(admin_pw, guest_pw):
                     return refuse("admin_password and guest_password must be different")
 
             # Save to config
@@ -7758,7 +7948,7 @@ class APIEndpoints:
                 )
 
             return self._success(
-                identity,
+                _safe_identity(identity),
                 message=message,
                 restart_required=bool(needs_reload and not registration_success),
             )
@@ -9723,6 +9913,7 @@ class APIEndpoints:
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
     @require_auth
+    @_radio_exclusive
     def cli(self):
         """Execute a CLI command on the running repeater.
         POST /api/cli {"command": "get name"}
@@ -9739,22 +9930,31 @@ class APIEndpoints:
             command = str(data.get("command") or "")
             if not command.strip():
                 return self._error("Missing 'command' field")
-            if self._cli_sets_admin_password(command) and not is_owner_session():
-                # Otherwise an API key could set the password and log in as owner.
-                return self._owner_session_required("change the admin password")
+            password_change = self._cli_sets_admin_password(command)
+            with _CONFIG_WRITE_LOCK if password_change else nullcontext():
+                if password_change:
+                    # Middleware admission can predate a password rotation.
+                    # Recheck current authority and hold it through the save.
+                    handler = cherrypy.config.get("jwt_handler")
+                    if (
+                        not is_owner_session()
+                        or not handler
+                        or not handler.verify_jwt(cherrypy.request.headers["Authorization"][7:])
+                    ):
+                        return self._owner_session_required("change the admin password")
 
-            if not self.daemon_instance or not hasattr(self.daemon_instance, "text_helper"):
-                return self._error("Repeater not initialized")
-            text_helper = self.daemon_instance.text_helper
-            if not text_helper or not hasattr(text_helper, "cli") or not text_helper.cli:
-                return self._error("CLI handler not available")
+                if not self.daemon_instance or not hasattr(self.daemon_instance, "text_helper"):
+                    return self._error("Repeater not initialized")
+                text_helper = self.daemon_instance.text_helper
+                if not text_helper or not hasattr(text_helper, "cli") or not text_helper.cli:
+                    return self._error("CLI handler not available")
 
-            reply = text_helper.cli.handle_command(
-                sender_pubkey=b"api-cli",
-                command=command,
-                is_admin=True,
-                local=True,
-            )
+                reply = text_helper.cli.handle_command(
+                    sender_pubkey=b"api-cli",
+                    command=command,
+                    is_admin=True,
+                    local=True,
+                )
             # The repeater's access log notes it like a command sent by radio,
             # passwords masked the same way.
             from repeater.handler_helpers.mesh_cli import MeshCLI
@@ -9812,11 +10012,15 @@ class APIEndpoints:
                     else copy.deepcopy(self.config)
                 )
             exported = normalize_modem_config(snapshot)
+            from repeater.credential_store import disk_config, REVISION
+
+            exported = disk_config(exported)
 
             # The rotation epoch is device-local state, not part of any backup.
             security = exported.get("repeater", {}).get("security")
             if isinstance(security, dict):
                 security.pop(CREDENTIAL_EPOCH_KEY, None)
+                security.pop(REVISION, None)
 
             if full_backup:
                 # Convert binary identity key to hex for JSON serialisation
@@ -9836,6 +10040,10 @@ class APIEndpoints:
                 for field in ("admin_password", "guest_password", "ro_password", "jwt_secret"):
                     if field in sec:
                         sec[field] = "*** REDACTED ***"
+                for room in exported.get("identities", {}).get("room_servers") or []:
+                    for key in ("admin_password", "guest_password", "ro_password"):
+                        if key in room.get("settings", {}):
+                            room["settings"][key] = REDACTED_CONFIG_VALUE
 
                 # Redact repeater identity key
                 rep = exported.get("repeater", {})
@@ -9888,6 +10096,7 @@ class APIEndpoints:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     @cherrypy.tools.json_in()
+    @_radio_exclusive
     def config_import(self):
         """Import a configuration JSON and apply it.
 
@@ -9899,7 +10108,8 @@ class APIEndpoints:
         Redacted sentinel values ("*** REDACTED ***") are skipped so that
         existing passwords / keys are preserved.
         Omitted modem TCP tokens are also preserved; radios must match by id
-        and radio_type. An explicit empty token still clears authentication.
+        and radio_type, their own or the inherited top-level one. An explicit
+        empty token still clears authentication.
 
         If the import contains a non-redacted identity_key (from a full backup),
         it will be restored.  Redacted or missing identity keys are left unchanged.
@@ -9982,15 +10192,19 @@ class APIEndpoints:
                 for entry in current_radios
                 if isinstance(entry, dict) and entry.get("id") is not None
             }
+            # An entry without its own radio_type inherits the top-level one.
+            current_root_type = current_config.get("radio_type")
+            imported_root_type = imported_config.get("radio_type", current_root_type)
             imported_radios = imported_config.get("radios")
             if isinstance(imported_radios, list):
                 for entry in imported_radios:
                     if not isinstance(entry, dict):
                         continue
                     current_entry = current_radios_by_id.get(entry.get("id"))
+                    imported_type = entry.get("radio_type", imported_root_type)
                     if current_entry is not None and (
-                        entry.get("radio_type") is None
-                        or current_entry.get("radio_type") != entry.get("radio_type")
+                        imported_type is None
+                        or current_entry.get("radio_type", current_root_type) != imported_type
                     ):
                         current_entry = None
                     current_radio_tcp = (
@@ -10129,11 +10343,8 @@ class APIEndpoints:
             # writer (the CLI) saving or refreshing the login ACL in between
             # would act on a half-imported config.
             with _CONFIG_WRITE_LOCK:
-                # Only the new MCP import path is staged transactionally. Legacy
-                # imports retain their existing callbacks/merge semantics.
-                import_target = (
-                    copy.deepcopy(self.config) if "mcp" in imported_config else self.config
-                )
+                # Password preflight and all imports share the same private commit.
+                import_target = copy.deepcopy(self.config)
                 updated_sections = []
                 restart_required = False
 
@@ -10188,6 +10399,30 @@ class APIEndpoints:
                                 if entry.get("identity_key") == "*** REDACTED ***":
                                     existing = cur_by_name.get(entry.get("name"), {})
                                     entry["identity_key"] = existing.get("identity_key", "")
+                                if id_section == "room_servers":
+                                    public_key = derive_companion_public_key_hex(
+                                        entry.get("identity_key")
+                                    )
+                                    matches = [
+                                        old
+                                        for old in cur_entries
+                                        if public_key
+                                        and derive_companion_public_key_hex(old.get("identity_key"))
+                                        == public_key
+                                    ]
+                                    existing = (
+                                        matches[0]
+                                        if len(matches) == 1
+                                        else cur_by_name.get(entry.get("name"), {})
+                                    )
+                                    for key in ("admin_password", "guest_password", "ro_password"):
+                                        if (
+                                            entry.get("settings", {}).get(key)
+                                            == REDACTED_CONFIG_VALUE
+                                        ):
+                                            entry["settings"][key] = copy.deepcopy(
+                                                existing.get("settings", {}).get(key)
+                                            )
 
                     if section == "mqtt_brokers" and isinstance(value, dict):
                         # Preserve broker passwords that are redacted
@@ -10272,40 +10507,24 @@ class APIEndpoints:
                 if request_user or not self._setup_status_from_config(import_target)[0]:
                     import_target["setup_completed"] = True
 
-                if "mcp" in imported_config:
-                    # One real ConfigManager transaction: failures leave both disk
-                    # and shared credentials/settings untouched, and never live apply.
-                    updates = {section: import_target.get(section) for section in updated_sections}
-                    if "sx1262" in updates:
-                        # Only explicitly imported pin keys can displace a spelling.
-                        updates["sx1262"] = imported_config["sx1262"]
-                    if "setup_completed" in import_target:
-                        updates["setup_completed"] = import_target["setup_completed"]
-                    result = self.config_manager.update_and_save(
-                        updates=updates,
-                        live_update=True,
-                        live_update_sections=updated_sections,
-                    )
-                    if not result.get("saved"):
-                        cherrypy.response.status = 500
-                        return {
-                            "success": False,
-                            "saved": False,
-                            "error": result.get(
-                                "error", "Failed to save imported MCP configuration"
-                            ),
-                        }
-                    saved = True
-                else:
-                    # Preserve pre-existing legacy import persistence behavior,
-                    # live-reloading under the lock so the reload applies this
-                    # import in order with other writers.
-                    self.config_manager.update_and_save(
-                        updates={},  # Already applied above
-                        live_update=True,
-                        live_update_sections=updated_sections,
-                    )
-                    saved = self.config_manager.save_to_file()
+                updates = {section: import_target.get(section) for section in updated_sections}
+                if "sx1262" in updates:
+                    updates["sx1262"] = imported_config["sx1262"]
+                if "setup_completed" in import_target:
+                    updates["setup_completed"] = import_target["setup_completed"]
+                result = self.config_manager.update_and_save(
+                    updates=updates, live_update=True, live_update_sections=updated_sections
+                )
+                if not result.get("saved"):
+                    cherrypy.response.status = 500
+                    return {
+                        "success": False,
+                        "saved": False,
+                        "error": result.get(
+                            "error", "Failed to securely save imported configuration"
+                        ),
+                    }
+                saved = True
 
             return {
                 "success": True,

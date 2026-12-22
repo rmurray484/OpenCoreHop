@@ -1,14 +1,137 @@
 import io
 import json
 import logging
+import sqlite3
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from wsgiref.util import setup_testing_defaults
 
 import cherrypy
 import pytest
+from cherrypy import _json as cherrypy_json
 
 from repeater.web import http_server as hs
+
+
+def _auth_server(storage_dir, daemon=None, config_path=None):
+    server = hs.HTTPStatsServer.__new__(hs.HTTPStatsServer)
+    server.config = {
+        "repeater": {"security": {"jwt_secret": "test-shared-storage-secret"}},
+        "storage": {"storage_dir": str(storage_dir)},
+    }
+    server.config_path = config_path
+    server.daemon_instance = daemon
+    return server
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_auth_reuses_daemon_sqlite_handler(monkeypatch, tmp_path, alias):
+    (tmp_path / "data").mkdir()
+    shared = hs.SQLiteHandler(tmp_path / "data")
+    storage_dir = shared.storage_dir
+    if alias:
+        storage_dir = tmp_path / "alias"
+        storage_dir.symlink_to(shared.storage_dir, target_is_directory=True)
+    server = _auth_server(storage_dir, SimpleNamespace(_get_sqlite_handler=lambda: shared))
+
+    def unexpected_handler(*_args, **_kwargs):
+        pytest.fail("Authentication constructed a duplicate SQLiteHandler")
+
+    monkeypatch.setattr(hs, "SQLiteHandler", unexpected_handler)
+    try:
+        server._init_auth_handlers()
+        assert server.sqlite_handler is shared
+        assert server.token_manager.db is shared
+        monkeypatch.setattr(hs, "WEBSOCKET_AVAILABLE", False)
+        monkeypatch.setattr(cherrypy.engine, "exit", lambda: None)
+        server.stop()
+        assert shared.set_daemon_state("still-open", {"ok": True})
+    finally:
+        shared._connect().close()
+
+
+@pytest.mark.parametrize(
+    "mode", ["standalone", "missing_getter", "noncallable_getter", "no_storage", "other_path"]
+)
+def test_auth_sqlite_handler_fallback(monkeypatch, tmp_path, mode):
+    if mode == "other_path":
+        (tmp_path / "shared").mkdir()
+    shared = hs.SQLiteHandler(tmp_path / "shared") if mode == "other_path" else None
+    daemon = {
+        "standalone": None,
+        "missing_getter": SimpleNamespace(),
+        "noncallable_getter": SimpleNamespace(_get_sqlite_handler=None),
+        "no_storage": SimpleNamespace(_get_sqlite_handler=lambda: None),
+        "other_path": SimpleNamespace(_get_sqlite_handler=lambda: shared),
+    }[mode]
+    server = _auth_server(tmp_path / "auth", daemon)
+    created = []
+    handler_type = hs.SQLiteHandler
+
+    def create_handler(path):
+        handler = handler_type(path)
+        created.append(handler)
+        return handler
+
+    monkeypatch.setattr(hs, "SQLiteHandler", create_handler)
+    try:
+        server._init_auth_handlers()
+        assert created == [server.sqlite_handler]
+        assert server.token_manager.db is server.sqlite_handler
+        assert server.sqlite_handler.sqlite_path == tmp_path / "auth" / "repeater.db"
+        assert server.sqlite_handler is not shared
+    finally:
+        for handler in created:
+            handler._connect().close()
+        if shared is not None:
+            shared._connect().close()
+
+
+def test_shared_auth_storage_thread_isolation_and_revocation(tmp_path):
+    shared = hs.SQLiteHandler(tmp_path)
+    server = _auth_server(tmp_path, SimpleNamespace(_get_sqlite_handler=lambda: shared))
+    try:
+        server._init_auth_handlers()
+        assert server.token_manager.db is shared
+        token_id, key = server.token_manager.create_token("shared-test")
+        ready = threading.Barrier(3, timeout=5)
+        revoked = threading.Barrier(3, timeout=5)
+
+        def worker(number):
+            conn = shared._connect()
+            try:
+                assert server.token_manager.verify_token(key)["id"] == token_id
+                assert not conn.in_transaction
+                assert shared.get_recent_packets(1) == []
+                assert conn.row_factory is sqlite3.Row
+                assert shared.set_daemon_state(str(number), {"value": number})
+                assert shared.get_daemon_state(str(number)) == {"value": number}
+                assert server.token_manager.verify_token(key)["id"] == token_id
+                assert server.token_manager.db._connect() is conn
+                assert not conn.in_transaction
+                ready.wait()
+                revoked.wait()
+                assert server.token_manager.verify_token(key) is None
+                return id(conn)
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(worker, number) for number in range(2)]
+            ready.wait()
+            assert server.token_manager.revoke_token(token_id)
+            revoked.wait()
+            connections = [future.result(timeout=10) for future in futures]
+        assert len(set(connections)) == 2
+        assert id(shared._connect()) not in connections
+    finally:
+        shared._connect().close()
+        auth_handler = getattr(server, "sqlite_handler", shared)
+        if auth_handler is not shared:
+            auth_handler._connect().close()
 
 
 def test_log_buffer_emit_collects_messages():
@@ -264,3 +387,143 @@ def test_cors_response_headers_allow_bearer_preflight_without_credentials():
     assert "OPTIONS" in headers["Access-Control-Allow-Methods"]
     assert "Authorization" in headers["Access-Control-Allow-Headers"]
     assert "Access-Control-Allow-Credentials" not in headers
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "success": True,
+            "data": {"series": [{"name": "Köln 😀", "data": [[1, None], [2, -0.0]]}]},
+        },
+        {
+            "success": True,
+            "data": [{"path": ["ab", "cd"], "snr": 0.0, "text": 'line\nquote"'}],
+            "count": 1,
+        },
+        {"values": [float("nan"), float("inf"), float("-inf")]},
+    ],
+    ids=["chart", "history", "backend-nonfinite-defaults"],
+)
+def test_single_pass_json_preserves_backend_bytes_and_calls_handler_once(monkeypatch, payload):
+    calls = []
+
+    def inner(*args, **kwargs):
+        calls.append((args, kwargs))
+        return payload
+
+    monkeypatch.setattr(cherrypy.serving, "request", SimpleNamespace(_json_inner_handler=inner))
+    try:
+        expected = b"".join(cherrypy_json.encode(payload))
+    except ValueError as error:
+        # Some supported JSON backends reject nonfinite values by default.
+        with pytest.raises(type(error)):
+            hs._single_pass_json_handler("query", limit=1)
+    else:
+        encoded = hs._single_pass_json_handler("query", limit=1)
+        assert isinstance(encoded, bytes)
+        assert encoded == expected
+    assert calls == [(("query",), {"limit": 1})]
+
+
+@pytest.fixture
+def json_wsgi_server(monkeypatch, tmp_path):
+    # Keep real mounting/dispatch/authentication, without starting a listener or
+    # changing the global engine/server/logging namespace settings.
+    engine = cherrypy.process.wspbus.Bus()
+    monkeypatch.setattr(cherrypy, "engine", engine)
+    tree = cherrypy._cptree.Tree()
+    monkeypatch.setattr(cherrypy, "tree", tree)
+    monkeypatch.setattr(
+        cherrypy, "log", cherrypy._cplogging.LogManager(id(tree), logger_root="json-test")
+    )
+    monkeypatch.setattr(cherrypy, "config", dict(cherrypy.config))
+    monkeypatch.setattr(cherrypy, "request", cherrypy._ThreadLocalProxy("request"))
+    monkeypatch.setattr(cherrypy, "response", cherrypy._ThreadLocalProxy("response"))
+    monkeypatch.setattr(cherrypy.engine, "start", lambda: None)
+    monkeypatch.setattr(hs, "_install_cheroot_bad_fd_unraisable_filter", lambda: None)
+    monkeypatch.setattr(hs, "WEBSOCKET_AVAILABLE", False)
+    config = {
+        "repeater": {"security": {"jwt_secret": "json-test-secret" * 3}},
+        "storage": {"storage_dir": str(tmp_path / "storage")},
+        "web": {"web_path": str(tmp_path)},
+    }
+    server = hs.HTTPStatsServer(config=config, config_path=str(tmp_path / "config.yaml"))
+    _, key = server.token_manager.create_token("json-test")
+    payload = {"success": True, "data": {"name": "Köln 😀", "values": [0, False, None, -0.0]}}
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def json_probe():
+        return payload
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def denied():
+        raise cherrypy.HTTPError(403, "test denial")
+
+    @cherrypy.expose
+    @cherrypy.tools.json_out()
+    def unsupported():
+        return {"value": object()}
+
+    server.app.api.json_probe = json_probe
+    server.app.api.denied = denied
+    server.app.api.unsupported = unsupported
+    server.auth_app.json_probe = json_probe
+    server.start()
+    buffered_bodies = []
+    collapse = cherrypy._cprequest.Response.collapse_body
+
+    def observe_body(response):
+        body = response.body
+        buffered_bodies.append(
+            isinstance(body, list) and len(body) == 1 and isinstance(body[0], bytes)
+        )
+        return collapse(response)
+
+    monkeypatch.setattr(cherrypy._cprequest.Response, "collapse_body", observe_body)
+
+    def request(path, *, authenticated=True):
+        environ = {}
+        setup_testing_defaults(environ)
+        environ.update(PATH_INFO=path, REQUEST_METHOD="GET", REMOTE_ADDR="127.0.0.1")
+        if authenticated:
+            environ["HTTP_X_API_KEY"] = key
+        received = {}
+
+        def start_response(status, headers, exc_info=None):
+            received.update(status=int(status.split()[0]), headers=dict(headers))
+
+        response = tree(environ, start_response)
+        try:
+            body = b"".join(response)
+        finally:
+            response.close()
+        return received["status"], received["headers"], body
+
+    try:
+        yield request, payload, buffered_bodies
+    finally:
+        server.sqlite_handler._connect().close()
+
+
+@pytest.mark.parametrize("path", ["/api/json_probe", "/auth/json_probe"])
+def test_http_json_is_one_encoded_body_before_buffering(json_wsgi_server, path):
+    request, payload, buffered_bodies = json_wsgi_server
+    status, headers, body = request(path)
+    assert status == 200
+    assert headers["Content-Type"].startswith("application/json")
+    assert int(headers["Content-Length"]) == len(body)
+    assert body == b"".join(cherrypy_json.encode(payload))
+    assert buffered_bodies == [True]
+
+
+def test_http_json_preserves_auth_and_error_statuses(json_wsgi_server):
+    request, _, _ = json_wsgi_server
+    status, headers, body = request("/api/json_probe", authenticated=False)
+    assert status == 401
+    assert headers["Content-Type"].startswith("application/json")
+    assert json.loads(body)["success"] is False
+    assert request("/api/denied")[0] == 403
+    assert request("/api/unsupported")[0] == 500

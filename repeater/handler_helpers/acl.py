@@ -6,7 +6,7 @@ from typing import Callable, Dict, List, Optional
 from openhop_core.protocol import Identity
 from openhop_core.protocol.constants import PUB_KEY_SIZE
 
-from repeater.passwords import password_matches
+from repeater.passwords import password_matches, is_password_hash, run_password_job, PasswordBusy
 
 # ACL roles come from openhop_core, which mirrors firmware
 # ``src/helpers/ClientACL.h``: the role is the LOW TWO BITS of the permissions
@@ -54,6 +54,9 @@ REFUSED_GUESTS = "guests_refused"
 REFUSED_REPLAY = "replay"
 REFUSED_FULL = "acl_full"
 REFUSED_NO_PASSWORDS = "no_passwords"
+# OpenCoreHop: a hashed password could not be checked now (one check at a time), or the
+# passwords changed while it was. Not a wrong password: it does not count against the sender.
+REFUSED_BUSY = "busy"
 
 
 def role_name(permissions: int) -> str:
@@ -190,7 +193,22 @@ def _wire_password(value: Optional[str]) -> str:
     only ever matches its first 15 bytes. Cut at a codepoint boundary, as the
     received bytes are decoded.
     """
+    if is_password_hash(value):
+        return value
     return str(value or "").encode("utf-8")[:15].decode("utf-8", errors="ignore")
+
+
+def _is_published_default(admin_password, typed: str) -> bool:
+    """Whether the admin password that ``typed`` just matched is a published default.
+
+    A plain password is read as it is configured. A hashed one cannot be read:
+    the password that matched it is then the one to look at.
+    """
+    if is_password_hash(admin_password):
+        return typed in WELL_KNOWN_ADMIN_PASSWORDS or typed in {
+            _wire_password(known) for known in WELL_KNOWN_ADMIN_PASSWORDS
+        }
+    return admin_password in WELL_KNOWN_ADMIN_PASSWORDS
 
 
 class ClientInfo:
@@ -794,6 +812,70 @@ class ACL:
             client.sync_since = sync_since
             logger.debug(f"Stored sync_since={sync_since} for client")
 
+    def _login_passwords(self, target_identity_config):
+        config = target_identity_config or {}
+        settings = config.get("settings") if config.get("type") == "room_server" else None
+        if settings is not None:
+            return (
+                settings.get("admin_password") or "",
+                settings.get("guest_password") or "",
+                self.ro_password,
+                self.allow_read_only,
+            )
+        return self.admin_password, self.guest_password, self.ro_password, self.allow_read_only
+
+    async def authenticate_client_async(
+        self, client_identity, shared_secret, password, timestamp, **kwargs
+    ):
+        """Verify outside the radio loop and ACL lock; commit only unchanged authority."""
+        success, permissions, _refusal = await self.authenticate_client_explained_async(
+            client_identity, shared_secret, password, timestamp, **kwargs
+        )
+        return success, permissions
+
+    async def authenticate_client_explained_async(
+        self, client_identity, shared_secret, password, timestamp, **kwargs
+    ):
+        """``authenticate_client_async``, and why it refused (a ``REFUSED_*`` value)."""
+        target_config = kwargs.get("target_identity_config")
+        with self._lock:
+            snapshot = self._login_passwords(target_config)
+
+        def verify():
+            admin, guest, readonly, _ = snapshot
+            # OpenCoreHop: by radio a plain password is its first 15 bytes
+            # (_wire_password), here as in _authenticate_client_locked.
+            admin_ok = password_matches(password, _wire_password(admin))
+            ro_ok = (
+                not admin_ok
+                and (target_config or {}).get("type") != "room_server"
+                and password_matches(password, readonly)
+            )
+            guest_ok = (
+                not admin_ok and not ro_ok and password_matches(password, _wire_password(guest))
+            )
+            return admin_ok, ro_ok, guest_ok
+
+        try:
+            matches = await run_password_job(verify)
+        except PasswordBusy:
+            return False, 0, REFUSED_BUSY
+        with self._lock:
+            if snapshot != self._login_passwords(target_config):
+                return False, 0, REFUSED_BUSY
+            self._retry_failed_load_locked()
+            kwargs.pop("target_identity_hash", None)
+            self._refusal = None
+            success, permissions = self._authenticate_client_locked(
+                client_identity,
+                shared_secret,
+                password,
+                timestamp,
+                _verified_matches=matches,
+                **kwargs,
+            )
+            return success, permissions, None if success else self._refusal
+
     def authenticate_client(
         self,
         client_identity: Identity,
@@ -852,6 +934,7 @@ class ACL:
         sync_since: int = None,
         target_identity_name: str = None,
         target_identity_config: dict = None,
+        _verified_matches=None,
     ) -> tuple[bool, int]:
 
         target_identity_config = target_identity_config or {}
@@ -965,10 +1048,17 @@ class ACL:
         # OpenCoreHop: by radio a password is its first 15 bytes, on both sides
         # (see _wire_password). The whole configured value was compared, so a
         # longer admin or guest password could never log in, whatever the user
-        # typed. The web console still asks for the password in full.
+        # typed. The web console still asks for the password in full. A hashed
+        # password (openHop's Argon2id storage) is compared as it is: it could
+        # only be created within 15 bytes.
         admin_wire = _wire_password(admin_pwd)
         guest_wire = _wire_password(guest_pwd)
-        if password_matches(password, admin_wire) and admin_pwd in WELL_KNOWN_ADMIN_PASSWORDS:
+        admin_ok = (
+            _verified_matches[0]
+            if _verified_matches is not None
+            else password_matches(password, admin_wire)
+        )
+        if admin_ok and _is_published_default(admin_pwd, password):
             # OpenCoreHop: the password everyone can read in config.yaml.example is not a
             # password. Until the operator sets their own, nobody administers this node by radio.
             logger.warning(
@@ -978,14 +1068,22 @@ class ACL:
             )
             self._refusal = REFUSED_DEFAULT_PASSWORD
             return False, 0
-        if password_matches(password, admin_wire):
+        if admin_ok:
             permissions = PERM_ACL_ADMIN
             logger.info(f"Admin password validated for '{target_identity_name or 'unknown'}'")
-        elif not is_room_server and password_matches(password, self.ro_password):
+        elif not is_room_server and (
+            _verified_matches[1]
+            if _verified_matches is not None
+            else password_matches(password, self.ro_password)
+        ):
             # MeshCore 1.19 repeater: admin, then read-only, then guest.
             permissions = PERM_ACL_READ_ONLY
             logger.info(f"Read-only password validated for '{target_identity_name or 'unknown'}'")
-        elif password_matches(password, guest_wire):
+        elif (
+            _verified_matches[2]
+            if _verified_matches is not None
+            else password_matches(password, guest_wire)
+        ):
             # Firmware splits the guest password by server type. simple_repeater
             # grants GUEST (may fetch base telemetry, may not change settings);
             # simple_room_server grants READ_WRITE (may post and read messages).

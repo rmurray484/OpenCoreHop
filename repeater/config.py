@@ -318,10 +318,19 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     try:
         with open(config_path) as f:
             config = yaml.safe_load(f) or {}
-            config = normalize_modem_config(config)
             logger.info(f"Loaded config from {config_path}")
     except Exception as e:
         raise ConfigurationError(f"Failed to load configuration from {config_path}: {e}") from e
+
+    from repeater.credential_store import PasswordStorageError, prepare_startup
+
+    try:
+        prepare_startup(config, str(config_path))
+    except PasswordStorageError as exc:
+        # Retain only the existing HTTP bind settings for restricted recovery.
+        exc.recovery_http = dict(config.get("http") or {})
+        raise
+    config = normalize_modem_config(config)
 
     _warn_conflicting_enable_pins("sx1262", config.get("sx1262"))
     radios = config.get("radios")
@@ -361,7 +370,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             "inform_interval_seconds": 30,
             "request_timeout_seconds": 10,
             "verify_tls": True,
-            "api_token": None,
+            "api_token": None,  # nosec B105 # unset credential
             "cert_store_dir": "/etc/openhop_repeater/glass",
         }
 
@@ -381,7 +390,7 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
             "endpoint": "/api/stats",
             "scheme": "http",
             "username": "admin",
-            "password": None,
+            "password": None,  # nosec B105 # unset credential
             "stale_after_seconds": 10.0,
             "retain_sentences": 25,
             "validate_checksum": True,
@@ -412,11 +421,11 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
         )
         config["repeater"]["security"] = {
             "max_clients": 32,  # firmware MAX_CLIENTS
-            "admin_password": None,
-            "guest_password": None,
-            "ro_password": None,
+            "admin_password": None,  # nosec B105 # unset credential
+            "guest_password": None,  # nosec B105 # unset credential
+            "ro_password": None,  # nosec B105 # unset credential
             "allow_read_only": False,
-            "jwt_secret": None,
+            "jwt_secret": None,  # nosec B105 # unset credential
             "jwt_expiry_minutes": 60,
             "remember_days": 30,
         }
@@ -810,7 +819,7 @@ def _checked_modem_sync_word(sync_word: int, board_config: dict, radio_type: str
     return sync_word
 
 
-def get_radio_for_board(board_config: dict):
+def get_radio_for_board(board_config: dict, *, initialize_native: bool = True):
     board_config = normalize_modem_config(board_config)
 
     @overload
@@ -957,7 +966,7 @@ def get_radio_for_board(board_config: dict):
             combined_config["gpio_manager"] = ch341_gpio
         radio = SX1262Radio(**combined_config)
 
-        if hasattr(radio, "_initialized") and not radio._initialized:
+        if initialize_native and hasattr(radio, "_initialized") and not radio._initialized:
             try:
                 radio.begin()
             except RuntimeError as e:
@@ -1248,6 +1257,27 @@ def _merge_radio_entry(global_config: dict, entry: dict) -> dict:
     # Hint for CH341 path: do not install process-global SPI/GPIO defaults.
     merged["_ch341_per_instance"] = True
     return merged
+
+
+def modem_tcp_token_status(config: dict) -> dict:
+    """Report presence, never the token, from the normalized config before redaction."""
+
+    def configured(board: dict) -> bool:
+        tcp = board.get("modem_tcp")
+        return isinstance(tcp, dict) and bool(tcp.get("token"))
+
+    by_radio = {}
+    entries = config.get("radios")
+    if isinstance(entries, list):
+        for entry in entries:
+            try:
+                board = _merge_radio_entry(config, entry)
+            except ValueError:
+                # Incomplete entries must not break the rest of the stats response.
+                continue
+            if str(board.get("radio_type")).strip().lower() == "modem_tcp":
+                by_radio[board["_radio_id"]] = configured(board)
+    return {"top_level": configured(config), "by_radio": by_radio}
 
 
 @lru_cache(maxsize=32)
@@ -1867,6 +1897,24 @@ def _describe_radio_config(board_config: dict) -> str:
     return " ".join(parts)
 
 
+def _lease_board(board: dict) -> dict:
+    """Keep the applied endpoint, not editable settings, for private lease recovery."""
+    normalized = normalize_modem_config(board, warn=False)
+    kind = str(normalized.get("radio_type") or "none").strip().lower()
+    fields = ["radio"]
+    if kind in ("sx1262", "sx1262_ch341"):
+        fields.append("sx1262")
+        if kind == "sx1262_ch341":
+            fields.append("ch341")
+    elif kind in ("modem_tcp", "modem_usb"):
+        fields.append(kind)
+    return {
+        "radio_type": kind,
+        "_ch341_per_instance": True,
+        **{k: copy.deepcopy(normalized[k]) for k in fields if k in normalized},
+    }
+
+
 def build_radio_stack(config: dict):
     """Build single- or multi-radio stack for the repeater.
 
@@ -1912,6 +1960,7 @@ def build_radio_stack(config: dict):
 
         pairs = []
         profiles = []
+        applied_boards = {}
         for entry in radios_cfg:
             merged = _merge_radio_entry(config, entry)
             rid = merged.pop("_radio_id")
@@ -1919,12 +1968,15 @@ def build_radio_stack(config: dict):
                 logger.debug("Resolved radio %r: %s", rid, _describe_radio_config(merged))
             physical = get_radio_for_board(merged)
             pairs.append((physical, rid))
+            applied_boards[rid] = _lease_board(merged)
             profile = _radio_air_profile(merged, rid)
             if profile is not None:
                 profiles.append(profile)
 
         default_id = str(default_radio) if default_radio else pairs[0][1]
         radio = FabricRadio(radios=pairs, default_radio_id=default_id)
+        # Private only: meta is published and must not contain device settings.
+        radio._lease_boards = applied_boards
         _apply_fabric_tx_mode(radio.fabric, tx_mode)
 
         meta.update(
@@ -1953,6 +2005,7 @@ def build_radio_stack(config: dict):
             ) from exc
         rid = str(default_radio or "radio0")
         radio = FabricRadio(radio=physical, radio_id=rid, default_radio_id=rid)
+        radio._lease_boards = {rid: _lease_board(config)}
         _apply_fabric_tx_mode(radio.fabric, tx_mode)
         if single_profile is not None:
             single_profile = dict(single_profile, radio_id=rid)

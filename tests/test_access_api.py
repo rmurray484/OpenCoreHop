@@ -214,6 +214,15 @@ async def test_a_device_hosted_here_is_named_though_no_radio_ever_heard_it(db, r
 def test_what_the_operator_does_from_the_console_is_written_too(db, request_ctx, monkeypatch):  # noqa: F811
     # The admin password is changed below: openHop keeps that to the owner's own session.
     monkeypatch.setattr("repeater.web.api_endpoints.is_owner_session", lambda: True)
+    # ... and checks again, under the write lock, that this session's token still stands.
+    import cherrypy
+
+    monkeypatch.setitem(
+        cherrypy.config,
+        "jwt_handler",
+        type("Handler", (), {"verify_jwt": staticmethod(lambda token: {"sub": "admin"})})(),
+    )
+    request_ctx.headers = {"Authorization": "Bearer a-token-that-stands"}
     """A key given a role or removed from the list, a command typed in the terminal:
     the device's log says it was the console, and who."""
     from types import SimpleNamespace

@@ -81,6 +81,7 @@ def test_the_dashboard_save_does_the_same(tmp_path):
     manager = ConfigManager.__new__(ConfigManager)
     manager.config_path = str(path)
     config = {"repeater": {"identity_file": _key_file(tmp_path), "identity_key": KEY}}
+    manager.config = config  # where openHop's password diagnostics are kept
     assert manager._persist_config(config, normalize_modem=False)
     assert _mode(path) == 0o640
     assert "identity_key" not in yaml.safe_load(path.read_text())["repeater"]

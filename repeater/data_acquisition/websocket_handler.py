@@ -20,6 +20,8 @@ from ws4py.server.cherrypyserver import WebSocketPlugin, WebSocketTool
 
 from .guarded_websocket import GuardedWebSocket
 
+from repeater.web.auth.live import LiveAuthorization
+
 logger = logging.getLogger("WebSocket")
 
 # Suppress noisy ws4py error logs for normal disconnections (ConnectionResetError, etc.)
@@ -117,6 +119,10 @@ class _Outbox:
         if client not in _connected_clients:
             return
         try:
+            # openHop: a credential revoked since the connection opened (password
+            # changed, token removed) ends it. Checked here, by the one thread that writes.
+            if not client._authorized():
+                return
             with client.io_lock:
                 client.send(message)
         except Exception as exc:
@@ -187,6 +193,7 @@ class PacketWebSocket(GuardedWebSocket):
                         self.close(code=1008, reason="unauthorized")
                         return
                     self.user = payload.get("sub")
+                    self._authorization = LiveAuthorization("jwt", token)
                     _connected_clients.add(self)
                     logger.info(
                         f"WebSocket connected ({self.user or 'unknown user'}). Total clients: {len(_connected_clients)}"
@@ -201,6 +208,7 @@ class PacketWebSocket(GuardedWebSocket):
                 token_info = token_manager.verify_token(api_token)
                 if token_info:
                     self.user = f"api_token:{token_info.get('name', 'unknown')}"
+                    self._authorization = LiveAuthorization("api_token", api_token)
                     _connected_clients.add(self)
                     logger.info(
                         f"WebSocket connected (API token: {token_info.get('name', 'unknown')}). Total clients: {len(_connected_clients)}"
@@ -222,6 +230,8 @@ class PacketWebSocket(GuardedWebSocket):
 
     def received_message(self, message):
         """Handle messages from client"""
+        if not self._authorized():
+            return
         try:
             data = json.loads(str(message))
             if data.get("type") == "ping":
@@ -232,6 +242,14 @@ class PacketWebSocket(GuardedWebSocket):
                 pass
         except Exception as exc:
             logger.debug(f"Ignoring malformed WebSocket message: {exc}")
+
+    def _authorized(self):
+        authorization = getattr(self, "_authorization", None)
+        if authorization is not None and authorization.valid():
+            return True
+        _connected_clients.discard(self)
+        self.close(code=1008, reason="unauthorized")
+        return False
 
 
 def broadcast_packet(packet_data: dict):

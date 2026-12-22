@@ -13,7 +13,7 @@ import openhop_core
 from repeater import __version__ as repeater_version
 from repeater.config import AGC_RESET_INTERVAL_MAX_SEC, agc_reset_interval_error
 from repeater.config_manager import _CONFIG_WRITE_LOCK, ConfigManager
-from repeater.passwords import password_matches, validate_password
+from repeater.passwords import password_matches, is_password_hash, validate_password
 from repeater.radio_pending import pending_radio_configuration
 from repeater.utils_packet import resolve_advert_location
 
@@ -44,6 +44,8 @@ _LEADING_NUMBER = re.compile(r"\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 def _pw15(value) -> bytes:
+    if is_password_hash(value):
+        return value
     return str(value or "").encode("utf-8")[:_PASSWORD_BYTES]
 
 
@@ -704,9 +706,10 @@ class MeshCLI:
         if param == "lon":
             return f"> {self._decimal(settings.get('longitude', 0.0))}"
         if param == "guest.password":
-            return f"> {settings.get('guest_password') or ''}"
+            # A hashed password (openHop's Argon2id storage) is never read back.
+            return f"> {self._password_readback(settings.get('guest_password'))}"
         if param == "ro.password":
-            return f"> {settings.get('ro_password') or ''}"
+            return f"> {self._password_readback(settings.get('ro_password'))}"
         if param == "advert.loc":
             return self._cmd_get(param)  # reads this room's own policy
         if param == "allow.read.only":
@@ -1027,7 +1030,7 @@ class MeshCLI:
             "http start": "Start the HTTP server.",
             "http stop": "Stop the HTTP server.",
             "ver": "Show repeater version and identity type.",
-            "password": "password <new_password> \u2014 Change the admin password.",
+            "password": "password <new_password> \u2014 Change the admin password.",  # nosec B105 # CLI help text
             "tempradio": (
                 "tempradio <freq_mhz>,<bw_khz>,<sf>,<cr>,<timeout_mins>\n"
                 "  Apply temporary radio parameters that revert after timeout.\n"
@@ -1155,7 +1158,10 @@ class MeshCLI:
             saved = self._save_login_password("admin_password", new_password, check)
             if not saved:
                 logger.error("Failed to save password: config save failed")
-            return self._password_reply(saved, f"password now: {new_password}")
+            reply = (
+                "Password updated" if self._hashing_enabled() else f"password now: {new_password}"
+            )
+            return self._password_reply(saved, reply)
         except Exception as e:
             logger.error(f"Failed to save password: {e}")
             return "Error: Failed to save password"
@@ -1172,21 +1178,6 @@ class MeshCLI:
         if create:
             return self.repeater_config.setdefault("security", {}), ["repeater"]
         return self._get_security_config(), ["repeater"]
-
-    # OpenCoreHop: openHop's rule (their pull request 659) and their sentence. Firmware
-    # would keep the first 15 bytes without a word; a refusal tells the admin, and never
-    # stores a character cut in half.
-    REFUSED_TOO_LONG = (
-        "Error: password must fit within 15 UTF-8 bytes and contain no NUL; "
-        "previous settings remain active"
-    )
-
-    def _validate_login_password(self, value, key):
-        try:
-            validate_password(value, key)
-        except ValueError:
-            return self.REFUSED_TOO_LONG
-        return None
 
     def _save_login_password(self, key, value, check):
         error = self._validate_login_password(value, key)
@@ -1306,6 +1297,34 @@ class MeshCLI:
         if saved is _NOT_ACTIVE:
             return "Error: saved, but not active until restart"
         return ok_reply
+
+    def _hashing_enabled(self):
+        return self.config.get("repeater", {}).get("security", {}).get("hash_passwords") is True
+
+    def _validate_login_password(self, value, key):
+        from repeater.credential_store import PasswordStorageError
+        from repeater.password_diagnostics import set_storage_error
+
+        path = (
+            (
+                "identities.room_servers.settings"
+                if self.identity_type == "room_server"
+                else "repeater.security"
+            )
+            + "."
+            + key
+        )
+        try:
+            validate_password(value, path)
+        except ValueError:
+            set_storage_error(self.config, PasswordStorageError("invalid_password", path))
+            return "Error: password must fit within 15 UTF-8 bytes and contain no NUL; previous settings remain active"
+        return None
+
+    def _password_readback(self, value):
+        if self._hashing_enabled() or is_password_hash(value):
+            return "(set)" if value else "(unset)"
+        return value or ""
 
     def _set_ro_password(self, value: str) -> str:
         """``set ro.password [pw]``: the read-only password; blank clears it.
@@ -1526,7 +1545,7 @@ class MeshCLI:
 
         elif param == "ro.password":
             settings, _ = self._password_home()
-            return f"> {(settings or {}).get('ro_password') or ''}"
+            return f"> {self._password_readback((settings or {}).get('ro_password'))}"
 
         elif param == "name":
             return f"> {self._get_node_name()}"
@@ -1577,7 +1596,7 @@ class MeshCLI:
         elif param == "guest.password":
             settings, _ = self._password_home()
             guest_pw = (settings or {}).get("guest_password") or ""
-            return f"> {guest_pw}"
+            return f"> {self._password_readback(guest_pw)}"
 
         elif param == "owner.info":
             # Stored with line breaks; firmware gives the "|" back.

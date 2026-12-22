@@ -37,6 +37,7 @@ from repeater.data_acquisition.glass_handler import GlassHandler
 from repeater.data_acquisition.gps_service import GPSService
 from repeater.engine import RepeaterHandler
 from repeater.exceptions import ConfigurationError
+from repeater.credential_store import PasswordStorageError
 from repeater.handler_helpers import (
     AdvertHelper,
     DiscoveryHelper,
@@ -160,6 +161,9 @@ class RepeaterDaemon:
         self._stop_requested = False
         self.radio_status = "unknown"
         self.radio_error = None
+        # {"holder": ..., "expires_at": ...} while a plugin holds the radio
+        # (see repeater.web.radio_lease). A checkpoint fences borrowers on restart.
+        self.radio_lease = None
         self._periodic_advert_last_sent: dict[str, float] = {}
         self._periodic_advert_state_loaded = False
 
@@ -419,6 +423,14 @@ class RepeaterDaemon:
             )
             logger.info(f"Initializing radio hardware... (radio_type={radio_type})")
             try:
+                if getattr(self, "config_path", None):
+                    from repeater.radio_handover import RadioLeaseStore, stop_managed_holder
+
+                    self._radio_lease_store = RadioLeaseStore(self.config, self.config_path)
+                    await asyncio.to_thread(
+                        self._radio_lease_store.recover,
+                        lambda holder: stop_managed_holder(self.config, self.config_path, holder),
+                    )
                 self.radio, self.radio_stack_meta = build_radio_stack(self.config)
                 meta = getattr(self, "radio_stack_meta", {}) or {}
                 if meta.get("fabric"):
@@ -663,9 +675,7 @@ class RepeaterDaemon:
                 self.repeater_handler.storage.advert_stats_getter = (
                     self.advert_helper.get_rate_limit_stats
                 )
-                self.repeater_handler.storage.modem_status_getter = lambda: disconnected_modems(
-                    self.config, self.radio
-                )
+                self.repeater_handler.storage.modem_status_getter = self._disconnected_modems
 
             # Set up discovery handler if enabled
             allow_discovery = self.config.get("repeater", {}).get("allow_discovery", True)
@@ -1025,6 +1035,33 @@ class RepeaterDaemon:
         Returning ``None`` lets Core use its generic protocol fallback.
         """
         return resolve_max_tx_power_dbm(self.radio, self._get_companion_radio_settings())
+
+    async def suspend_radio(
+        self,
+        holder: str = "",
+        *,
+        gfsk_tx: bool = False,
+        target=None,
+        pause_all: bool = False,
+        permitted=None,
+    ) -> None:
+        """Pause the mesh and lend a native radio or a brokered modem session."""
+        from repeater.radio_handover import suspend_radio
+
+        await suspend_radio(
+            self,
+            holder=holder,
+            gfsk_tx=gfsk_tx,
+            target=target,
+            pause_all=pause_all,
+            permitted=permitted,
+        )
+
+    async def resume_radio(self) -> str:
+        """Rebuild the radio after a lease; returns the new radio_status."""
+        from repeater.radio_handover import resume_radio
+
+        return await resume_radio(self)
 
     async def _load_companion_identities(self) -> None:
         """Load companion identities from config and create CompanionBridge + frame server for each."""
@@ -1691,6 +1728,17 @@ class RepeaterDaemon:
             logger.error(f"Failed to register text handler for '{name}': {e}")
             return False
 
+    def _disconnected_modems(self) -> list[str]:
+        """Report transport state, not the mesh TX stand-in, during a modem lease."""
+        from repeater.radio_handover import LeasedRadio
+
+        radio = self.radio
+        if isinstance(radio, LeasedRadio):
+            retained = getattr(self, "_leased_radio", None)
+            if retained is not None:
+                radio = retained
+        return disconnected_modems(self.config, radio)
+
     def get_stats(self) -> dict:
         stats = {}
 
@@ -1710,9 +1758,14 @@ class RepeaterDaemon:
         if self.sensor_manager:
             stats["sensors"] = self.sensor_manager.get_summary()
 
+        from repeater.password_diagnostics import password_storage_status
+
+        stats["password_storage"] = password_storage_status(self.config)
         stats["radio_status"] = self.radio_status
+        if self.radio_lease:
+            stats["radio_lease"] = dict(self.radio_lease)
         stats["mcp"] = self.mcp_service.health(details=True)
-        stats["modem_disconnected"] = disconnected_modems(self.config, self.radio)
+        stats["modem_disconnected"] = self._disconnected_modems()
         if self.radio_error:
             stats["radio_error"] = self.radio_error
 
@@ -2393,6 +2446,9 @@ class RepeaterDaemon:
             return
         self._shutdown_started = True
         logger.info("Shutdown: stopping services and releasing hardware")
+        lease_engine = getattr(self, "radio_lease_engine", None)
+        if lease_engine is not None:
+            lease_engine.shutdown()
 
         # Drain optional readers before taking away the caches/storage they own.
         self.mcp_service.stop_admission()
@@ -2488,6 +2544,9 @@ class RepeaterDaemon:
             logger.debug(f"CH341 reset skipped/failed: {e}")
 
         # Do not force-stop the event loop here; asyncio.run() owns loop lifecycle.
+        from repeater.passwords import close_password_worker
+
+        await self._shutdown_step("password worker", close_password_worker())
         logger.info("Shutdown: services stopped")
         self._report_lingering_threads()
         self._arm_exit_watchdog()
@@ -2734,6 +2793,10 @@ def main():
         asyncio.run(daemon.run())
     except KeyboardInterrupt:
         logger.info("Repeater stopped")
+    except PasswordStorageError as e:
+        from repeater.password_recovery import serve_recovery
+
+        serve_recovery(getattr(e, "recovery_http", {}), e)
     except ConfigurationError as e:
         # An actionable config problem, not a crash: report just the message.
         logger.error("Configuration error: %s", e)

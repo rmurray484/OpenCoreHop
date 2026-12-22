@@ -955,7 +955,7 @@ def _mcp_sdk_installed() -> bool:
 
 
 def _ensure_plugin_manager_service() -> bool:
-    """Root-only fallback; the sudo wrapper provisions normal native OTA."""
+    """Provision native service defaults through the just-installed package."""
     if os.geteuid() != 0 or is_buildroot() or is_container():
         return True
     # Resolve with a fresh isolated interpreter: this HTTP process still has
@@ -965,6 +965,10 @@ from importlib.metadata import distribution
 from pathlib import Path
 import subprocess
 import sys
+from repeater import service_utils
+provision = getattr(service_utils, 'ensure_native_allocator_default', None)
+if provision is not None:
+    provision()
 unit = Path(distribution('openhop_repeater').locate_file(
     'repeater/plugins/openhop-plugin-manager.service'))
 if not unit.is_file():
@@ -995,7 +999,7 @@ for action in ('daemon-reload', 'enable', 'restart'):
         )  # nosec B603
         return result.returncode == 0
     except OSError as exc:
-        logger.warning(f"[Update] Could not provision plugin-manager unit: {exc}")
+        logger.warning(f"[Update] Could not provision native service defaults: {exc}")
         return False
 
 
@@ -1159,7 +1163,7 @@ def _do_install() -> None:
         _cleanup_stale_dist_info()
         if not _ensure_plugin_manager_service():
             _state.append_line(
-                "[warning] Package updated, but optional plugin-manager service provisioning failed; inspect its service status or re-run manage.sh upgrade."
+                "[warning] Package updated, but native service-default/plugin-manager provisioning failed; inspect the install log or re-run manage.sh upgrade."
             )
         _state.append_line("[pyMC updater] Restarting service in 3 seconds…")
         time.sleep(3)

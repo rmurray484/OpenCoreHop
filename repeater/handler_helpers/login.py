@@ -6,11 +6,13 @@ This module processes login requests and manages authentication for all identiti
 
 import asyncio
 import logging
+import inspect
 import time
 
 from openhop_core.node.handlers.anon_request import AnonRateLimiter, AnonRequestHandler
 from openhop_core.node.handlers.login_server import LoginServerHandler
 from openhop_core.protocol.constants import PAYLOAD_TYPE_ANON_REQ
+from repeater.passwords import is_password_hash
 
 from .login_guard import GuardSettings, LoginGuard, current_packet, heard_from_packet
 
@@ -132,7 +134,7 @@ class LoginHelper:
                 # read it.
                 "allow_read_only": settings.get("allow_read_only", False),
                 # Firmware rooms have no read-only password.
-                "ro_password": None,
+                "ro_password": None,  # nosec B105 # unset credential
                 # OpenCoreHop: firmware 1.19 and openHop open a room that has no guest
                 # password to anyone, read and write. Here that is an explicit choice.
                 "open_without_guest_password": bool(
@@ -153,7 +155,8 @@ class LoginHelper:
                 "guest_password": guest_password,
                 "allow_read_only": security.get("allow_read_only", False),
                 "ro_password": security.get("ro_password") or None,
-                "open_without_guest_password": False,  # a room server's setting
+                # A room server's setting.
+                "open_without_guest_password": False,  # nosec B105 - a switch, not a password
             }
             if not admin_password and not guest_password:
                 logger.warning(
@@ -261,7 +264,21 @@ class LoginHelper:
                 # An ACL login preserves the room cursor. Keep the ACL's replay
                 # validation even though firmware skips it on this path.
                 sync_since = None
-            success, permissions, refusal = identity_acl.authenticate_client_explained(
+            # OpenCoreHop: the explained variants, for the access log. A hashed
+            # password (openHop) is verified off the radio loop.
+            check = identity_acl.authenticate_client_explained
+            if any(
+                is_password_hash(value)
+                for value in (
+                    identity_acl.admin_password,
+                    identity_acl.guest_password,
+                    identity_acl.ro_password,
+                )
+            ):
+                check = identity_acl.authenticate_client_explained_async
+            # Read now: the hashed path finishes later, maybe after another packet.
+            packet = current_packet.get()
+            authentication = check(
                 client_identity=client_identity,
                 shared_secret=shared_secret,
                 password=password,
@@ -273,25 +290,35 @@ class LoginHelper:
                 # "type" key must not authenticate as a repeater.
                 target_identity_config={"type": identity_type},
             )
-            packet = current_packet.get()
-            self.guard.record_login(
-                device_key,
-                client_key,
-                success=success,
-                refusal=refusal,
-                role=acl_role_name(permissions) if success else None,
-                holds_admin=holds_admin,
-                heard=heard_from_packet(packet) if packet is not None else None,
-            )
-            if success and identity_type == "room_server" and self.room_server_lookup:
-                room = self.room_server_lookup(hash_byte)
-                if room is not None and room.acl is identity_acl:
-                    room.defer_push_after_login()
-                    if already_active:
-                        room.refresh_login_activity(pubkey)
-                    else:
-                        room.reset_login_sync(pubkey, sync_since)
-            return success, permissions
+
+            def finish(result):
+                success, permissions, refusal = result
+                self.guard.record_login(
+                    device_key,
+                    client_key,
+                    success=success,
+                    refusal=refusal,
+                    role=acl_role_name(permissions) if success else None,
+                    holds_admin=holds_admin,
+                    heard=heard_from_packet(packet) if packet is not None else None,
+                )
+                if success and identity_type == "room_server" and self.room_server_lookup:
+                    room = self.room_server_lookup(hash_byte)
+                    if room is not None and room.acl is identity_acl:
+                        room.defer_push_after_login()
+                        if already_active:
+                            room.refresh_login_activity(pubkey)
+                        else:
+                            room.reset_login_sync(pubkey, sync_since)
+                return success, permissions
+
+            if inspect.isawaitable(authentication):
+
+                async def complete():
+                    return finish(await authentication)
+
+                return complete()
+            return finish(authentication)
 
         # The client's route as this identity knows it, from its PATH packets.
         # A direct login is answered along it, and a flood login forgets it, as

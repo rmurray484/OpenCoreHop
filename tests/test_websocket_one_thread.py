@@ -127,6 +127,17 @@ class Browser:
     def drop(self):
         self.dropped += 1
 
+    def _authorized(self):
+        # Its credential still stands (openHop revalidates it before each write).
+        return True
+
+
+class Admitted:
+    """A credential that still stands, for a PacketWebSocket put in the set by hand."""
+
+    def valid(self):
+        return True
+
 
 def wait_for(condition, seconds=3.0):
     end = time.time() + seconds
@@ -308,6 +319,7 @@ def test_an_instance_built_without_init_still_has_its_lock():
 def test_over_tls_a_message_is_handled_when_it_arrives_not_when_the_next_does(tls_pair, writer):
     node, browser = tls_pair
     ws = handler.PacketWebSocket(node)
+    ws._authorization = Admitted()
     handler._connected_clients.add(ws)
 
     browser.sendall(PING)
@@ -322,6 +334,7 @@ def test_over_tls_a_message_is_handled_when_it_arrives_not_when_the_next_does(tl
 def test_over_tls_several_messages_in_one_read_are_all_handled(tls_pair, writer):
     node, browser = tls_pair
     ws = handler.PacketWebSocket(node)
+    ws._authorization = Admitted()
     handler._connected_clients.add(ws)
 
     browser.sendall(PING * 5)  # one TLS record, five frames
@@ -341,6 +354,7 @@ def test_over_tls_many_threads_broadcast_while_the_browser_talks_and_the_stream_
 ):
     node, browser = tls_pair
     ws = handler.PacketWebSocket(node)
+    ws._authorization = Admitted()
     handler._connected_clients.add(ws)
     stop = time.time() + 1.0
     broken = []
@@ -413,6 +427,7 @@ def test_without_tls_a_message_is_still_handled(writer):
     node, browser = socket.socketpair()
     try:
         ws = handler.PacketWebSocket(node)
+        ws._authorization = Admitted()
         handler._connected_clients.add(ws)
         browser.sendall(PING)
         while readable(node, 0.2):  # the reading thread is called as long as bytes wait
@@ -444,6 +459,7 @@ def test_nothing_is_written_by_the_thread_that_has_something_to_say(writer):
 def test_the_answer_to_a_ping_goes_through_the_queue(writer):
     sock = Watched()
     ws = handler.PacketWebSocket(sock)
+    ws._authorization = Admitted()
     handler._connected_clients.add(ws)
 
     ws.received_message(json.dumps({"type": "ping"}))

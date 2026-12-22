@@ -515,6 +515,9 @@ class StorageCollector:
             ),
             "mode": self.config.get("repeater", {}).get("mode", "forward"),
         }
+        from repeater.password_diagnostics import password_storage_status
+
+        system_stats["password_storage"] = password_storage_status(self.config)
         if self.modem_status_getter is not None:
             system_stats["modem_disconnected"] = self.modem_status_getter()
         airtime_stats = _node_airtime_stats(self.repeater_handler)
@@ -629,7 +632,7 @@ class StorageCollector:
         *,
         publish: bool = True,
     ):
-        """Record noise floor to storage and defer network publishing to background tasks.
+        """Queue noise floor storage and defer network publishing to background tasks.
 
         ``radio_id`` is the radio the sample was read from, NULL on a
         single-radio node. Only the default radio's sample is published: the
@@ -638,7 +641,9 @@ class StorageCollector:
         work). The published record keeps its existing shape.
         """
         noise_record = {"timestamp": time.time(), "noise_floor_dbm": noise_floor_dbm}
-        self.sqlite_handler.store_noise_floor({**noise_record, "radio_id": radio_id})
+        self._submit_db(
+            self.sqlite_handler.store_noise_floor, {**noise_record, "radio_id": radio_id}
+        )
         if not publish:
             return
         self._last_noise_floor_dbm = noise_floor_dbm
@@ -667,13 +672,13 @@ class StorageCollector:
         *,
         publish: bool = True,
     ):
-        """Record a batch of CRC errors detected since last poll and defer publishing.
+        """Queue a batch of CRC errors detected since last poll and defer publishing.
 
         Publishing follows the same rule as ``record_noise_floor``: every radio's
         delta is stored, only the default radio's is published.
         """
         crc_record = {"timestamp": time.time(), "count": count}
-        self.sqlite_handler.store_crc_errors({**crc_record, "radio_id": radio_id})
+        self._submit_db(self.sqlite_handler.store_crc_errors, {**crc_record, "radio_id": radio_id})
         if not publish:
             return
         self._schedule_background(
@@ -884,19 +889,8 @@ class StorageCollector:
         return True
 
     def get_packet_type_stats(self, hours: int = 24) -> dict:
-        if self.rrd_handler is not None:
-            try:
-                rrd_stats = self.rrd_handler.get_packet_type_stats(hours)
-            except Exception as e:
-                logger.warning(
-                    f"RRDtool packet type stats failed; using SQLite fallback: {e}",
-                    exc_info=True,
-                )
-            else:
-                if rrd_stats:
-                    return rrd_stats
-
-            logger.warning("Falling back to SQLite for packet type stats")
+        # A rolling total includes the open minute. RRD rates cannot reconstruct
+        # that interval or gaps; use the same retained rows as the type chart.
         return self.sqlite_handler.get_packet_type_stats(hours)
 
     def get_route_stats(self, hours: int = 24, radio_profiles: Optional[list] = None) -> dict:
@@ -948,6 +942,16 @@ class StorageCollector:
 
     def cleanup_old_data(self, days: int = 7, companion_events_days: Optional[int] = None):
         self.sqlite_handler.cleanup_old_data(days, companion_events_days=companion_events_days)
+
+    async def cleanup_old_data_async(
+        self, days: int = 7, companion_events_days: Optional[int] = None
+    ):
+        """Prune on the storage writer without blocking radio interrupt handling."""
+        await asyncio.wrap_future(
+            self._db_executor.submit(
+                self.cleanup_old_data, days, companion_events_days=companion_events_days
+            )
+        )
 
     def get_noise_floor_history(
         self,

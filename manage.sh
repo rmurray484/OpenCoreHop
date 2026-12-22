@@ -1035,6 +1035,7 @@ if "$VENV_PYTHON" -I -m pip install \
     --upgrade \
     --no-cache-dir \
     "openhop_repeater[hardware] @ git+https://github.com/rmurray484/OpenCoreHop.git@${CHANNEL}"; then
+    "$VENV_PYTHON" -I -c 'from repeater import service_utils; provision = getattr(service_utils, "ensure_native_allocator_default", None); provision and provision()'
     # Use the just-installed distribution, never a caller checkout or cwd.
     PLUGIN_UNIT=$("$VENV_PYTHON" -I -c 'from importlib.metadata import distribution; print(distribution("openhop_repeater").locate_file("repeater/plugins/openhop-plugin-manager.service"))')
     if [[ -f "$PLUGIN_UNIT" ]]; then
@@ -1604,6 +1605,7 @@ if "$VENV_PYTHON" -I -m pip install \
     --upgrade \
     --no-cache-dir \
     "openhop_repeater[hardware] @ git+https://github.com/rmurray484/OpenCoreHop.git@${CHANNEL}"; then
+    "$VENV_PYTHON" -I -c 'from repeater import service_utils; provision = getattr(service_utils, "ensure_native_allocator_default", None); provision and provision()'
     # Use the just-installed distribution, never a caller checkout or cwd.
     PLUGIN_UNIT=$("$VENV_PYTHON" -I -c 'from importlib.metadata import distribution; print(distribution("openhop_repeater").locate_file("repeater/plugins/openhop-plugin-manager.service"))')
     if [[ -f "$PLUGIN_UNIT" ]]; then
@@ -2071,7 +2073,12 @@ validate_and_update_config() {
     local stripped_user="${config_file}.stripped"
     "$YQ_CMD" eval '... comments=""' "$config_file" > "$stripped_user" 2>/dev/null || cp "$config_file" "$stripped_user"
 
-    if "$YQ_CMD" eval-all '. as $item ireduce ({}; . * $item)' "$updated_example" "$stripped_user" > "$temp_merged" 2>/dev/null; then
+    if PASSWORD_SOURCE="$stripped_user" "$YQ_CMD" eval-all 'load(strenv(PASSWORD_SOURCE)) as $user |
+. as $item ireduce ({}; . * $item) |
+.repeater.security.hash_passwords = ($user.repeater.security.hash_passwords // false) |
+with(select($user.repeater.security.credentials_file != null and $user.repeater.security.credentials_file != "");
+  .repeater.security = ((.repeater.security | del(.admin_password) | del(.guest_password) | del(.ro_password)) *
+    ($user.repeater.security | with_entries(select(.key == "admin_password" or .key == "guest_password" or .key == "ro_password")))))' "$updated_example" "$stripped_user" > "$temp_merged" 2>/dev/null; then
         rm -f "$stripped_user"
         # Verify the merged file is valid YAML
         if "$YQ_CMD" eval '.' "$temp_merged" > /dev/null 2>&1; then

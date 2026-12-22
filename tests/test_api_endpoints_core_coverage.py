@@ -31,6 +31,22 @@ def _make_api(config=None):
     api.stats_getter = None
     api._config_path = "/tmp/test-config.yaml"
     api.config_manager = MagicMock()
+
+    def publish_import(updates, **kwargs):
+        from repeater.config_manager import ConfigManager
+
+        result = api.config_manager.update_and_save.return_value
+        if result.get("success") or result.get("saved"):
+            ConfigManager._apply_updates(api.config, updates)
+            api.config_manager.save_to_file()
+        return result
+
+    api.config_manager.update_and_save.return_value = {
+        "success": True,
+        "saved": True,
+        "live_updated": True,
+    }
+    api.config_manager.update_and_save.side_effect = publish_import
     return api
 
 
@@ -230,13 +246,11 @@ def test_fmt_hash_respects_path_hash_mode():
     assert api._fmt_hash(pubkey) == "0x192722"
 
 
-def test_process_counter_and_gauge_data():
+def test_process_gauge_data():
     api = _make_api()
 
-    counter = api._process_counter_data([None, 10, 13, 9], [1000, 2000, 3000, 4000])
     gauge = api._process_gauge_data([1, None, 3], [1000, 2000, 3000])
 
-    assert counter == [[1000, 0], [2000, 0], [3000, 3], [4000, 0]]
     assert gauge == [[1000, 1], [2000, 0], [3000, 3]]
 
 
@@ -760,6 +774,35 @@ def test_stats_omits_top_level_and_multi_radio_modem_tokens(cherrypy_ctx):
     assert config["radios"][0]["modem_tcp"]["token"] == "nested-secret"
 
 
+def test_stats_reports_tcp_token_presence_outside_editable_radio_config(cherrypy_ctx):
+    del cherrypy_ctx
+    config = {
+        "radio_type": "pymc_tcp",
+        "pymc_tcp": {"host": "root.local", "token": "root-secret"},
+        "radios": [
+            {"id": "a", "radio_type": "modem_tcp", "modem_tcp": {"token": "a-secret"}},
+            {"id": "b", "radio_type": "modem_tcp", "modem_tcp": {"token": "b-secret"}},
+            {"radio_id": "inherited", "pymc_tcp": {"host": "inherited.local"}},
+            {"id": "open", "modem_tcp": {"token": ""}},
+            {"id": "usb", "radio_type": "modem_usb"},
+        ],
+        "fabric": {"default_radio": "b", "tx_mode": "bridge"},
+    }
+    api = _make_api(config)
+    api.stats_getter = lambda: {}
+
+    result = api.stats()
+
+    assert result["modem_tcp_token_status"] == {
+        "top_level": True,
+        "by_radio": {"a": True, "b": True, "inherited": True, "open": False},
+    }
+    assert result["modem_tcp"] == {"host": "root.local"}
+    assert all("token" not in r.get("modem_tcp", {}) for r in result["radios"])
+    assert "-secret" not in str(result)
+    assert config["radios"][0]["modem_tcp"]["token"] == "a-secret"
+
+
 def test_stats_replaces_mqtt_broker_passwords_with_the_sentinel(cherrypy_ctx):
     del cherrypy_ctx
     mqtt_brokers = {"brokers": [{"name": "lan", "username": "u", "password": "mqtt-pw"}]}
@@ -958,7 +1001,7 @@ def test_config_import_updates_sections_and_preserves_redacted(cherrypy_ctx):
         }
     }
 
-    api.config_manager.update_and_save.return_value = {"ok": True}
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
     api.config_manager.save_to_file.return_value = True
 
     result = api.config_import()
@@ -1038,7 +1081,7 @@ def test_config_import_preserves_omitted_modem_tokens_but_accepts_replacements(c
             ],
         }
     }
-    api.config_manager.update_and_save.return_value = {"ok": True}
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
     api.config_manager.save_to_file.return_value = True
 
     result = api.config_import()
@@ -1151,6 +1194,46 @@ def test_config_import_radio_tokens_follow_ids_when_sections_are_omitted(cherryp
         {"id": radio_id, "radio_type": "modem_tcp", "modem_tcp": {"token": f"{radio_id}-secret"}}
         for radio_id in ("second", "first")
     ]
+
+
+@pytest.mark.parametrize(
+    ("stored_type", "incoming_type", "incoming_root", "kept"),
+    [
+        ({}, {}, {}, True),
+        ({}, {"radio_type": "modem_tcp"}, {}, True),
+        ({"radio_type": "modem_tcp"}, {}, {}, True),
+        ({}, {}, {"radio_type": "modem_usb"}, False),
+    ],
+    ids=["both-inherit", "incoming-explicit", "stored-explicit", "root-type-changed"],
+)
+def test_config_import_radio_token_follows_the_inherited_radio_type(
+    cherrypy_ctx, stored_type, incoming_type, incoming_root, kept
+):
+    request, _ = cherrypy_ctx
+    request.method = "POST"
+    request.user = {"username": "admin", "auth_type": "jwt"}
+    api = _make_api(
+        {
+            "radio_type": "modem_tcp",
+            "radios": [
+                {
+                    "id": "tcp",
+                    **stored_type,
+                    "modem_tcp": {"host": "old.local", "token": "stored-secret"},
+                }
+            ],
+        }
+    )
+    incoming = {
+        "id": "tcp",
+        **incoming_type,
+        "modem_tcp": {"host": "new.local", "token": "*** REDACTED ***"},
+    }
+    request.json = {"config": {**incoming_root, "radios": [incoming]}}
+
+    assert api.config_import()["success"] is True
+    expected = {"host": "new.local", "token": "stored-secret"} if kept else {"host": "new.local"}
+    assert api.config["radios"][0]["modem_tcp"] == expected
 
 
 def test_openapi_success_sets_content_type(cherrypy_ctx):
@@ -1629,7 +1712,7 @@ def test_config_import_invalid_identity_key_hex_is_skipped(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "POST"
     api = _make_api({"repeater": {"security": {}}})
-    api.config_manager.update_and_save.return_value = {"ok": True}
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
     api.config_manager.save_to_file.return_value = True
     request.json = {
         "config": {
@@ -2026,7 +2109,7 @@ def test_config_import_web_only_no_restart_required(cherrypy_ctx):
     request, _ = cherrypy_ctx
     request.method = "POST"
     api = _make_api({"web": {"site_name": "old"}})
-    api.config_manager.update_and_save.return_value = {"ok": True}
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
     api.config_manager.save_to_file.return_value = True
     request.json = {"config": {"web": {"site_name": "new", "cors_enabled": True}}}
 
@@ -2128,7 +2211,7 @@ def test_config_import_identity_redaction_preserves_by_name_for_room_servers(che
             }
         }
     )
-    api.config_manager.update_and_save.return_value = {"ok": True}
+    api.config_manager.update_and_save.return_value = {"success": True, "saved": True}
     api.config_manager.save_to_file.return_value = True
     request.json = {
         "config": {
@@ -2558,6 +2641,33 @@ def test_noise_floor_and_crc_endpoints(cherrypy_ctx):
     assert err["success"] is False
 
 
+def test_metrics_graph_data_keeps_rrd_packet_rates_through_steady_and_falling_traffic():
+    # RRDtool has already differentiated its COUNTER data sources on fetch.
+    api = _make_api()
+    raw = {
+        "data_source": "rrd",
+        "start_time": 0,
+        "end_time": 240,
+        "step": 60,
+        "timestamps": [0, 60, 120, 180],
+        "metrics": {
+            "rx_count": [10 / 60, 10 / 60, 5 / 60, None],
+            "tx_count": [4 / 60, 4 / 60, 1 / 60, None],
+            "drop_count": [6 / 60, 6 / 60, 4 / 60, None],
+            "avg_rssi": [-82, -81, -85, None],
+        },
+    }
+    _attach_storage(api, SimpleNamespace(get_metrics_data=MagicMock(return_value=raw)))
+    result = api.metrics_graph_data(metrics="rx_count,tx_count,drop_count,avg_rssi")
+    assert result["success"] is True
+    data = result["data"]
+    series = {s["type"]: s["data"] for s in data["series"]}
+    for name, values in raw["metrics"].items():
+        assert series[name] == [[i * 60_000, v or 0] for i, v in enumerate(values)]
+    assert data["counter_mode"] == "rate_per_second"
+    assert data["step"] == 60
+
+
 def test_metrics_graph_data_includes_policy_events(cherrypy_ctx):
     del cherrypy_ctx
     api = _make_api()
@@ -2625,6 +2735,8 @@ def test_metrics_graph_data_uses_sqlite_bucket_counts_without_counter_delta(cher
     assert series_by_type["rx_count"]["data"] == [[0, 2], [60000, 4]]
     assert series_by_type["avg_rssi"]["data"] == [[0, 0], [60000, -80.0]]
     assert out["data"]["data_source"] == "sqlite"
+    assert out["data"]["counter_mode"] == "bucket_count"
+    assert out["data"]["step"] == 60
 
 
 def test_metrics_graph_data_empty_sqlite_payload_is_successful(cherrypy_ctx):
@@ -2663,7 +2775,7 @@ def test_metrics_graph_data_empty_sqlite_payload_is_successful(cherrypy_ctx):
     assert out["data"]["data_source"] == "sqlite"
 
 
-def test_lbt_diagnostics_aligns_with_rrd_and_returns_correlations(cherrypy_ctx):
+def test_lbt_diagnostics_aligns_with_packet_history_and_returns_correlations(cherrypy_ctx):
     del cherrypy_ctx
     api = _make_api()
 
@@ -2673,6 +2785,17 @@ def test_lbt_diagnostics_aligns_with_rrd_and_returns_correlations(cherrypy_ctx):
                 "start_time": 60,
                 "end_time": 240,
                 "bucket_seconds": 60,
+                "rf_by_bucket": {
+                    60: {
+                        "rx_count": 10,
+                        "tx_count": 3,
+                        "drop_count": 7,
+                        "traffic_volume": 13,
+                        "packet_loss_rate_pct": 70.0,
+                        "avg_rssi": -80.0,
+                        "avg_snr": 8.0,
+                    },
+                },
                 "summary": {
                     "total_transmissions": 10,
                     "total_attempts": 14,
@@ -2789,18 +2912,6 @@ def test_lbt_diagnostics_aligns_with_rrd_and_returns_correlations(cherrypy_ctx):
                 ],
             }
         ),
-        get_rrd_data=MagicMock(
-            return_value={
-                "timestamps": [100, 160, 220],
-                "metrics": {
-                    "rx_count": [100, 110, 125],
-                    "tx_count": [50, 55, 70],
-                    "drop_count": [10, 11, 14],
-                    "avg_rssi": [-80.0, -90.0, -95.0],
-                    "avg_snr": [8.0, 2.0, -1.0],
-                },
-            }
-        ),
     )
     _attach_storage(api, storage)
 
@@ -2812,8 +2923,9 @@ def test_lbt_diagnostics_aligns_with_rrd_and_returns_correlations(cherrypy_ctx):
     buckets = out["data"]["buckets"]
     assert len(buckets) == 2
     assert "rf" in buckets[0]
-    assert buckets[0]["rf"]["traffic_volume"] >= 0
-    assert buckets[0]["rf"]["avg_snr"] is not None
+    assert buckets[0]["rf"]["traffic_volume"] == 13
+    assert buckets[0]["rf"]["avg_snr"] == 8.0
+    assert buckets[1]["rf"]["packet_loss_rate_pct"] is None
 
     correlations = out["data"]["correlations"]
     assert "retry_rate_vs_avg_snr" in correlations
@@ -3709,7 +3821,10 @@ def test_importing_a_masked_export_on_another_node_leaves_no_known_password(cher
 
     assert "*** REDACTED ***" not in json.dumps(other.config, default=lambda b: b.hex())
     room = other.config["identities"]["room_servers"][0]
-    assert "admin_password" not in room["settings"] and "guest_password" not in room["settings"]
+    # openHop's import now fills a masked room password from the room this node already
+    # has; with no such room, that is "no password" (None), never the mask.
+    assert not room["settings"].get("admin_password")
+    assert not room["settings"].get("guest_password")
     assert "api_token" not in other.config["glass"]
     assert other.config["repeater"]["security"]["admin_password"] == "other-admin"
 

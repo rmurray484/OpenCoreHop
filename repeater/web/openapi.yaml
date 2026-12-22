@@ -46,6 +46,8 @@ tags:
     description: Noise floor monitoring
   - name: CAD Calibration
     description: Channel Activity Detection calibration
+  - name: Radio Lease
+    description: Lend the LoRa chip to a plugin for a short time (the mesh pauses meanwhile)
   - name: Adverts
     description: Advertisement and contact management
   - name: Transport Keys
@@ -66,6 +68,69 @@ tags:
     description: Owner-only native MCP status and scoped per-agent credentials
 
 paths:
+  /password_storage:
+    get:
+      tags: [System]
+      summary: Check readiness to enable local password hashing
+      description: >-
+        Requires a current password-derived Web JWT in the Authorization header.
+        API keys and query-string JWTs are not accepted. Reads current repeater and
+        room credentials and probes storage without changing credential files.
+        Only safe field paths, byte lengths and check outcomes are returned.
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Preflight results (can_enable is false if any check failed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasswordStorageResponse'
+        '401':
+          description: Not authenticated
+        '403':
+          description: Current owner Web session required
+    post:
+      tags: [System]
+      summary: Enable hashing after repeating all preflight checks
+      description: >-
+        Requires a current owner Web JWT. Repeats preflight under the configuration
+        write lock and commits using the existing credential migration. Failed
+        checks cannot enable hashing. Backup acknowledgement is required; OpenHop
+        cannot verify or delete offline or cloud backups. Success invalidates old
+        Web and MCP sessions; sign in again using the same password.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [acknowledge_backups]
+              properties:
+                acknowledge_backups:
+                  type: boolean
+                  enum: [true]
+      responses:
+        '200':
+          description: Hashes committed; sign in again
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasswordStorageResponse'
+        '400':
+          description: Backup acknowledgement missing or invalid request
+        '401':
+          description: Not authenticated
+        '403':
+          description: Current owner Web session required
+        '409':
+          description: Preflight or commit failed; hashing was not enabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasswordStorageResponse'
   /mcp/settings:
     get:
       tags: [MCP]
@@ -587,11 +652,35 @@ paths:
                   core_version:
                     type: string
                     example: "0.5.0"
+                  modem_tcp_token_status:
+                    $ref: '#/components/schemas/ModemTcpTokenStatus'
                   modem_disconnected:
                     type: array
                     description: Configured USB/TCP radio labels whose live modem link is down; empty when connected or not configured.
                     items:
                       type: string
+                  radio_status:
+                    type: string
+                    enum: [unknown, ok, degraded, disabled, leased]
+                    description: State of the radio hardware. `leased` while a plugin holds a radio lease.
+                  radio_error:
+                    type: string
+                    description: Why the radio is degraded, when it is.
+                  radio_lease:
+                    type: object
+                    description: Present only while the radio is lent out or being given back.
+                    properties:
+                      state:
+                        type: string
+                        enum: [leased, restoring]
+                      holder:
+                        type: string
+                        example: gdfu.updater
+                      expires_at:
+                        type: number
+                        description: Unix time the lease expires unless renewed.
+                      acquired_at:
+                        type: number
                   sensors:
                     $ref: '#/components/schemas/SensorSummary'
                   mcp:
@@ -1633,7 +1722,10 @@ paths:
     get:
       tags: [Packets]
       summary: Get packet type statistics
-      description: Statistics broken down by packet type
+      description: >-
+        Counts retained SQLite packet records by type over the requested window,
+        including the open interval. Uses the same source as /packet_type_graph_data
+        even when RRDtool is enabled for graphs.
       parameters:
         - name: hours
           in: query
@@ -1960,11 +2052,15 @@ paths:
       summary: Get system metrics graph data
       description: |
         Returns time-series data for system metrics like packet counts, RSSI, SNR, etc.
+        For rx_count, tx_count and drop_count, RRDtool returns packets per second
+        and SQLite returns packets per step. Divide bucket counts by step before
+        converting to an hourly rate. Do not difference successive samples.
 
         Available metrics:
         - rx_count: Received packets
         - tx_count: Transmitted packets
         - drop_count: Dropped packets
+        - policy_events: Policy events per step, independent of counter_mode
         - avg_rssi: Average RSSI (dBm)
         - avg_snr: Average SNR (dB)
         - avg_length: Average packet length
@@ -2003,12 +2099,21 @@ paths:
                   data:
                     type: object
                     properties:
+                      data_source:
+                        type: string
+                        enum: [rrd, sqlite]
+                      counter_mode:
+                        type: string
+                        enum: [rate_per_second, bucket_count]
+                        description: Units of the RX, TX and drop series only.
                       start_time:
                         type: integer
                       end_time:
                         type: integer
                       step:
                         type: integer
+                        minimum: 1
+                        description: Source sample duration in seconds.
                       timestamps:
                         type: array
                         items:
@@ -2025,7 +2130,12 @@ paths:
                             data:
                               type: array
                               items:
-                                type: number
+                                type: array
+                                description: Pair of Unix timestamp in milliseconds and sample value.
+                                minItems: 2
+                                maxItems: 2
+                                items:
+                                  type: number
 
   /lbt_diagnostics:
     get:
@@ -2037,6 +2147,8 @@ paths:
 
         Notes:
         - LBT total attempts are derived as `lbt_attempts + 1` from stored packet metadata.
+        - Node-wide RF counts and signal averages use all packet rows in the same
+          time bucket. Only TX-path rows contribute to LBT attempts and retries.
         - Buckets are bounded and aggregated server-side for efficient dashboard refresh.
         - On a node with two or more radios the response also carries `radios`, the same
           summary and bucket shape per radio, counting physical transmissions.
@@ -2272,6 +2384,298 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SuccessResponse'
+
+  /radio_lease:
+    get:
+      tags: [Radio Lease]
+      summary: Radio lease state
+      description: |
+        On Fabric use data.radios to select by exact radio_id. The idle aggregate
+        has radio_type fabric and no hardware block. Capability flags are cached,
+        not active probes. Check idle state before acquiring. Do not bypass a lease.
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      responses:
+        '200':
+          description: Lease state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RadioLeaseStatus'
+
+  /radio_lease/acquire:
+    post:
+      tags: [Radio Lease]
+      summary: Borrow the radio
+      description: |
+        One lease per repeater. On Fabric name exactly one radio; only that
+        endpoint pauses unless pause_all is true. A legacy single always pauses.
+        In-flight mesh TX gets up to 5 s to drain. Routes are never redirected.
+        Native hardware is closed and handed over via the selected hardware block.
+        A `modem_usb` or `modem_tcp` uses its existing serial handle or socket
+        with a managed GDFU API token.
+        Modem sessions are RX only unless the owner explicitly requests TX. The lease ends when it is released, when
+        it expires without renewal, or when the holder plugin is stopped through
+        the plugin API. Expiry stops the managed borrower and confirms closure before
+        reopening the chip. A private checkpoint fences any old borrower on restart.
+        The lease is bound to the authenticated caller. Protocol 2 is required.
+        A timed-out operation stays tracked; query status before retrying.
+        Restoration failures retain the lease and retry, rather than reporting success.
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [holder, confirm_mesh_suspend, protocol_version]
+              properties:
+                protocol_version:
+                  type: integer
+                  enum: [2]
+                holder:
+                  type: string
+                  description: Running managed plugin id of the borrower; the lease is released when that plugin is stopped.
+                  example: gdfu.updater
+                ttl_s:
+                  type: integer
+                  minimum: 30
+                  maximum: 300
+                  default: 120
+                  description: Lease length in seconds; values outside the range are clamped.
+                confirm_mesh_suspend:
+                  type: boolean
+                  description: Must be true even when only the selected radio pauses.
+                radio_id:
+                  type: string
+                  description: Exact ID from radios, required when requires_radio_id is true. Omit for legacy single radios.
+                pause_all:
+                  type: boolean
+                  default: false
+                  description: Suspend mesh ingress and transmission across all fabric members. Only the named radio is lent.
+                gfsk_tx:
+                  type: boolean
+                  default: false
+                  description: Opt into authenticated preset-3 modem TX/RX; not supported on native leases or in no_tx mode.
+      responses:
+        '200':
+          description: Radio lent out
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RadioLease'
+        '400':
+          description: Missing confirmation or required ID, invalid holder, ID or options
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadioLeaseError'
+        '404':
+          description: Unknown radio ID
+        '403':
+          description: Principal or modem transmit policy denied the request
+        '409':
+          description: |
+            Already lent, CAD calibration or a spectrum sweep running, radio type
+            that cannot be lent, or a transmission that did not drain in time.
+            radio_busy also covers a definitive modem channel-busy rejection after
+            bounded ENTER retries and confirmed LoRa handback. lease_cancelled
+            indicates that the borrower lost permission while acquiring.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadioLeaseError'
+        '503':
+          description: Borrower closure or radio restore failed; lease retained for retry.
+        '504':
+          description: Operation still pending; query lease state before retrying.
+
+  /radio_lease/gfsk_tx:
+    post:
+      tags: [Radio Lease]
+      summary: Send one packet on an explicit GFSK duplex lease
+      description: |
+        Only the acquiring API token may send. Use one request at a time.
+        Status 0 confirms local TX and RX rearm, not a remote ACK. Read replies
+        with gfsk_rx. Do not automatically retry unconfirmed transmissions.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease_id, tag, packet]
+              properties:
+                lease_id: {type: string}
+                tag: {type: integer, minimum: 1, maximum: 65535, description: Strictly increasing for each lease}
+                packet: {type: string, minLength: 2, maxLength: 510, pattern: '^(?:[0-9a-fA-F]{2})+$'}
+      responses:
+        '200':
+          description: Checked local result; inspect data.status even on success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    properties:
+                      tag: {type: integer}
+                      status: {type: integer, enum: [0, 3, 4, 14, 16]}
+                      rearm_us: {type: integer, nullable: true, description: TX_DONE interrupt to RX mode confirmation}
+        '400': {description: Invalid tag or hex payload}
+        '403': {description: Wrong owner or TX not authorized}
+        '404': {description: No matching active lease}
+        '409': {description: Busy, expired, incompatible lease or tag already consumed}
+        '503': {description: Unconfirmed result; release before further TX}
+
+  /radio_lease/gfsk_rx:
+    post:
+      tags: [Radio Lease]
+      summary: Receive one packet on a managed RX or duplex modem lease
+      description: |
+        Only the acquiring API token for the active gdfu.updater lease can poll.
+        Repeater keeps the USB serial handle or TCP socket. An empty poll returns packet null.
+        No timestamps, raw modem commands or endpoint credentials are accepted.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease_id]
+              properties:
+                lease_id:
+                  type: string
+      responses:
+        '200':
+          description: One receive event or a bounded empty poll
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: {type: boolean}
+                  data:
+                    type: object
+                    properties:
+                      packet: {type: string, nullable: true, maxLength: 510, description: Hex bytes}
+                      rssi: {type: number, description: RssiSync in dBm}
+        '403': {description: Lease belongs to another principal}
+        '404': {description: No matching active lease}
+        '409': {description: Busy, expired or incompatible lease}
+        '503': {description: Modem disconnected or receive failed}
+
+  /radio_lease/renew:
+    post:
+      tags: [Radio Lease]
+      summary: Extend a radio lease
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease_id]
+              properties:
+                lease_id:
+                  type: string
+                ttl_s:
+                  type: integer
+                  minimum: 30
+                  maximum: 300
+                  default: 120
+      responses:
+        '200':
+          description: New expiry
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/RadioLease'
+        '404':
+          description: The lease is gone (released, expired or never existed)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadioLeaseError'
+
+  /radio_lease/release:
+    post:
+      tags: [Radio Lease]
+      summary: Give the radio back
+      description: |
+        Requires the acquiring principal and explicit hardware-closed acknowledgement.
+        Rebuilds the radio with the normal set-up and restarts RX. Idempotent:
+        releasing an unknown or expired lease succeeds with `released: false`.
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lease_id, radio_closed]
+              properties:
+                radio_closed:
+                  type: boolean
+                  description: Must be true after all borrower radio handles and workers have closed.
+                lease_id:
+                  type: string
+      responses:
+        '200':
+          description: Radio back with the repeater (or nothing to release)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      released:
+                        type: boolean
+                      state:
+                        type: string
+                        enum: [idle, acquiring, leased, restoring, restore_failed]
+                      radio_status:
+                        type: string
+                        description: "Only `ok` confirms a successful return. Failed restores answer 503 and retain the lease."
+        '503':
+          description: Borrower closure or radio restore failed; lease retained for retry.
+        '504':
+          description: Operation still pending; query lease state before retrying.
+        '403':
+          description: Lease belongs to another authenticated caller.
 
   /cad_calibration_stop:
     post:
@@ -6874,6 +7278,181 @@ components:
                 type: string
                 enum: [unknown]
   schemas:
+    PasswordStorageResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          required: [enabled, can_enable, credentials, checks, errors, warnings]
+          properties:
+            enabled:
+              type: boolean
+            can_enable:
+              type: boolean
+            sign_in_required:
+              type: boolean
+            restart_required:
+              type: boolean
+              description: Commit succeeded but a live ACL refresh needs a service restart.
+            credentials:
+              type: array
+              items:
+                type: object
+                required: [path, kind, utf8_bytes, limit]
+                properties:
+                  path:
+                    type: string
+                  kind:
+                    type: string
+                    enum: [plaintext, empty, hashed, invalid]
+                  utf8_bytes:
+                    type: integer
+                    nullable: true
+                  limit:
+                    type: integer
+                    enum: [15]
+            checks:
+              type: array
+              items:
+                type: object
+                required: [code, passed]
+                properties:
+                  code:
+                    type: string
+                  passed:
+                    type: boolean
+            errors:
+              type: array
+              items:
+                type: object
+                required: [code, path, limit]
+                properties:
+                  code:
+                    type: string
+                  path:
+                    type: string
+                  limit:
+                    type: integer
+                    enum: [15]
+            warnings:
+              type: array
+              items:
+                type: string
+    LeaseRadioChoice:
+      type: object
+      required: [radio_id, radio_type, is_default, supported]
+      properties:
+        radio_id: {type: string}
+        radio_type: {type: string}
+        frequency_hz: {type: number, nullable: true, description: Configured LoRa frequency; not the GFSK preset}
+        is_default: {type: boolean}
+        supported: {type: boolean}
+        reason: {type: string}
+        gfsk_tx_allowed: {type: boolean, description: Modem policy and host support only}
+        gfsk_rx_capable: {type: boolean, nullable: true, description: Cached modem capability; null until known}
+        gfsk_tx_capable: {type: boolean, nullable: true, description: Cached modem capability; null until known}
+    RadioLeaseStatus:
+      type: object
+      properties:
+        requires_radio_id: {type: boolean}
+        radios:
+          type: array
+          items: {$ref: '#/components/schemas/LeaseRadioChoice'}
+        radio_id: {type: string, description: Selected fabric radio}
+        pause_all: {type: boolean, description: Effective scope on the current fabric lease}
+        gfsk_tx_allowed: {type: boolean, description: Local modem policy only; hardware checked on acquisition}
+        gfsk_tx: {type: boolean, description: Current modem lease is duplex}
+        protocol_version:
+          type: integer
+          enum: [2]
+        lease_id:
+          type: string
+          nullable: true
+          description: Only returned to the authenticated principal that acquired the lease.
+        error_code:
+          type: string
+          nullable: true
+        hardware:
+          type: object
+          description: Native wiring or modem gfsk_rx receive profile only; no credentials.
+        supported:
+          type: boolean
+          description: Whether this repeater's radio can be lent out.
+        reason:
+          type: string
+          description: Why not, when `supported` is false.
+        state:
+          type: string
+          enum: [idle, acquiring, leased, restoring, restore_failed]
+        holder:
+          type: string
+          nullable: true
+        expires_at:
+          type: number
+          nullable: true
+        radio_type:
+          type: string
+          example: sx1262
+        ttl_range_s:
+          type: array
+          items:
+            type: integer
+          example: [30, 300]
+    RadioLease:
+      type: object
+      properties:
+        radio_id: {type: string, description: Selected endpoint on a fabric}
+        pause_all: {type: boolean, description: Effective mesh pause scope on a fabric}
+        gfsk_tx: {type: boolean, description: Current modem lease is duplex}
+        lease_id:
+          type: string
+        holder:
+          type: string
+        expires_at:
+          type: number
+          description: Unix time the lease expires unless renewed.
+        ttl_s:
+          type: integer
+        radio_type:
+          type: string
+          enum: [sx1262, sx1262_ch341, modem_tcp, modem_usb]
+        hardware:
+          type: object
+          description: |
+            Allowlisted `radio_type`, `sx1262`, `radio` and (for CH341) `ch341`
+            wiring and RF fields, or modem gfsk_rx preset and frequency. No credentials.
+          additionalProperties: true
+    RadioLeaseError:
+      type: object
+      properties:
+        success:
+          type: boolean
+          example: false
+        error:
+          type: string
+        error_code:
+          type: string
+          enum:
+            - confirmation_required
+            - invalid_holder
+            - unsupported_radio
+            - lease_held
+            - lease_busy
+            - lease_cancelled
+            - radio_busy
+            - suspend_failed
+            - lease_not_found
+            - lease_expired
+            - lease_owner_mismatch
+            - radio_close_required
+            - lease_protocol_required
+            - plugin_manager_unavailable
+            - operation_pending
+            - restore_failed
+            - lease_checkpoint_error
     MCPActivityEntry:
       type: object
       additionalProperties: false
@@ -7163,6 +7742,20 @@ components:
         restart_required:
           type: boolean
           description: True for imported MCP settings; saved desired state is not applied to the running listener.
+
+    ModemTcpTokenStatus:
+      type: object
+      description: TCP token presence in the current configuration, not modem connectivity or authentication success. No token values are returned.
+      required: [top_level, by_radio]
+      properties:
+        top_level:
+          type: boolean
+          description: Token configured in the top-level modem_tcp section, used for single-radio operation.
+        by_radio:
+          type: object
+          description: Effective token presence by TCP radio ID after applying defaults and explicit overrides.
+          additionalProperties:
+            type: boolean
 
     MCPHealth:
       type: object
@@ -8512,9 +9105,11 @@ components:
           type: number
           format: float
           nullable: true
+          description: Share of packet records not transmitted, including deliberate drops. Not a measure of over-the-air loss. Null for an empty bucket.
         traffic_volume:
           type: integer
           minimum: 0
+          description: Sum of rx_count and tx_count, not a count of unique packets.
         rx_count:
           type: integer
           minimum: 0
