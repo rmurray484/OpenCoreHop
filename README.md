@@ -13,6 +13,10 @@ une seule radio. Parti d'openHop Repeater, OpenCoreHop est devenu un outil à pa
 (Bas-Saint-Laurent et Gaspésie, Québec) pour un répéteur de terrain alimenté par batterie. La console est en français, en
 anglais et en allemand. Les signalements de bogues sont bienvenus, en français ou en anglais.*
 
+![The OpenCoreHop dashboard](docs/opencorehop-dashboard.jpg)
+
+*The screenshots on this page come from a test bench: every name, key and figure in them is invented.*
+
 ## Why this tool
 
 MeshCore has a **KISS modem** firmware: a small LoRa board on USB becomes the radio of a Linux machine. The identity of the
@@ -73,11 +77,15 @@ type over the radio.
   messages, history) is exported from the console to one encrypted file, and restored from it on the command line.
 - Writes to the SD card are batched to spare it.
 
+![The KISS Modem page](docs/opencorehop-kiss-modem.jpg)
+
 **Messages and map**
 
 - A Communications page reads and sends MeshCore messages from the console, as one of the node's companions: channels,
   direct messages and room posts.
 - Map tiles served by the node itself, for a map that works with no Internet, and a radar of the direct neighbours.
+
+![Communications: MeshCore messages from the console](docs/opencorehop-communications.jpg)
 
 ## How it is tested
 
@@ -179,7 +187,7 @@ as KISS modem). Other hardware is expected to behave as it does with openHop, bu
 What you need:
 
 - a Raspberry Pi or another Debian-based Linux machine (ours is a Raspberry Pi 3 Model B);
-- a LoRa board on USB flashed as a MeshCore KISS modem. Builds for the Heltec V3 and the Heltec V4 ship with the
+- a LoRa board on USB flashed as a MeshCore KISS modem. Builds for the Heltec V3 and the Heltec V4.3 ship with the
   program, and [`firmware/kiss`](firmware/kiss) says how to build and flash one. The radio HATs openHop supports are
   expected to work as they do with openHop; we have not tested them.
 
