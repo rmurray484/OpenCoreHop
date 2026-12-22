@@ -10,8 +10,8 @@ openHop does in the ways described on this page.
 
 *Un node MeshCore pour Raspberry Pi, avec une console web : un répéteur, des salons, des compagnons et un observateur MQTT sur
 une seule radio. Parti d'openHop Repeater, OpenCoreHop est devenu un outil à part. Il est né dans la région YYY
-(Bas-Saint-Laurent et Gaspésie, Québec) pour un répéteur de terrain alimenté par batterie. Les signalements de bogues sont
-bienvenus, en français ou en anglais.*
+(Bas-Saint-Laurent et Gaspésie, Québec) pour un répéteur de terrain alimenté par batterie. La console est en français, en
+anglais et en allemand. Les signalements de bogues sont bienvenus, en français ou en anglais.*
 
 ## Why this tool
 
@@ -28,11 +28,12 @@ type over the radio.
 
 **Devices that behave like real ones**
 
-- The repeater, each room server and each companion the node hosts answer as MeshCore firmware 1.18.0 does: the same replies
+- The repeater, each room server and each companion the node hosts answer as MeshCore firmware does: the same replies
   to console commands, the same requests answered or left unanswered, the same refusals. They are compared, command by
-  command, with a real board running the official firmware (see *How it is tested*).
+  command, with a real board running the official firmware, and what the node relays is compared with the firmware's
+  own source (see *How it is tested*).
 - Each hosted device is a device of its own. A room has its own console, which reads and changes that room only, its own
-  passwords, its own access list and its own setting for guests. Guests are let in only when you say so.
+  passwords, its own access list and its own setting for guests. A room lets guests in only when you say so.
 - A MeshCore repeater or room server plugged into a USB port can be imported: it runs here from then on with the same
   identity, so nobody has to add it again.
 
@@ -43,7 +44,10 @@ type over the radio.
   20 seconds. Asking in without a password never counts, and a key that already holds admin rights is never locked out.
 - An access log per device: who logged in, who was refused and why, who was blocked, and every console command the device
   was sent, by radio or from the web console, with who sent it and how it arrived.
-- From the console: each device's access list, lifting a block, banning a key.
+- From the console: each device's access list, lifting a block, banning a key on one device or on the whole node. A
+  key banned on the node is served by no device hosted here, and its adverts are not relayed.
+- A new password must fit in the 15 bytes a MeshCore login carries (an accented letter counts for two). The console
+  says so under the field before anything is sent, so a password never looks stronger than it is by radio.
 - A node still on the published default admin password refuses admin logins by radio. The console is served over HTTPS out
   of the box, and the configuration file, which holds keys and passwords, is closed to other accounts.
 
@@ -54,6 +58,10 @@ type over the radio.
 - True values where something was measured, and nothing passed off as a measurement where it was not: what the node
   sends itself carries no signal level, and a 0 dBm noise floor reading is treated as no reading.
 - A transmit power the radio chip would refuse is refused, not stored and shown as if it were applied.
+- In English, German and French, chosen on the login page and kept per browser. A small "?" beside a figure or a
+  column explains what it counts.
+- "Keep me signed in on this device", for a console left open on a computer that sleeps at night (30 days by default,
+  ended by a password change).
 
 **Made for a field kit**
 
@@ -75,12 +83,16 @@ type over the radio.
 
 - A real board with the official MeshCore firmware (Heltec V3; repeater, room server and companion 1.18.0) is asked the
   same commands as the devices OpenCoreHop hosts. Each difference is either removed or kept on purpose: a hosted room
-  shares the node's radio and cannot change it, and a blank guest password means "no guests", not "open to all".
-  MeshCore 1.19.0 came out on 3 December 2026; the same comparison with it is next.
-- The whole test suite, about 4,000 tests, runs on the Raspberry Pi the node lives on. A version is published only when
-  that run has no failure.
+  shares the node's radio and cannot change it, and in a room a blank guest password means "no guests", not "open to
+  all". For MeshCore 1.19.0, the replies of a real 1.19.0 repeater are replayed against the repeater's console.
+- Relaying is compared with the source of firmware 1.19.0: frames are fed, byte for byte, through the real dispatcher,
+  router and engine, and what goes on the air is compared with what `Mesh::onRecvPacket` does with the same frame.
+- The test suite, about 6,200 tests, runs with no failure before a version is published. Tests also run on the
+  Raspberry Pi the node lives on: the whole suite for a larger change to the program, the tests that concern it for a
+  small one or for a change to the console only.
 - Each published version is installed from scratch, then upgraded, in a throw-away container.
-- What changes on screen is looked at in a browser, on a real installation, before it is published.
+- What changes on screen is looked at in a browser before it is published.
+- The tree passes the checks openHop runs on its own code (ruff, bandit, the OpenAPI contract).
 
 ## Where this is going
 
@@ -103,7 +115,7 @@ as KISS modem). Other hardware is expected to behave as it does with openHop, bu
 - The repeater's console answers as a real MeshCore repeater does (firmware 1.18.0): the texts and number formats of its replies, what it refuses and how, commands taken on the serial console only. A hosted room's console answers as a real room server does (`room.post`, `get repeat`, the advert commands), and a hosted companion as a real companion (unknown custom variables refused, a logout that transmits nothing).
 - A hosted room's console reads and changes that room's own settings. It reads the radio it shares with the node without being able to change it, and answers `Error: not available on a hosted room` to what belongs to the node.
 - A room answers the requests a real room server knows (status, telemetry, access list) and no other. The node never lists itself among its own neighbours.
-- A new room lets no guest in until you say so, as the repeater does. A blank guest password means "no guests".
+- A new room lets no guest in until you say so: in a room, a blank guest password means "no guests" (firmware and openHop open such a room to anyone, read and write; `settings.open_without_guest_password`, off by default, does the same here). The repeater follows firmware: a guest logs in with the guest password, or with none when that password is blank or `allow_read_only` is on, and reads status, telemetry and neighbours without being able to change anything.
 - A limit on login attempts by radio and an access log, per hosted device (see *What it does*); settings under `repeater.security.login_guard`.
 - The dashboard counts what the radio heard, apart from what the node sends itself; the Packet Types chart counts every packet type; RF Health lists as causes of loss the reasons the count names.
 - Periodic adverts keep their cadence across restarts (a daemon restarted more often than the advert interval never advertised).
@@ -145,11 +157,33 @@ as KISS modem). Other hardware is expected to behave as it does with openHop, bu
 - The KISS modem firmware OpenCoreHop is tested with is in [`firmware/kiss`](firmware/kiss): MeshCore's KISS modem with a small patch, and how to build and flash it.
 - Periodic statistics (network usage, noise floor) are written to the database in batches instead of every few seconds, to spare SD cards; `storage.write_batch_seconds` sets the pace, 0 restores a write per sample.
 - Upgrades build on disk, not in `/tmp` (a RAM disk on a small Pi).
+- MeshCore 1.19 parity, taken from openHop's work (read-only password and logins, `advert.loc`, `dutycycle`, a room server's own status reply and keep-alive, telemetry subscriptions, `clear stats`), with OpenCoreHop's own behaviour kept on top of it.
+- Relayed to all: only what MeshCore firmware relays to all. A flood packet is passed on once its payload holds the fixed fields of its type (REQ, RESPONSE, TXT_MSG, PATH: 5 bytes; GRP_TXT, GRP_DATA, ACK: 4; ANON_REQ: 36; ADVERT: 100), and a type firmware never floods is not passed on (the reserved types 12 to 14, TRACE and CONTROL sent as a flood, RAW_CUSTOM). openHop's engine relays any flood packet with a non-empty payload, so the debris of damaged frames travels on. Direct packets are untouched.
+- The first copy of a packet wins: a copy relayed back by a neighbour is no longer handled a second time by the rooms and companions hosted here (a room's post reached the companion beside it twice, and the companion's route to the room came to depend on that neighbour).
+- Discovery: a node set not to repeat does not answer discovery requests, and a node that repeats answers at most 4 in 120 s, as MeshCore's repeater does. Nobody in range can make the node transmit as often as they ask.
+- Passwords are what a MeshCore device can hold. A new or changed password longer than 15 UTF-8 bytes is refused everywhere (console, setup wizard, rooms, the node's command line by radio or from the terminal), with openHop's rule and sentence. A longer password already in the configuration is kept and logs in by radio with its first 15 bytes, as on a firmware device; the journal names it at startup, never its value.
+- The web terminal sets and reads the repeater's guest password, read-only password and `allow.read.only`.
+- A key can be banned on the whole node (Sessions, Access Log, or `/api/access_ban` with `identity_name: "*"`): no device hosted here examines its logins, hands its messages to an app or answers its requests, and the packets that name it by its whole key (adverts, anonymous requests) are neither handled nor relayed. What cannot be done is not pretended: a packet that names its sender by one byte cannot be told apart from those of 255 other keys, and is relayed as before.
+- "Keep me signed in on this device" on the login page, unticked by default: the browser's token is renewed after it expired, for `security.remember_days` (30 by default, 0 takes the box away), from that browser only. A password change ends it.
+- The console in French beside English and German, with openHop's localisation taken up: every page, the terminal's output and about 290 of the sentences the program itself says. A "?" explains a figure or a column, by mouse and by keyboard.
+- An app connected to a companion hosted on the node reads the modem board's supply voltage and temperature, as a contact asking over the mesh does. The last reading is used, for 15 minutes at most; with no reading, nothing is made up.
+- Communications says why a room stays silent (a room sends its posts only to the members it heard since the node started, as firmware does) and what to do about it.
+- Policy rules: groups nest (`{"all": [{"any": [...]}]}`); written that way, a drop rule used to drop every packet.
+- The MCP listener that came with openHop's 1.19 work is off by default and its SDK is not installed unless asked for (`OPENHOP_INSTALL_MCP=1`). An upgrade never brings it to a node that does not have it.
+- A plug-in installed from a wheel waits for the node (20 s on a Raspberry Pi 3) and restarts the running plug-in on its new release; stopping the service no longer reports a false crash.
+- A browser that drops its connection no longer leaves a "Bad file descriptor" traceback in the journal on Python 3.13.
 - No donation links. We do not ask for coffee.
 
 ## Install
 
-On a Raspberry Pi or another Debian-based Linux machine:
+What you need:
+
+- a Raspberry Pi or another Debian-based Linux machine (ours is a Raspberry Pi 3 Model B);
+- a LoRa board on USB flashed as a MeshCore KISS modem. Builds for the Heltec V3 and the Heltec V4 ship with the
+  program, and [`firmware/kiss`](firmware/kiss) says how to build and flash one. The radio HATs openHop supports are
+  expected to work as they do with openHop; we have not tested them.
+
+On that machine:
 
 ```bash
 git clone https://github.com/rmurray484/OpenCoreHop.git
@@ -159,6 +193,11 @@ sudo ./manage.sh install
 
 For an unattended installation (from a script or a plain SSH command), add `--yes`: every question is answered yes and the
 messages are printed instead of shown in dialogs.
+
+Then open the console in a browser on the same network: `http://<address of the machine>:8000`. It sends you to
+HTTPS on port 8443; the browser warns once, because the node makes its own certificate. A setup wizard asks for the
+node's name, the radio hardware, the radio settings and an admin password (15 bytes at most), and the node starts.
+Later versions are installed from the console (System & Updates).
 
 `manage.sh` installs and upgrades from this repository. The service, the folders and the Python package keep their openHop
 names (`openhop-repeater`, `/etc/openhop_repeater`, `openhop_repeater`), so an existing openHop installation can be upgraded
