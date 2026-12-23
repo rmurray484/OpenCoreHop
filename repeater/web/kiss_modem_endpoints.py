@@ -308,7 +308,17 @@ def read_vitals(radio, clock: Callable[[], float] = time.time) -> Optional[dict]
             vitals["receive_errors"] = stats.get("errors")
         vitals["temperature_c"] = _mcu_temperature(radio)
         vitals["tx_power_dbm"] = _asked(radio, "get_tx_power")
-        vitals["noise_floor_dbm"] = _asked(radio, "get_noise_floor")
+        # A noise floor can be missing while the modem answers well: the modem
+        # gives none until it has sampled one, and OpenCoreHop's LNA guard holds
+        # it back for a minute and a half after it has noted the LNA state, every
+        # start included (see fem_gain). Taken for a question left unanswered, it
+        # ended the round here, before the supply voltage was asked: an app
+        # showed 0 V for that minute and a half after each start (found
+        # 23 December 2026). It is one figure not known yet, no more; a modem
+        # gone silent has already stopped the round at the questions above.
+        floor_reader = getattr(radio, "get_noise_floor", None)
+        if callable(floor_reader):
+            vitals["noise_floor_dbm"] = floor_reader(timeout=VITALS_TIMEOUT)
         vitals["complete"] = True
         vitals["cad"] = kiss_cad.read_cad(radio, timeout=VITALS_TIMEOUT)
         # Last, and optional: a board without a battery input answers with an

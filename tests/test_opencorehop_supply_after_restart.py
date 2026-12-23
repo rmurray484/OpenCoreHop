@@ -10,12 +10,23 @@ after a restart there is no such reading yet.
 The recorder now asks again every few seconds until the modem has given each
 figure a contact is told, and gives up after a bounded number of tries: a board
 with nothing on its battery input never answers that question.
+
+Why that first round came back short, found the day after on the same node: the
+modem was answering well. OpenCoreHop's own LNA guard holds the noise floor back
+for a minute and a half after it has noted the LNA state, every start included,
+and a round took a noise floor held back for a modem gone silent: it stopped
+there, before asking the supply voltage. A noise floor not known yet is now one
+figure missing from the round, no more.
 """
 
+import time
+
+from repeater import fem_gain
 from repeater.web.kiss_modem_endpoints import (
     VitalsRecorder,
     _VitalsCache,
     last_vitals,
+    read_vitals,
 )
 
 NOW = 1_800_000_000.0
@@ -141,3 +152,109 @@ def test_nothing_is_asked_again_while_the_modem_is_being_flashed(caplog):
     assert modem.asked == 0
     assert recorder._stop.waits == [45.0, 300.0, 300.0]
     assert caplog.text == ""
+
+
+# -- the noise floor held back by the LNA guard is not a modem gone silent -------
+
+
+class _Board:
+    """A KISS modem that answers every question; the LNA guard is put on top of it."""
+
+    is_connected = True
+
+    def __init__(self):
+        self.applied_hardware_config = {}
+        self.stats = {"last_rssi": -999, "noise_floor": None}
+        self.asked = []
+
+    def _record_fem_state(self, payload):
+        return {"rx_gain": bool(payload[1] & 1) if payload[0] & 1 else None, "tx_gain": None}
+
+    def _dispatch_rx_callback(self, data, rssi, snr):
+        pass
+
+    def get_last_rssi(self):
+        return -999
+
+    def get_current_rssi(self, timeout=None):
+        return -110
+
+    def get_stats(self):
+        return dict(self.stats)
+
+    def _sync_get_status(self, timeout=None):
+        return {"last_rssi": -999, "last_signal_rssi": -999, "last_snr": 0.0}
+
+    def get_device_name(self):
+        return "Heltec V4.3 OLED"
+
+    def get_modem_stats(self, timeout=None):
+        self.asked.append("stats")
+        return {"rx": 11, "tx": 379, "errors": 0}
+
+    def get_tx_power(self, timeout=None):
+        self.asked.append("tx_power")
+        return 22
+
+    def get_noise_floor(self, timeout=None):
+        self.asked.append("noise_floor")
+        return -113
+
+    def get_battery(self, timeout=None):
+        self.asked.append("battery")
+        return 4279
+
+    def _send_command(self, sub_cmd, data=b"", timeout=5.0):
+        assert sub_cmd == 0x14  # the MCU temperature
+        self.asked.append("temperature")
+        return (0x94, (412).to_bytes(2, "little", signed=True))
+
+
+def _started_node(monkeypatch):
+    """The radio as a start leaves it: the modem has just said its LNA is off."""
+    now = [5000.0]
+    monkeypatch.setattr(fem_gain, "_now", lambda: now[0])
+    radio = fem_gain.corrected_class(_Board, gain=22.0)()
+    radio._record_fem_state(bytes([1, 0]))
+    return radio, now
+
+
+def test_the_supply_is_read_while_the_lna_guard_holds_the_noise_floor_back(monkeypatch):
+    radio, now = _started_node(monkeypatch)
+    assert radio.get_noise_floor() is None  # the guard at work, as after every start
+
+    round_ = read_vitals(radio, clock=lambda: NOW)
+    assert round_["noise_floor_dbm"] is None
+    assert round_["supply_mv"] == 4279 and round_["temperature_c"] == 41.2
+    assert round_["complete"] is True
+    assert radio.asked[-1] == "battery"
+
+    now[0] += fem_gain.DEFAULT_SETTLE_SECONDS + 1
+    assert read_vitals(radio, clock=lambda: NOW)["noise_floor_dbm"] == -113
+
+
+def test_after_a_start_the_first_round_already_tells_the_supply(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="KissModem")
+    radio, _now = _started_node(monkeypatch)
+    cache = _VitalsCache(ttl=0.0)
+    recorder = VitalsRecorder(lambda: radio, cache=cache, busy=lambda: False)
+    recorder._stop = _Clockwork(2)
+    recorder._run()
+
+    assert recorder._stop.waits == [45.0, 300.0]  # nothing to ask again
+    told = last_vitals(cache=cache, clock=time.time)
+    assert told is not None and told["supply_mv"] == 4279
+    assert len(recorder.history()) == 1
+    assert "Modem gave every figure" not in caplog.text
+
+
+def test_a_modem_gone_silent_still_ends_the_round_early():
+    class Silent(_Board):
+        def get_tx_power(self, timeout=None):
+            self.asked.append("tx_power")
+            return None
+
+    radio = Silent()
+    round_ = read_vitals(radio, clock=lambda: NOW)
+    assert round_["complete"] is False and round_["supply_mv"] is None
+    assert radio.asked == ["stats", "temperature", "tx_power"]
