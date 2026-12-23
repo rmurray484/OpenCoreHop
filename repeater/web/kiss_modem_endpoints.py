@@ -433,10 +433,20 @@ class VitalsRecorder:
     One vitals round every RECORD_EVERY seconds, whether or not a screen is
     open, so that the picture of the day exists when someone looks. Nothing is
     written to disk; a restart starts the day again.
+
+    Right after a start the rounds come every RETRY_EVERY seconds instead, until
+    the modem has given each figure a contact is told (see last_vitals), and for
+    QUICK_ROUNDS rounds at most.
     """
 
     RECORD_EVERY = 300.0
     KEEP = 288  # a day at one point every five minutes
+    # Let the radio finish starting before the first round.
+    FIRST_ROUND_AFTER = 45.0
+    RETRY_EVERY = 15.0
+    # Three minutes of them: a board with nothing on its battery input never
+    # gives a supply voltage, and must not be asked every few seconds for ever.
+    QUICK_ROUNDS = 12
 
     def __init__(
         self,
@@ -454,14 +464,20 @@ class VitalsRecorder:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
-    def record_once(self) -> bool:
+    def _ask(self) -> Optional[dict]:
+        """One round asked of the modem, or None while it cannot be asked."""
         if self._busy():
-            return False
+            return None
         try:
-            vitals = self._cache.get(self._radio_getter())
+            return self._cache.get(self._radio_getter())
         except Exception as exc:  # noqa: BLE001 - no radio yet, or one being restarted
             logger.debug("Vitals not recorded: %s", exc)
-            return False
+            return None
+
+    def record_once(self) -> bool:
+        return self._record(self._ask())
+
+    def _record(self, vitals: Optional[dict]) -> bool:
         if not vitals or not vitals.get("complete"):
             return False
         cad = vitals.get("cad") or {}
@@ -490,13 +506,61 @@ class VitalsRecorder:
     def stop(self) -> None:
         self._stop.set()
 
+    def _missing_figures(self, vitals: Optional[dict]) -> List[str]:
+        """The figures a contact is told that the modem has not given once yet.
+
+        None of them when this round found no KISS modem to ask (another kind of
+        radio, or a modem being flashed): there is nothing to ask again.
+        """
+        reader = getattr(self._cache, "last_good", None)
+        if not isinstance(vitals, dict) or not callable(reader):
+            return []
+        return [name for name in _KEPT_FIGURES if reader(name) is None]
+
     def _run(self) -> None:
-        # Let the radio finish starting before the first round.
-        if self._stop.wait(45.0):
+        if self._stop.wait(self.FIRST_ROUND_AFTER):
             return
+        # A round can come back without the supply voltage or the temperature:
+        # the modem did not answer that question in time. Later in the day the
+        # last reading that had the figure covers for it (see last_vitals). Right
+        # after a start there is no such reading: waiting RECORD_EVERY for the
+        # next round left an app showing 0 V, and an empty battery, for five
+        # minutes (seen 22 December 2026). So the first rounds are asked again
+        # soon, until every figure has come once.
+        quick_left = self.QUICK_ROUNDS
+        asked_again = 0
+        recorded = False
+        soon = False
         while not self._stop.is_set():
-            self.record_once()
-            self._stop.wait(self.RECORD_EVERY)
+            vitals = self._ask()
+            # A round asked again soon is for the figures: the day's picture
+            # keeps one point per usual round, not one every few seconds.
+            if not (soon and recorded):
+                recorded = self._record(vitals) or recorded
+            if quick_left > 0:
+                missing = self._missing_figures(vitals)
+                soon = bool(missing)
+                if soon:
+                    quick_left -= 1
+                    asked_again += 1
+                    if quick_left == 0:
+                        logger.info(
+                            "Modem has not given %s in %d rounds since the start; "
+                            "asking every %d s from now on",
+                            " or ".join(missing),
+                            asked_again,
+                            self.RECORD_EVERY,
+                        )
+                else:
+                    quick_left = 0
+                    if asked_again:
+                        logger.info(
+                            "Modem gave every figure %d s after the first round",
+                            asked_again * self.RETRY_EVERY,
+                        )
+            else:
+                soon = False
+            self._stop.wait(self.RETRY_EVERY if soon else self.RECORD_EVERY)
 
 
 _flash_state = kiss_flash.FlashState()
